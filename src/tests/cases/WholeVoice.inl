@@ -2982,6 +2982,61 @@ void TestLaunchStagingAutoByPoolSize() {
     svms::g_launchStagingAutoVoices.store(savedAuto);
 }
 
+// Note mode (voices.note_mode): the pool gets headroom past the voice limit so
+// launches take free slots instead of stealing, and the block-start cull
+// releases the voices over the limit (highest steal key first) over 10 ms.
+void TestNoteModeCull() {
+    const bool saved = svms::g_noteMode.load();
+    svms::g_noteMode.store(true);
+    constexpr uint32_t kLimit = 64u;
+    constexpr uint32_t kLaunched = 200u;
+    svms::VoiceManager voices;
+    Check(voices.Initialize(kLimit, 44100u), "note mode pool initializes");
+    Check(voices.GetMaxVoices() == svms::NoteModeCapacity(kLimit) &&
+              voices.GetVoiceLimit() == voices.GetMaxVoices() &&
+              voices.GetNoteCap() == kLimit,
+          "note mode pool has headroom past the voice limit");
+    for (uint32_t i = 0u; i < kLaunched; ++i) {
+        const svms::VoiceHandle h = voices.AllocateVoice(
+            static_cast<uint8_t>(i & 15u), static_cast<uint8_t>(24u + i % 88u),
+            static_cast<uint8_t>(1u + i % 127u));
+        Check(h != svms::kInvalidVoice, "note mode launch finds a free slot");
+    }
+    Check(voices.GetActiveCount() == kLaunched,
+          "note mode launches add voices instead of stealing");
+
+    svms::VoiceManager copy(voices); // copying once read past the source pool
+    Check(copy.GetMaxVoices() == voices.GetMaxVoices() &&
+              copy.GetNoteCap() == kLimit,
+          "a copied note mode pool keeps its size and cap");
+
+    Check(voices.CullToNoteCap() == kLaunched - kLimit,
+          "the cull releases every voice over the cap");
+    uint32_t cutting = 0u;
+    const uint32_t cullSamples =
+        svms::MakeReleaseSamples(svms::kNoteModeCullSeconds, 44100u);
+    for (uint32_t p = 0u; p < voices.GetActiveCount(); ++p) {
+        const uint32_t h = voices.activeList_[p];
+        if (voices.v.state[h] == static_cast<uint8_t>(svms::VoiceState::Releasing) &&
+            voices.v.releaseSamplesRemaining[h] <= cullSamples &&
+            voices.v.releaseStartInBlock[h] == 0u)
+            ++cutting;
+    }
+    Check(cutting == kLaunched - kLimit,
+          "culled voices fade over 10 ms from the block start");
+    Check(voices.CullToNoteCap() == 0u, "fading voices are not culled twice");
+
+    svms::RequestRuntimeVoiceLimit(kLimit / 2u);
+    voices.ApplyRuntimeVoiceLimit(1u);
+    Check(voices.GetNoteCap() == kLimit / 2u &&
+              voices.GetVoiceLimit() == voices.GetMaxVoices(),
+          "a live limit change moves the note cap, not the pool");
+    Check(voices.CullToNoteCap() == kLimit / 2u,
+          "the lowered cap culls the surplus at the next block");
+    svms::RequestRuntimeVoiceLimit(0u);
+    svms::g_noteMode.store(saved);
+}
+
 // Bulk block admission (voices.bulk_admission_percent).  The pure filter keeps
 // the budgeted number of note-on units ranked by velocity (the notes at the cut
 // velocity thinned evenly along the block), changes nothing else about the

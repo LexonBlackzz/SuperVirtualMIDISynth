@@ -142,6 +142,7 @@ int main() {
     TestWholeVoiceLaunchDifferential();
     TestLaunchStagingIdentity();
     TestLaunchStagingAutoByPoolSize();
+    TestNoteModeCull();
     TestBulkAdmission();
     TestStepBreakKernels();
     TestBendFusionIdentity();

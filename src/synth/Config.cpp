@@ -467,7 +467,8 @@ json MakeDefaultJson(const EngineConfig& cfg) {
             {"launch_staging_auto", cfg.launchStagingAuto},
             {"bulk_admission_percent", cfg.bulkAdmissionPercent},
             {"steal_index", cfg.stealIndexBuckets ? 1 : 0},
-            {"sampled_steal", cfg.sampledSteal}
+            {"sampled_steal", cfg.sampledSteal},
+            {"note_mode", cfg.noteMode}
         }},
 
         {"midi", {
@@ -1118,6 +1119,8 @@ void ApplyJson(const json& root, EngineConfig& cfg) {
         }
         if (!ReadBool(*it, "sampled_steal", cfg.sampledSteal))
             AppendWarning(cfg.configWarning, "voices.sampled_steal");
+        if (!ReadBool(*it, "note_mode", cfg.noteMode))
+            AppendWarning(cfg.configWarning, "voices.note_mode");
     }
     if (auto it = root.find("note_on_collapse"); it != root.end() && it->is_object()) {
         if (!ReadValue(*it, "threshold", cfg.noteOnCollapseThreshold, 0u, 65536u))
@@ -1308,6 +1311,7 @@ EngineConfig EngineConfig::Default() {
     cfg.stealIndexBuckets = false;  // opt-in: exact tournament tree by default
     cfg.monoDownmix = false;
     cfg.sampledSteal = false;       // opt-in: quietest-first ranking by default
+    cfg.noteMode = false;           // opt-in: the voice limit is the pool size
     cfg.apiBackend = 0;           // SVMS engine in-process by default
     cfg.apiAllowNested = false;   // nested-chain guard on by default
     cfg.apiWinMmDevice = 0;

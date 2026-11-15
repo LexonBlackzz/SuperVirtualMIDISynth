@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-11-15 `feat(v3): opt-in note mode, launches take free slots and a block-start cull keeps the voice limit` - With `voices.note_mode` (or env `SVMS_NOTE_MODE`) the pool gets headroom past the voice limit (twice the limit or limit + 65536, whichever is larger), so a note-on lands in a free slot instead of stealing. At the start of every block the voices over the limit are released over 10 ms, highest steal key first, so the limit still holds within a block. On Noise Challenge 2 at 4092 voices this cuts note-on dispatch by about 27% and note-off by about 45%, but callback p99 goes up (52-58% vs 44-45%) because the fading voices still render. Default off, audio unchanged. Copying a note-mode pool and live limit changes keep the pool size and move only the cap.
+
 - 2026-11-15 `chore(v3): park the BASS/BASSMIDI prerender shim behind SVMS_BASS_SHIM (off)` - I don't use the Kiva/KMC prerender path right now, and keeping it in step slows engine work. With the option off (the default) the build drops FrontBass.cpp, the BASS exports of winmm.dll and the bass.dll, bassmidi.dll, bassenc.dll, bass_vst.dll and basswasapi.dll targets. The sources stay in the tree; `-DSVMS_BASS_SHIM=ON` builds them as before, but they are no longer kept compiling with the engine.
 
 - 2026-11-15 `fix(v3): Reset All Controllers keeps channel volume and pan` - CC121 put channel volume back to 100 and pan to the centre, so a song that sets its mix and then resets its controllers lost that mix. Volume and pan now survive it; expression still returns to full, as the MIDI recommended practice says.

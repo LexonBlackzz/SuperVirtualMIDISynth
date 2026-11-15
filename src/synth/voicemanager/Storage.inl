@@ -48,6 +48,7 @@ inline VoiceManager::VoiceManager()
 
 inline VoiceManager::VoiceManager(const VoiceManager& other)
     : VoiceManager() {
+    noteCap_ = UINT32_MAX; // same pool size as `other`; CopyFrom copies its cap
     if (!Initialize(other.maxVoices_, other.sampleRate_))
         throw std::bad_alloc();
     CopyFrom(other);
@@ -288,6 +289,9 @@ inline void VoiceManager::CopyFrom(const VoiceManager& other) {
     stealIndexRepairCount_ = other.stealIndexRepairCount_;
     bucketSteal_ = other.bucketSteal_;
     sampledSteal_ = other.sampledSteal_;
+    noteCap_ = other.noteCap_;
+    noteCulls_ = other.noteCulls_;
+    cullScratch_.reserve(other.cullScratch_.capacity());
     sampleCursor_ = other.sampleCursor_;
     sampleFailFrame_ = other.sampleFailFrame_;
     sampleFailLevel_ = other.sampleFailLevel_;
@@ -354,11 +358,23 @@ inline bool VoiceManager::Initialize(uint32_t maxVoices, uint32_t sampleRate) {
     v.launchStaging = launchStagingMode_ != 0;
     bucketSteal_ = StealIndexBucketsRequested();
     sampledSteal_ = SampledStealRequested();
-    if (requested == 0u || !v.Reserve(requested) ||
-        !ReserveMetadata(requested)) {
+    // Note mode: `requested` is the voice limit the cull keeps; the pool is
+    // larger so note-ons never have to steal.
+    // (GrowCapacity marks its temporary manager with noteCap_ == UINT32_MAX.)
+    const bool noteMode = requested != 0u && noteCap_ != UINT32_MAX &&
+                          NoteModeRequested();
+    const uint32_t capacity = noteMode ? NoteModeCapacity(requested) : requested;
+    noteCap_ = 0u;
+    noteCulls_ = 0u;
+    if (requested == 0u || !v.Reserve(capacity) ||
+        !ReserveMetadata(capacity)) {
         maxVoices_ = 0u;
         voiceLimit_ = 0u;
         return false;
+    }
+    if (noteMode) {
+        noteCap_ = capacity > requested ? requested : capacity / 2u;
+        cullScratch_.reserve(capacity);
     }
     // The releasing ring is a stand-in for what the bucketed index does for
     // every volatile voice; a zero capacity keeps it out of the way.
@@ -366,8 +382,8 @@ inline bool VoiceManager::Initialize(uint32_t maxVoices, uint32_t sampleRate) {
         releasingRingCapacity_ = 0u;
         releasingRingMask_ = 0u;
     }
-    maxVoices_ = requested;
-    voiceLimit_ = requested;
+    maxVoices_ = capacity;
+    voiceLimit_ = capacity;
     sampleRate_ = sampleRate > 0 ? sampleRate : 44100;
     stealFadeFrames_ = kStealFadeFrames;
     Reset();
@@ -485,7 +501,10 @@ inline bool VoiceManager::GrowCapacity(uint32_t capacity) {
     // grown manager must carry the same storage layout.
     VoiceManager grown;
     grown.launchStagingMode_ = launchStagingMode_;
+    // A plain pool of exactly `capacity`: this manager keeps its own note cap.
+    grown.noteCap_ = UINT32_MAX;
     if (!grown.Initialize(capacity, sampleRate_)) return false;
+    if (noteCap_ != 0u) cullScratch_.reserve(capacity);
 
     // Preserve every render-visible per-voice field. Handles are stable: old
     // voices keep the same array index, while the newly added range remains
@@ -778,6 +797,13 @@ inline bool VoiceManager::GrowCapacity(uint32_t capacity) {
 
 inline bool VoiceManager::SetVoiceLimit(uint32_t limit) {
     if (limit == 0u || limit > maxVoices_) return false;
+    if (noteCap_ != 0u) {
+        // Note mode: launches keep the whole pool; the cull keeps the limit.
+        noteCap_ = limit;
+        voiceLimit_ = maxVoices_;
+        PublishAppliedRuntimeVoiceLimit(limit);
+        return true;
+    }
     voiceLimit_ = limit;
     PublishAppliedRuntimeVoiceLimit(limit);
     return true;
@@ -824,6 +850,54 @@ inline uint32_t VoiceManager::EnforceVoiceLimit(uint32_t maxReleases,
     stealHeapValid_ = false;
     stealVolatileHeapValid_ = false;
     return released;
+}
+
+inline uint32_t VoiceManager::CullToNoteCap() {
+    // A fallback steal (pool out of headroom) may have built the index; the
+    // launches of the coming block should not maintain it.
+    stealHeapValid_ = false;
+    stealVolatileHeapValid_ = false;
+    if (noteCap_ == 0u || activeCount_ <= noteCap_) return 0u;
+    ++stealPeekEpoch_;
+    const float releaseDecay =
+        MakeReleaseDecay(kNoteModeCullSeconds, sampleRate_);
+    const uint32_t releaseSamples =
+        MakeReleaseSamples(kNoteModeCullSeconds, sampleRate_);
+    cullScratch_.clear();
+    for (uint32_t position = 0u; position < activeCount_; ++position) {
+        const uint32_t handle = activeList_[position];
+        EnsureMaterialized(handle);
+        // A voice in the last stretch of its release (an earlier cull, or a
+        // natural release about to end) is already on its way out.
+        if (v.state[handle] == static_cast<uint8_t>(VoiceState::Releasing) &&
+            v.releaseSamplesRemaining[handle] <= releaseSamples)
+            continue;
+        cullScratch_.emplace_back(
+            ComputeStableStealKey(static_cast<VoiceHandle>(handle)), handle);
+    }
+    if (cullScratch_.size() <= noteCap_) return 0u;
+    const size_t excess = cullScratch_.size() - noteCap_;
+    // The default stealer takes the highest key first; ties go to the lower
+    // handle so the choice does not depend on the selection algorithm.
+    const auto first = [](const std::pair<float, uint32_t>& a,
+                          const std::pair<float, uint32_t>& b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    };
+    std::nth_element(cullScratch_.begin(),
+                     cullScratch_.begin() + static_cast<ptrdiff_t>(excess),
+                     cullScratch_.end(), first);
+    for (size_t i = 0u; i < excess; ++i) {
+        const VoiceHandle victim = static_cast<VoiceHandle>(cullScratch_[i].second);
+        v.heldBySustain[victim] = 0u;
+        v.heldBySostenuto[victim] = 0u;
+        v.releaseStartInBlock[victim] = 0u;
+        v.releaseDecay[victim] = releaseDecay;
+        v.releaseSamplesRemaining[victim] = releaseSamples;
+        if (v.state[victim] == static_cast<uint8_t>(VoiceState::Active))
+            StartRelease(victim);
+    }
+    noteCulls_ += excess;
+    return static_cast<uint32_t>(excess);
 }
 
 #if defined(SVMS_ENABLE_REFERENCE_RENDERER)
@@ -1038,22 +1112,28 @@ inline void VoiceManager::ApplyRuntimeVoiceLimit(uint64_t frame) {
     // here keeps all VoiceManager mutation on the audio/render thread. This
     // method is called once before a render block is planned, never while
     // render workers are consuming the block.
+    // In note mode the logical limit is the note cap; voiceLimit_ is the pool.
+    const uint32_t appliedLimit = noteCap_ != 0u ? noteCap_ : voiceLimit_;
     uint32_t requestedLimit = RequestedRuntimeVoiceLimit();
     if (requestedLimit > RuntimeVoiceGrowthCeiling()) {
-        RequestRuntimeVoiceLimit(voiceLimit_);
-        requestedLimit = voiceLimit_;
+        RequestRuntimeVoiceLimit(appliedLimit);
+        requestedLimit = appliedLimit;
     }
     if (requestedLimit > maxVoices_ && requestedLimit <= kMaxPolyphony) {
-        if (!GrowCapacity(requestedLimit)) {
+        const uint32_t growTo = noteCap_ != 0u
+            ? (std::min)(NoteModeCapacity(requestedLimit),
+                         (std::max)(requestedLimit, RuntimeVoiceGrowthCeiling()))
+            : requestedLimit;
+        if (!GrowCapacity(growTo)) {
             // Do not retry a failed large allocation every render boundary.
             // Keep the last applied cap and let a later user action request
             // growth again explicitly.
-            RequestRuntimeVoiceLimit(voiceLimit_);
-            requestedLimit = voiceLimit_;
+            RequestRuntimeVoiceLimit(appliedLimit);
+            requestedLimit = appliedLimit;
         }
     }
     if (requestedLimit != 0u && requestedLimit <= maxVoices_ &&
-        requestedLimit != voiceLimit_) {
+        requestedLimit != (noteCap_ != 0u ? noteCap_ : voiceLimit_)) {
         SetVoiceLimit(requestedLimit);
         lastVoiceLimitEnforceFrame_ = UINT64_MAX; // enforce this boundary
     }

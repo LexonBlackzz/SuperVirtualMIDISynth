@@ -913,6 +913,7 @@ bool RunOffline(const Options& options, const DecodedSong& song,
                                           std::memory_order_relaxed);
         svms::g_sampledSteal.store(liveTuning.sampledSteal,
                                    std::memory_order_relaxed);
+        svms::g_noteMode.store(liveTuning.noteMode, std::memory_order_relaxed);
     }
 
     svms::StandaloneSynth synth;
@@ -1092,9 +1093,10 @@ bool RunOffline(const Options& options, const DecodedSong& song,
             (unsigned long long)p.bendCalls,
             (double)p.bendTotal / bendCalls,
             (unsigned long long)synth.StealHeapBuildCount());
-        std::printf("[lazy-launch] starts=%llu chainSteps=%llu steals=%u\n",
+        std::printf("[lazy-launch] starts=%llu chainSteps=%llu steals=%u noteCulls=%llu\n",
                     (unsigned long long)synth.LazyStarts(),
-                    (unsigned long long)synth.LazyChainSteps(), synth.Steals());
+                    (unsigned long long)synth.LazyChainSteps(), synth.Steals(),
+                    (unsigned long long)synth.NoteCulls());
         std::fflush(stdout);
     }
 #endif

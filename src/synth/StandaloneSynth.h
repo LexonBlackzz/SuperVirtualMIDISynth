@@ -140,7 +140,7 @@ public:
             error = "cannot allocate voice storage";
             return false;
         }
-        if (!renderer_.ReserveVoiceCapacity(maxVoices_)) {
+        if (!renderer_.ReserveVoiceCapacity(voices_.GetMaxVoices())) {
             error = "cannot allocate renderer scratch";
             return false;
         }
@@ -823,6 +823,7 @@ public:
         }
     }
     uint32_t Steals() const { return voices_.stealCount_; }
+    uint64_t NoteCulls() const { return voices_.GetNoteCullCount(); }
     uint32_t ClassCount(uint32_t renderClass) const {
         return voices_.GetRenderClassCount(static_cast<VoiceRenderClass>(renderClass));
     }

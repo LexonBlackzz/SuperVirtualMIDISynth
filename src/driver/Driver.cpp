@@ -433,6 +433,7 @@ bool Driver::Initialize() {
     svms::g_stealIndexBuckets.store(cfg.stealIndexBuckets,
                                     std::memory_order_relaxed);
     svms::g_sampledSteal.store(cfg.sampledSteal, std::memory_order_relaxed);
+    svms::g_noteMode.store(cfg.noteMode, std::memory_order_relaxed);
 
     sampleRate = cfg.sampleRate;
     bufferFrames = cfg.bufferFrames;
@@ -601,6 +602,7 @@ bool Driver::Initialize() {
     svms::g_stealIndexBuckets.store(cfg.stealIndexBuckets,
                                     std::memory_order_relaxed);
     svms::g_sampledSteal.store(cfg.sampledSteal, std::memory_order_relaxed);
+    svms::g_noteMode.store(cfg.noteMode, std::memory_order_relaxed);
 
     voiceManager = new VoiceManager();
     voiceManager->SetPerKeyVoiceCap(cfg.perKeyVoiceCap);
@@ -649,7 +651,8 @@ bool Driver::Initialize() {
                 static_cast<uint32_t>(cfg.renderBackend));
         }
     }
-    if (!renderScalar->ReserveVoiceCapacity(cfg.maxVoices)) {
+    // The pool, not the limit: note mode builds it larger than max_voices.
+    if (!renderScalar->ReserveVoiceCapacity(voiceManager->GetMaxVoices())) {
         LOG("FAILED: Could not allocate renderer scratch maxVoices=%u",
             cfg.maxVoices);
         return false;

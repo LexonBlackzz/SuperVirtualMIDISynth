@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <utility>
+#include <vector>
 #if defined(SVMS_ENABLE_REFERENCE_RENDERER) && defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -85,6 +86,30 @@ inline std::atomic<bool> g_sampledSteal{false};
 inline bool SampledStealRequested() noexcept {
     static const bool env = std::getenv("SVMS_SAMPLED_STEAL") != nullptr;
     return env || g_sampledSteal.load(std::memory_order_relaxed);
+}
+// Note mode (config voices.note_mode, env SVMS_NOTE_MODE; experimental, off by
+// default, read when a VoiceManager initializes).  The voice limit stops being
+// the pool size: the pool gets headroom (NoteModeCapacity), a note-on always
+// takes a free slot and never looks for a victim, and at the start of every
+// block the voices over the limit are released over kNoteModeCullSeconds,
+// chosen in one pass by the default stealer's score (CullToNoteCap).  The
+// steal index is never built; a pool that runs out of headroom falls back to
+// the ordinary steal, and the next cull drops the index again.
+inline std::atomic<bool> g_noteMode{false};
+inline bool NoteModeRequested() noexcept {
+    static const bool env = std::getenv("SVMS_NOTE_MODE") != nullptr;
+    return env || g_noteMode.load(std::memory_order_relaxed);
+}
+constexpr float kNoteModeCullSeconds = 0.010f;
+// The pool behind a note-mode voice limit: twice the limit, and at least
+// 65536 slots over it, so a block's worth of note-ons fits before the cull
+// (a 2048-frame block of Black MIDI brings 30-40k layer launches).
+inline uint32_t NoteModeCapacity(uint32_t limit) noexcept {
+    const uint64_t doubled = static_cast<uint64_t>(limit) * 2u;
+    const uint64_t padded = static_cast<uint64_t>(limit) + 65536u;
+    const uint64_t capacity = doubled > padded ? doubled : padded;
+    return capacity < kMaxPolyphony ? static_cast<uint32_t>(capacity)
+                                    : kMaxPolyphony;
 }
 // Velocity lane 0..5 (thresholds follow velocity^1.7 against 0.22/0.35/0.50/0.62/0.78).
 SVMS_VM_FORCEINLINE uint32_t StealLaneOfVelocity(uint32_t velocity) noexcept {
@@ -795,6 +820,16 @@ public:
     uint32_t GetLaunchLayersHighWater() const { return launchLayersHighWater_; }
     // Logical live ceiling. It may move freely inside (or grow) the pool.
     uint32_t GetVoiceLimit() const { return voiceLimit_; }
+    // Note mode: the configured voice limit (the pool is larger, see
+    // NoteModeCapacity).  0 = note mode off.
+    uint32_t GetNoteCap() const { return noteCap_; }
+    uint64_t GetNoteCullCount() const { return noteCulls_; }
+    // Note mode, called at the start of a block (frame 0, inside the plan
+    // window): releases the voices over the note cap over
+    // kNoteModeCullSeconds, highest steal score first.  Voices already in
+    // their last kNoteModeCullSeconds of release do not count.  Returns the
+    // number released.
+    uint32_t CullToNoteCap();
     bool GrowCapacity(uint32_t capacity);
     // NOTE: phase rotation is no longer applied per-voice at note-on (see
     // PhaseRotator below). Delaying individual voice onsets only rotates
@@ -1333,6 +1368,10 @@ private:
     // in this mode.
     bool bucketSteal_ = false;
     bool sampledSteal_ = false;
+    // Note mode (NoteModeRequested): the voice limit the cull keeps, 0 = off.
+    uint32_t noteCap_ = 0u;
+    uint64_t noteCulls_ = 0u;
+    std::vector<std::pair<float, uint32_t>> cullScratch_;
     uint32_t sampleCursor_ = 0u;
     // Sampled stealing never asks the quietest-first index for a victim, so
     // a full pool that only replaces sampled victims in place lets the index

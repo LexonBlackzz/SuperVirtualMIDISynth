@@ -183,6 +183,10 @@ struct EngineConfig {
     // sample of voices instead of the quietest one. Applied at engine init.
     // Off by default.
     bool sampledSteal;
+    // Note mode (voices.note_mode, experimental): the pool gets headroom over
+    // max_voices so note-ons never steal, and each block releases the voices
+    // over the limit, quietest first. Applied at engine init. Off by default.
+    bool noteMode;
     // audio.mono_downmix: both output channels carry the average of left and
     // right. Live-togglable.
     bool monoDownmix;

@@ -267,6 +267,16 @@ inline bool RenderScalar::PlanWholeVoiceBlock(
                                  &WholeVoiceDeferredGhostFlush, this);
     voices.SetPlanWindow(true);
 
+    // Note mode: the voices over the limit get a short release at frame 0,
+    // before this block's note-ons, through the same deferred-release hook a
+    // note-off at frame 0 takes.
+    if (voices.GetNoteCap() != 0u) {
+        wvEventFrame_ = 0u;
+        wvEventOrdinal_ = 0u;
+        voices.SetCurrentFrame(blockStartFrame);
+        voices.CullToNoteCap();
+    }
+
     // Ingress-order dispatch with the render clock at each event's exact
     // frame: birth ages, steal scores and every driver-side decision see
     // the same values they would see mid-block today.
