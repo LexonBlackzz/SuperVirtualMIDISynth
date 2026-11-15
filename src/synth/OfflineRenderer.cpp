@@ -1313,7 +1313,7 @@ int RunStems(const svms::Options& o, const svms::EngineConfig& cfg) {
     std::vector<uint32_t> tracks;
     {
         MappedMidiFile midi;
-        if (!midi.Open(o.midi.c_str(), error) ||
+        if (!midi.OpenAny(o.midi.c_str(), error) ||
             !ParallelMidiDecoder::NoteTracks(midi, tracks, error)) {
             MachineStatus(o, "ERROR", error);
             std::fprintf(stderr, "error: %s\n", error.c_str());
@@ -1473,7 +1473,7 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig) {
     };
 
     MappedMidiFile midi;
-    if (!midi.Open(o.midi.c_str(), error)) return fail(error);
+    if (!midi.OpenAny(o.midi.c_str(), error)) return fail(error);
 
     MidiStreamDecoder decoder;
     MidiStreamInfo info;

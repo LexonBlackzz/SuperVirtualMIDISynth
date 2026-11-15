@@ -379,6 +379,19 @@ bool MappedMidiFile::Open(const wchar_t* path, std::string& error) {
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (f == INVALID_HANDLE_VALUE) { error = "cannot open MIDI file"; return false; }
+    return Adopt(f, error);
+#else
+    std::wstring_convert<std::codecvt_utf8<wchar_t>> converter;
+    const std::string utf8 = converter.to_bytes(path);
+    const int file = ::open(utf8.c_str(), O_RDONLY);
+    if (file < 0) { error = "cannot open MIDI file"; return false; }
+    return Adopt(file, error);
+#endif
+}
+#if defined(_WIN32)
+bool MappedMidiFile::Adopt(void* file, std::string& error) {
+    Close();
+    HANDLE f = static_cast<HANDLE>(file);
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0) { CloseHandle(f); error = "empty MIDI file"; return false; }
 #if defined(_WIN32) && !defined(_WIN64)
@@ -389,11 +402,11 @@ bool MappedMidiFile::Open(const wchar_t* path, std::string& error) {
     const void* data = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
     if (!data) { CloseHandle(m); CloseHandle(f); error = "cannot map MIDI view"; return false; }
     file_ = f; mapping_ = m; data_ = static_cast<const uint8_t*>(data); size_ = uint64_t(size.QuadPart);
+    return true;
+}
 #else
-    std::wstring_convert<std::codecvt_utf8<wchar_t>> converter;
-    const std::string utf8 = converter.to_bytes(path);
-    const int file = ::open(utf8.c_str(), O_RDONLY);
-    if (file < 0) { error = "cannot open MIDI file"; return false; }
+bool MappedMidiFile::Adopt(int file, std::string& error) {
+    Close();
     struct stat status{};
     if (fstat(file, &status) != 0 || status.st_size <= 0) {
         ::close(file); error = "empty MIDI file"; return false;
@@ -406,9 +419,9 @@ bool MappedMidiFile::Open(const wchar_t* path, std::string& error) {
     file_ = file;
     data_ = static_cast<const uint8_t*>(mapping);
     size_ = static_cast<uint64_t>(status.st_size);
-#endif
     return true;
 }
+#endif
 void MappedMidiFile::Close() {
 #if defined(_WIN32)
     if (data_) UnmapViewOfFile(data_);

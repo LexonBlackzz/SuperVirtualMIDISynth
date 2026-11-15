@@ -47,10 +47,23 @@ public:
     MappedMidiFile(const MappedMidiFile&) = delete;
     MappedMidiFile& operator=(const MappedMidiFile&) = delete;
     bool Open(const wchar_t* path, std::string& error);
+    // Open() for a MIDI that may also be compressed or archived (.xz, .zst,
+    // .gz, .zip, .7z, .tar, nested up to a few layers deep; told apart by
+    // their bytes, not the name).  The MIDI inside is unpacked to a temporary
+    // file next to `path`, deleted when this file closes.  A plain MIDI takes
+    // Open() as is.  Defined in MidiArchive.cpp, which only the offline tools
+    // link.
+    bool OpenAny(const wchar_t* path, std::string& error);
     void Close();
     const uint8_t* Data() const { return data_; }
     uint64_t Size() const { return size_; }
 private:
+    // Maps an open file this object takes over (closed by Close()).
+#if defined(_WIN32)
+    bool Adopt(void* file, std::string& error);
+#else
+    bool Adopt(int file, std::string& error);
+#endif
 #if defined(_WIN32)
     void* file_;
     void* mapping_;

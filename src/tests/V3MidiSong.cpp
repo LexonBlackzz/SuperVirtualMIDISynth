@@ -388,7 +388,7 @@ bool LoadSongFile(const wchar_t* path, uint32_t repetitions,
                   DecodedSong& song, std::string& error,
                   uint64_t keepStart = 0u, uint64_t keepEnd = UINT64_MAX) {
     svms::MappedMidiFile file;
-    if (!file.Open(path, error)) return false;
+    if (!file.OpenAny(path, error)) return false;
     svms::MidiStreamDecoder decoder;
     svms::MidiStreamInfo info;
     std::atomic<bool> cancel{false};

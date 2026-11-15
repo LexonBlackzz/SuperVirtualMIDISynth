@@ -1,5 +1,6 @@
 #include "events/MidiStream.h"
 #include "events/EventCompile.h"
+#include "tests/ArchiveFixtures.h"
 #if defined(_WIN32)
 #include <windows.h>
 #else
@@ -9,6 +10,7 @@
 #endif
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -17,10 +19,9 @@ bool Collect(const svms::PackedMidiEvent& e, void* user) {
     static_cast<std::vector<svms::PackedMidiEvent>*>(user)->push_back(e);
     return true;
 }
-bool WriteFixture(const wchar_t* path) {
-    // Format 1, 480 PPQN. Track 0 establishes 120 BPM then 240 BPM at tick
-    // 480. Track 1 uses running status for the second note-on.
-    static const unsigned char bytes[] = {
+// Format 1, 480 PPQN. Track 0 establishes 120 BPM then 240 BPM at tick
+// 480. Track 1 uses running status for the second note-on.
+const unsigned char kFixtureMidi[] = {
         'M','T','h','d',0,0,0,6,0,1,0,2,1,0xe0,
         'M','T','r','k',0,0,0,19,
         0,0xff,0x51,3,7,0xa1,0x20,
@@ -36,7 +37,8 @@ bool WriteFixture(const wchar_t* path) {
         0x83,0x60,0x90,255,100,
         0x83,0x60,0x80,60,0,
         0,0xff,0x2f,0
-    };
+};
+bool WriteBytes(const wchar_t* path, const unsigned char* bytes, size_t size) {
 #if defined(_WIN32)
     FILE* f = _wfopen(path,L"wb");
 #else
@@ -45,7 +47,48 @@ bool WriteFixture(const wchar_t* path) {
     FILE* f = fopen(utf8.c_str(), "wb");
 #endif
     if(!f)return false;
-    const bool ok=fwrite(bytes,1,sizeof(bytes),f)==sizeof(bytes);fclose(f);return ok;
+    const bool ok=fwrite(bytes,1,size,f)==size;fclose(f);return ok;
+}
+bool WriteFixture(const wchar_t* path) {
+    return WriteBytes(path, kFixtureMidi, sizeof(kFixtureMidi));
+}
+// OpenAny on each compressed fixture must give back the MIDI bytes exactly;
+// a truncated archive must fail with an error.  Returns 0 or a failure code.
+int TestArchives(const wchar_t* path) {
+    // A zstd frame with one raw block (no compression; the CLI is not around
+    // to make a real one): magic, single-segment header with a 1-byte size,
+    // last-block header.
+    std::vector<unsigned char> zstd = {0x28,0xb5,0x2f,0xfd,0x20,
+        static_cast<unsigned char>(sizeof(kFixtureMidi))};
+    const unsigned blockHeader = 1u | (unsigned(sizeof(kFixtureMidi)) << 3);
+    zstd.push_back(static_cast<unsigned char>(blockHeader));
+    zstd.push_back(static_cast<unsigned char>(blockHeader >> 8));
+    zstd.push_back(static_cast<unsigned char>(blockHeader >> 16));
+    zstd.insert(zstd.end(), kFixtureMidi, kFixtureMidi + sizeof(kFixtureMidi));
+    struct Case { const unsigned char* data; size_t size; };
+    const Case cases[] = {
+        {kFixtureXz, sizeof(kFixtureXz)}, {kFixtureGz, sizeof(kFixtureGz)},
+        {kFixture7z, sizeof(kFixture7z)}, {kFixtureZipOfGz, sizeof(kFixtureZipOfGz)},
+        {kFixtureTarXz, sizeof(kFixtureTarXz)}, {zstd.data(), zstd.size()}};
+    int code = 20;
+    for (const Case& c : cases) {
+        ++code;
+        if (!WriteBytes(path, c.data, c.size)) return code;
+        svms::MappedMidiFile file;
+        std::string error;
+        if (!file.OpenAny(path, error)) {
+            std::printf("archive case %d: %s\n", code, error.c_str());
+            return code;
+        }
+        if (file.Size() != sizeof(kFixtureMidi) ||
+            std::memcmp(file.Data(), kFixtureMidi, sizeof(kFixtureMidi)) != 0)
+            return code;
+    }
+    if (!WriteBytes(path, kFixtureXz, sizeof(kFixtureXz) / 2)) return 30;
+    svms::MappedMidiFile broken;
+    std::string error;
+    if (broken.OpenAny(path, error) || error.find(".xz") == std::string::npos) return 31;
+    return 0;
 }
 }
 #if defined(_WIN32)
@@ -90,11 +133,14 @@ int main() {
        info.adjacentExactDuplicateNoteOnCount!=2||info.noteOnFrameCount!=2)return 13;
     std::vector<svms::PackedMidiEvent> events;std::atomic<bool> cancel{false};
     if(!decoder.Decode(file,48000,Collect,&events,&cancel,nullptr,error))return 5;
+    file.Close();
+    const int archives = TestArchives(path);
 #if defined(_WIN32)
     DeleteFileW(path);
 #else
     unlink(temporary);
 #endif
+    if(archives!=0)return archives;
     if(events.size()!=8)return 6;
     if(events[0].outputFrame!=0||events[1].outputFrame!=0||
        events[2].outputFrame!=0||events[3].outputFrame!=0||

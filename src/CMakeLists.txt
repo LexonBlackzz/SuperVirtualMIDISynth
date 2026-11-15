@@ -315,6 +315,24 @@ if(NOT SVMS_XP_COMPAT)
         svms_canonical_engine)
 endif()
 
+# Compressed and archived MIDIs for the offline tools (MappedMidiFile::OpenAny):
+# LZMA SDK 24.09 (.xz, .7z; public domain), zstd 1.5.6 (.zst, decoder only;
+# BSD), miniz 3.0.2 (.gz, .zip; MIT).  The driver DLLs do not link it.
+set(SVMS_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+file(GLOB SVMS_ARCHIVE_DECODER_SOURCES
+    "${SVMS_THIRD_PARTY_DIR}/lzma/*.c"
+    "${SVMS_THIRD_PARTY_DIR}/zstd/common/*.c"
+    "${SVMS_THIRD_PARTY_DIR}/zstd/decompress/*.c"
+    "${SVMS_THIRD_PARTY_DIR}/miniz/miniz.c")
+add_library(svms_midi_archive STATIC events/MidiArchive.cpp
+    ${SVMS_ARCHIVE_DECODER_SOURCES})
+target_include_directories(svms_midi_archive PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${SVMS_GENERATED_DIR}" "${SVMS_THIRD_PARTY_DIR}")
+# Z7_ST: single-threaded LZMA SDK (it changes CXzDecMtProps, so MidiArchive.cpp
+# must see it too).  No zstd assembly: MSVC cannot build its .S file.
+target_compile_definitions(svms_midi_archive PRIVATE
+    Z7_ST ZSTD_DISABLE_ASM NOMINMAX _CRT_SECURE_NO_WARNINGS)
+
 if(NOT WIN32)
     find_package(Threads REQUIRED)
     set(SVMS_CONTROL_SERVER_SOURCES driver/ControlServer.cpp)
@@ -1807,3 +1825,11 @@ if(SVMS_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
 endif()
+
+# The offline readers open compressed MIDIs too (see svms_midi_archive).
+foreach(_svms_archive_user svms_v3_render svms_v3_midi_song svms_policy_lab
+        svms_v3_midi_stream_tests)
+    if(TARGET ${_svms_archive_user})
+        target_link_libraries(${_svms_archive_user} PRIVATE svms_midi_archive)
+    endif()
+endforeach()

@@ -757,7 +757,7 @@ int wmain(int argc, wchar_t** argv) {
 
     svms::MappedMidiFile file;
     std::string error;
-    if (!file.Open(midi.c_str(), error)) {
+    if (!file.OpenAny(midi.c_str(), error)) {
         std::fprintf(stderr, "open failed: %s\n", error.c_str());
         return 3;
     }
