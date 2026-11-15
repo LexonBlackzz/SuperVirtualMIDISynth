@@ -916,7 +916,10 @@ bool RunOffline(const Options& options, const DecodedSong& song,
         svms::g_noteMode.store(liveTuning.noteMode, std::memory_order_relaxed);
     }
 
-    svms::StandaloneSynth synth;
+    // On the heap: the synth is close to the 1 MB default stack by itself, and
+    // GPU stage setup overflowed what was left.
+    const auto synthStorage = std::make_unique<svms::StandaloneSynth>();
+    svms::StandaloneSynth& synth = *synthStorage;
     std::string error;
     if (!synth.Initialize(config, error)) {
         out.error = error;
