@@ -90,9 +90,11 @@ inline bool SampledStealRequested() noexcept {
 // Note mode (config voices.note_mode, env SVMS_NOTE_MODE; experimental, off by
 // default, read when a VoiceManager initializes).  The voice limit stops being
 // the pool size: the pool gets headroom (NoteModeCapacity), a note-on always
-// takes a free slot and never looks for a victim, and at the start of every
-// block the voices over the limit are released over kNoteModeCullSeconds,
-// chosen in one pass by the default stealer's score (CullToNoteCap).  The
+// takes a free slot and never looks for a victim.  At the start of every
+// block the voices are ranked once by the default stealer's score
+// (CullToNoteCap); each note-on that takes the count over the limit then
+// releases the next-ranked voice over kNoteModeCullSeconds at that note-on's
+// frame (CullVoiceAt), so the cuts follow the notes, not the block grid.  The
 // steal index is never built; a pool that runs out of headroom falls back to
 // the ordinary steal, and the next cull drops the index again.
 inline std::atomic<bool> g_noteMode{false};
@@ -826,10 +828,31 @@ public:
     uint64_t GetNoteCullCount() const { return noteCulls_; }
     // Note mode, called at the start of a block (frame 0, inside the plan
     // window): releases the voices over the note cap over
-    // kNoteModeCullSeconds, highest steal score first.  Voices already in
-    // their last kNoteModeCullSeconds of release do not count.  Returns the
-    // number released.
-    uint32_t CullToNoteCap();
+    // kNoteModeCullSeconds, highest steal score first, and queues the next
+    // `queueDepth` ranked voices for this block's note-ons.  Voices already
+    // in their last kNoteModeCullSeconds of release do not count.  Returns
+    // the number released.
+    uint32_t CullToNoteCap(uint32_t queueDepth = 0u);
+    // Voices over the note cap right now (launches since CullToNoteCap count,
+    // culls since then do not).
+    uint32_t NoteCapExcess() const {
+        if (noteCap_ == 0u) return 0u;
+        const int64_t live = static_cast<int64_t>(noteLiveBase_) +
+            static_cast<int64_t>(activeCount_) -
+            static_cast<int64_t>(noteActiveBase_) -
+            static_cast<int64_t>(noteCulledInBlock_);
+        return live > static_cast<int64_t>(noteCap_)
+            ? static_cast<uint32_t>(live - noteCap_) : 0u;
+    }
+    // Next queued victim that still holds the voice it was ranked with.
+    VoiceHandle PopNoteCullVictim();
+    // Releases `handle` over kNoteModeCullSeconds from the current event.  An
+    // Active voice takes the ordinary deferred release; a voice already
+    // releasing only gets its tail shortened, which the caller schedules at
+    // the frame (returns true for that case).
+    bool CullVoiceAt(VoiceHandle handle, uint32_t frameOffset);
+    float NoteCullDecay() const { return noteCullDecay_; }
+    uint32_t NoteCullSamples() const { return noteCullSamples_; }
     bool GrowCapacity(uint32_t capacity);
     // NOTE: phase rotation is no longer applied per-voice at note-on (see
     // PhaseRotator below). Delaying individual voice onsets only rotates
@@ -1371,7 +1394,19 @@ private:
     // Note mode (NoteModeRequested): the voice limit the cull keeps, 0 = off.
     uint32_t noteCap_ = 0u;
     uint64_t noteCulls_ = 0u;
-    std::vector<std::pair<float, uint32_t>> cullScratch_;
+    struct CullCandidate {
+        float key;
+        uint32_t handle;
+        uint32_t playIndex;
+    };
+    std::vector<CullCandidate> cullScratch_;
+    uint32_t cullQueuePos_ = 0u;
+    uint32_t cullQueueEnd_ = 0u;
+    uint32_t noteLiveBase_ = 0u;
+    uint32_t noteActiveBase_ = 0u;
+    uint32_t noteCulledInBlock_ = 0u;
+    float noteCullDecay_ = 0.0f;
+    uint32_t noteCullSamples_ = 0u;
     uint32_t sampleCursor_ = 0u;
     // Sampled stealing never asks the quietest-first index for a victim, so
     // a full pool that only replaces sampled victims in place lets the index

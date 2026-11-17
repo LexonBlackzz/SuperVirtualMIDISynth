@@ -155,6 +155,7 @@ struct Options {
     uint32_t gpuMinVoices = 4096u;
     bool gpuSort = true;                // --gpu-sort 0|1: order GPU lists by sample region
     uint32_t gpuDeadlinePercent = 0u;   // 0 = wait for the GPU
+    bool pace = false;                  // --pace: sleep out each block period, like a live callback
     uint32_t bulkAdmissionPercent = 0u; // --bulk-admission P: 0 = off
     const char* dumpAudio = nullptr;    // --dump-audio P: raw float32 L then R of blocks 24..31
     float halfRateBand = 0.0f;          // --half-rate F: half-rate bus, assumed band fraction F (0 = off)
@@ -267,6 +268,8 @@ bool ParseOptions(int argc, char** argv, Options& options) {
             options.gpuSort = on != 0u;
         } else if (std::strcmp(argv[i], "--gpu-min") == 0) {
             if (!nextNumber(options.gpuMinVoices)) return false;
+        } else if (std::strcmp(argv[i], "--pace") == 0) {
+            options.pace = true;
         } else if (std::strcmp(argv[i], "--gpu-deadline") == 0) {
             if (!nextNumber(options.gpuDeadlinePercent)) return false;
         } else if (std::strcmp(argv[i], "--backend") == 0) {
@@ -1445,6 +1448,16 @@ int main(int argc, char** argv) {
                 (std::max)(maximumConsecutiveOverruns, consecutiveOverruns);
         } else {
             consecutiveOverruns = 0u;
+        }
+        if (options.pace && elapsed < budgetSeconds) {
+            // Sleep out the rest of the period the way a live audio callback
+            // does, so a GPU sees the same idle gaps it sees in playback.
+            static HANDLE timer = CreateWaitableTimerExW(
+                nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>((budgetSeconds - elapsed) * 1.0e7);
+            if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+                WaitForSingleObject(timer, INFINITE);
         }
     }
 

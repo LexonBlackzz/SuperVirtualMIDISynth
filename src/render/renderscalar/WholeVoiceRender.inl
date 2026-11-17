@@ -734,11 +734,20 @@ inline void RenderScalar::RenderWholeVoiceRow(
         }
         if (releaseFrame != UINT32_MAX && cursor == releaseFrame &&
             cursor < frameCount) {
-            // Exact-frame deferred release flip.
-            v.state[handle] =
-                static_cast<uint8_t>(VoiceState::Releasing);
-            if (v.loopMode[handle] == 3u)
-                v.loopEnabled[handle] = 0u;
+            if (v.state[handle] ==
+                static_cast<uint8_t>(VoiceState::Releasing)) {
+                // Note-mode cull of a voice already in its release: the
+                // tail shortens from this frame.
+                v.releaseDecay[handle] = voices.NoteCullDecay();
+                v.releaseSamplesRemaining[handle] = (std::min)(
+                    v.releaseSamplesRemaining[handle], voices.NoteCullSamples());
+            } else {
+                // Exact-frame deferred release flip.
+                v.state[handle] =
+                    static_cast<uint8_t>(VoiceState::Releasing);
+                if (v.loopMode[handle] == 3u)
+                    v.loopEnabled[handle] = 0u;
+            }
             releaseFrame = UINT32_MAX;
         }
         // Apply every op landing on this frame (ingress order).  With the gain
@@ -1108,10 +1117,19 @@ inline void RenderScalar::WholeVoiceJobThunk(uint32_t jobIndex,
                         renderer->wvExcites_[exIdx].next, ghostPlayIndex);
                 }
                 if (releaseFrame != UINT32_MAX && cursor == releaseFrame) {
-                    g.state[ghost] =
-                        static_cast<uint8_t>(VoiceState::Releasing);
-                    if (g.loopMode[ghost] == 3u)
-                        g.loopEnabled[ghost] = 0u;
+                    if (g.state[ghost] ==
+                        static_cast<uint8_t>(VoiceState::Releasing)) {
+                        // Note-mode cull carried over by the displacement.
+                        g.releaseDecay[ghost] = ctx->voices->NoteCullDecay();
+                        g.releaseSamplesRemaining[ghost] = (std::min)(
+                            g.releaseSamplesRemaining[ghost],
+                            ctx->voices->NoteCullSamples());
+                    } else {
+                        g.state[ghost] =
+                            static_cast<uint8_t>(VoiceState::Releasing);
+                        if (g.loopMode[ghost] == 3u)
+                            g.loopEnabled[ghost] = 0u;
+                    }
                     releaseFrame = UINT32_MAX;
                 }
                 while (opIdx < opEnd &&

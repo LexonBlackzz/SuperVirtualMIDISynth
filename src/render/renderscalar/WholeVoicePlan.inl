@@ -269,13 +269,36 @@ inline bool RenderScalar::PlanWholeVoiceBlock(
 
     // Note mode: the voices over the limit get a short release at frame 0,
     // before this block's note-ons, through the same deferred-release hook a
-    // note-off at frame 0 takes.
-    if (voices.GetNoteCap() != 0u) {
+    // note-off at frame 0 takes; the next-ranked voices wait in a queue for
+    // the note-ons that take the count over the limit later in the block.
+    const bool noteMode = voices.GetNoteCap() != 0u;
+    if (noteMode) {
         wvEventFrame_ = 0u;
         wvEventOrdinal_ = 0u;
         voices.SetCurrentFrame(blockStartFrame);
-        voices.CullToNoteCap();
+        // A note-on can launch several layers; a queue that runs dry leaves
+        // the rest to the next block's frame-0 cull.
+        const uint64_t depth = static_cast<uint64_t>(eventCount) * 2u;
+        voices.CullToNoteCap(depth > UINT32_MAX ? UINT32_MAX
+                                                : static_cast<uint32_t>(depth));
     }
+    // Releases the voices over the limit at the current event's frame.  A
+    // voice that already has a flip in this block (a note-off earlier in the
+    // block) is passed over: its release must start where the note-off put
+    // it.  A voice already releasing gets the flip frame without an op entry;
+    // the row renderer shortens its tail there.
+    const auto cullAtEvent = [&]() {
+        for (uint32_t over = voices.NoteCapExcess(); over != 0u;) {
+            const VoiceHandle victim = voices.PopNoteCullVictim();
+            if (victim == kInvalidVoice) break;
+            if (victim >= wvHandleCapacity_ ||
+                wvReleaseFrame_[victim] != UINT32_MAX)
+                continue;
+            if (voices.CullVoiceAt(victim, wvEventFrame_))
+                wvReleaseFrame_[victim] = wvEventFrame_;
+            --over;
+        }
+    };
 
     // Ingress-order dispatch with the render clock at each event's exact
     // frame: birth ages, steal scores and every driver-side decision see
@@ -315,6 +338,7 @@ inline bool RenderScalar::PlanWholeVoiceBlock(
                 dispatcher_(event, event.frameOffset, dispatcherUserData_);
             ++i;
         }
+        if (noteMode) cullAtEvent();
     }
 
     voices.SetLaunchStagingActive(false);

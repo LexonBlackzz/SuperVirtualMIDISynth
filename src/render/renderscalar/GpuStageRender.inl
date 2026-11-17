@@ -55,6 +55,11 @@ inline bool RenderScalar::GpuRowBlockOk(const VoiceSoA& v, uint32_t h,
                                         bool stagedPending,
                                         bool timelineOk) const {
     if (!timelineOk && GpuRowHasTimeline(h)) return false;
+    // A release flip on a row already releasing is a note-mode cull (its tail
+    // shortens mid-block): only the CPU row renderer does that.
+    if (wvReleaseFrame_[h] != UINT32_MAX &&
+        v.state[h] == static_cast<uint8_t>(VoiceState::Releasing))
+        return false;
     if (stagedPending && v.staged[h] != 0u) return false;
     const uint8_t channelRaw = v.channel[h];
     const uint32_t channel = channelRaw < kChannelCount ? channelRaw

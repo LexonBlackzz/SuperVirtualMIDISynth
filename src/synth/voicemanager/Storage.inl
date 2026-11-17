@@ -291,7 +291,15 @@ inline void VoiceManager::CopyFrom(const VoiceManager& other) {
     sampledSteal_ = other.sampledSteal_;
     noteCap_ = other.noteCap_;
     noteCulls_ = other.noteCulls_;
+    cullScratch_ = other.cullScratch_;
     cullScratch_.reserve(other.cullScratch_.capacity());
+    cullQueuePos_ = other.cullQueuePos_;
+    cullQueueEnd_ = other.cullQueueEnd_;
+    noteLiveBase_ = other.noteLiveBase_;
+    noteActiveBase_ = other.noteActiveBase_;
+    noteCulledInBlock_ = other.noteCulledInBlock_;
+    noteCullDecay_ = other.noteCullDecay_;
+    noteCullSamples_ = other.noteCullSamples_;
     sampleCursor_ = other.sampleCursor_;
     sampleFailFrame_ = other.sampleFailFrame_;
     sampleFailLevel_ = other.sampleFailLevel_;
@@ -366,6 +374,8 @@ inline bool VoiceManager::Initialize(uint32_t maxVoices, uint32_t sampleRate) {
     const uint32_t capacity = noteMode ? NoteModeCapacity(requested) : requested;
     noteCap_ = 0u;
     noteCulls_ = 0u;
+    cullQueuePos_ = cullQueueEnd_ = 0u;
+    noteLiveBase_ = noteActiveBase_ = noteCulledInBlock_ = 0u;
     if (requested == 0u || !v.Reserve(capacity) ||
         !ReserveMetadata(capacity)) {
         maxVoices_ = 0u;
@@ -852,17 +862,21 @@ inline uint32_t VoiceManager::EnforceVoiceLimit(uint32_t maxReleases,
     return released;
 }
 
-inline uint32_t VoiceManager::CullToNoteCap() {
+inline uint32_t VoiceManager::CullToNoteCap(uint32_t queueDepth) {
     // A fallback steal (pool out of headroom) may have built the index; the
     // launches of the coming block should not maintain it.
     stealHeapValid_ = false;
     stealVolatileHeapValid_ = false;
-    if (noteCap_ == 0u || activeCount_ <= noteCap_) return 0u;
+    cullQueuePos_ = cullQueueEnd_ = 0u;
+    noteActiveBase_ = activeCount_;
+    noteLiveBase_ = activeCount_;
+    noteCulledInBlock_ = 0u;
+    if (noteCap_ == 0u) return 0u;
+    // This block cannot reach the cap: skip the ranking pass.
+    if (static_cast<uint64_t>(activeCount_) + queueDepth <= noteCap_) return 0u;
     ++stealPeekEpoch_;
-    const float releaseDecay =
-        MakeReleaseDecay(kNoteModeCullSeconds, sampleRate_);
-    const uint32_t releaseSamples =
-        MakeReleaseSamples(kNoteModeCullSeconds, sampleRate_);
+    noteCullDecay_ = MakeReleaseDecay(kNoteModeCullSeconds, sampleRate_);
+    noteCullSamples_ = MakeReleaseSamples(kNoteModeCullSeconds, sampleRate_);
     cullScratch_.clear();
     for (uint32_t position = 0u; position < activeCount_; ++position) {
         const uint32_t handle = activeList_[position];
@@ -870,34 +884,67 @@ inline uint32_t VoiceManager::CullToNoteCap() {
         // A voice in the last stretch of its release (an earlier cull, or a
         // natural release about to end) is already on its way out.
         if (v.state[handle] == static_cast<uint8_t>(VoiceState::Releasing) &&
-            v.releaseSamplesRemaining[handle] <= releaseSamples)
+            v.releaseSamplesRemaining[handle] <= noteCullSamples_)
             continue;
-        cullScratch_.emplace_back(
-            ComputeStableStealKey(static_cast<VoiceHandle>(handle)), handle);
+        cullScratch_.push_back({ComputeStableStealKey(
+                                    static_cast<VoiceHandle>(handle)),
+                                handle, v.playIndex[handle]});
     }
-    if (cullScratch_.size() <= noteCap_) return 0u;
-    const size_t excess = cullScratch_.size() - noteCap_;
+    const uint32_t live = static_cast<uint32_t>(cullScratch_.size());
+    noteLiveBase_ = live;
+    const uint32_t excess = live > noteCap_ ? live - noteCap_ : 0u;
+    const uint32_t ranked =
+        excess + (std::min)(queueDepth, live - excess);
+    if (ranked == 0u) return 0u;
     // The default stealer takes the highest key first; ties go to the lower
     // handle so the choice does not depend on the selection algorithm.
-    const auto first = [](const std::pair<float, uint32_t>& a,
-                          const std::pair<float, uint32_t>& b) {
-        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    const auto first = [](const CullCandidate& a, const CullCandidate& b) {
+        return a.key != b.key ? a.key > b.key : a.handle < b.handle;
     };
-    std::nth_element(cullScratch_.begin(),
-                     cullScratch_.begin() + static_cast<ptrdiff_t>(excess),
-                     cullScratch_.end(), first);
-    for (size_t i = 0u; i < excess; ++i) {
-        const VoiceHandle victim = static_cast<VoiceHandle>(cullScratch_[i].second);
+    std::partial_sort(cullScratch_.begin(),
+                      cullScratch_.begin() + static_cast<ptrdiff_t>(ranked),
+                      cullScratch_.end(), first);
+    for (uint32_t i = 0u; i < excess; ++i) {
+        const VoiceHandle victim =
+            static_cast<VoiceHandle>(cullScratch_[i].handle);
         v.heldBySustain[victim] = 0u;
         v.heldBySostenuto[victim] = 0u;
         v.releaseStartInBlock[victim] = 0u;
-        v.releaseDecay[victim] = releaseDecay;
-        v.releaseSamplesRemaining[victim] = releaseSamples;
+        v.releaseDecay[victim] = noteCullDecay_;
+        v.releaseSamplesRemaining[victim] = noteCullSamples_;
         if (v.state[victim] == static_cast<uint8_t>(VoiceState::Active))
             StartRelease(victim);
     }
     noteCulls_ += excess;
-    return static_cast<uint32_t>(excess);
+    noteCulledInBlock_ = excess;
+    cullQueuePos_ = excess;
+    cullQueueEnd_ = ranked;
+    return excess;
+}
+
+inline VoiceHandle VoiceManager::PopNoteCullVictim() {
+    while (cullQueuePos_ < cullQueueEnd_) {
+        const CullCandidate& c = cullScratch_[cullQueuePos_++];
+        if (v.state[c.handle] != static_cast<uint8_t>(VoiceState::Free) &&
+            v.playIndex[c.handle] == c.playIndex)
+            return static_cast<VoiceHandle>(c.handle);
+    }
+    return kInvalidVoice;
+}
+
+inline bool VoiceManager::CullVoiceAt(VoiceHandle handle, uint32_t frameOffset) {
+    ++stealPeekEpoch_;
+    ++noteCulls_;
+    ++noteCulledInBlock_;
+    if (v.state[handle] == static_cast<uint8_t>(VoiceState::Releasing))
+        return true;
+    // Active: the release fields are read only after the release flip at
+    // this frame, so writing them now is exact.
+    v.releaseStartInBlock[handle] = frameOffset;
+    v.releaseDecay[handle] = noteCullDecay_;
+    v.releaseSamplesRemaining[handle] = noteCullSamples_;
+    StartRelease(handle);
+    return false;
 }
 
 #if defined(SVMS_ENABLE_REFERENCE_RENDERER)

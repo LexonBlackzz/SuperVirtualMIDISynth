@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -72,7 +73,8 @@ namespace {
     X(CmdPushConstants) X(CmdDispatch) X(CmdCopyBuffer)       \
     X(CmdPipelineBarrier) X(QueueSubmit) X(QueueWaitIdle) X(CreateFence)       \
     X(DestroyFence) X(ResetFences) X(GetFenceStatus) X(WaitForFences)          \
-    X(DeviceWaitIdle)
+    X(DeviceWaitIdle) X(CreateQueryPool) X(DestroyQueryPool)                   \
+    X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults)
 
 struct VkFns {
     PFN_vkGetInstanceProcAddr GetInstanceProcAddr = nullptr;
@@ -143,7 +145,43 @@ private:
         uint32_t slot = 0u;
         uint32_t count = 0u, envCount = 0u, frames = 0u;
         uint32_t listBase = 0u, envBase = 0u;
+        uint32_t query = 0u;          // trace: first of two timestamp queries
+        int64_t submitQpc = 0;        // trace: QPC just before vkQueueSubmit
+        int64_t submittedQpc = 0;     // trace: QPC just after it returned
     };
+
+    // SVMS_GPU_TRACE=1: per-part timestamps (GPU start/end mapped onto QPC with
+    // VK_EXT_calibrated_timestamps) and a summary line every kTraceEvery parts in
+    // %TEMP%\svms_gpu_trace.log.  Measurement only.
+    static constexpr uint32_t kTraceRing = 64u;
+    static constexpr uint32_t kTraceEvery = 500u;
+    struct TraceSample {
+        double submitCall, toStart, exec, toSeen, total, idleBefore;
+    };
+    void TraceInit();
+    void TraceCalibrate();
+    int64_t GpuToQpc(uint64_t ticks) const;
+    void TraceCollect(const Part& p, int64_t seenQpc);
+    void TraceFlush();
+    bool trace_ = false;
+    VkQueryPool tracePool_ = VK_NULL_HANDLE;
+    uint32_t traceNext_ = 0u;
+    uint32_t pendingQuery_ = 0u;
+    uint64_t tsMask_ = ~0ull;
+    double tsPeriodNs_ = 1.0;
+    double qpcPerNs_ = 0.0;
+    PFN_vkGetCalibratedTimestampsEXT getCalibrated_ = nullptr;
+    uint64_t calGpu_ = 0u;
+    int64_t calQpc_ = 0;
+    int64_t lastCalQpc_ = 0;
+    int64_t lastGpuEndQpc_ = 0;
+    std::vector<TraceSample> traceSamples_;
+
+    // SVMS_GPU_SHARED_DEVICE=1: every backend in the process shares one
+    // instance and device and takes its own queue of the compute family.
+    bool shared_ = false;     // this backend uses the process-wide device
+    bool adopted_ = false;    // ... and did not create it
+    bool sharedRef_ = false;  // holds one of the shared device's references
 
     bool Ok(VkResult r, const char* what);
     bool LoadLibraryAndInstance(std::string& error);
@@ -196,6 +234,32 @@ private:
     std::string name_ = "vulkan";
     bool created_ = false;
 };
+
+struct SharedDevice {
+    std::mutex m;
+    uint32_t refs = 0u;
+    VkFns vk;
+#if defined(_WIN32)
+    HMODULE lib = nullptr;
+#else
+    void* lib = nullptr;
+#endif
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t family = 0u;
+    uint32_t queueCount = 1u;
+    uint32_t nextQueue = 0u;
+    VkPhysicalDeviceMemoryProperties memProps = {};
+    VkDeviceSize maxStorageRange = 0u;
+    bool subgroup32 = false;
+    std::string name;
+    PFN_vkGetCalibratedTimestampsEXT calibrated = nullptr;
+};
+SharedDevice& Shared() {
+    static SharedDevice s;
+    return s;
+}
 
 template <typename F>
 bool Fetch(void* lib, F& slot, const char* name) {
@@ -345,19 +409,53 @@ bool VulkanBackend::PickDevice(uint32_t adapterIndex, std::string& error) {
 }
 
 bool VulkanBackend::CreateDeviceObjects(std::string& error) {
-    const float priority = 1.0f;
+    trace_ = std::getenv("SVMS_GPU_TRACE") != nullptr;
+    uint32_t queueIndex = 0u;
+    bool ok = true;
+    if (adopted_) {
+        SharedDevice& g = Shared();
+        queueIndex = g.nextQueue++ % g.queueCount;
+        getCalibrated_ = g.calibrated;
+        vk_.GetDeviceQueue(device_, family_, queueIndex, &queue_);
+        if (trace_) TraceInit();
+    } else {
+    uint32_t queueCount = 1u;
+    if (shared_) {
+        uint32_t qn = 0u;
+        vk_.GetPhysicalDeviceQueueFamilyProperties(phys_, &qn, nullptr);
+        std::vector<VkQueueFamilyProperties> fams(qn);
+        if (qn) vk_.GetPhysicalDeviceQueueFamilyProperties(phys_, &qn, fams.data());
+        if (family_ < qn) queueCount = (std::max)(1u, (std::min)(8u, fams[family_].queueCount));
+        Shared().queueCount = queueCount;
+        Shared().nextQueue = 1u;
+    }
+    const float priorities[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = family_;
-    qci.queueCount = 1u;
-    qci.pQueuePriorities = &priority;
+    qci.queueCount = queueCount;
+    qci.pQueuePriorities = priorities;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1u;
     dci.pQueueCreateInfos = &qci;
+    const char* calibratedExt = VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+    if (trace_ || shared_) {
+        auto enumExt = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            vk_.GetInstanceProcAddr(instance_, "vkEnumerateDeviceExtensionProperties"));
+        uint32_t n = 0u;
+        if (enumExt) enumExt(phys_, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        if (n) enumExt(phys_, nullptr, &n, exts.data());
+        for (const VkExtensionProperties& e : exts) {
+            if (std::strcmp(e.extensionName, calibratedExt) == 0) {
+                dci.enabledExtensionCount = 1u;
+                dci.ppEnabledExtensionNames = &calibratedExt;
+            }
+        }
+    }
     if (!Ok(vk_.CreateDevice(phys_, &dci, nullptr, &device_), "device")) {
         error = name_;
         return false;
     }
-    bool ok = true;
 #define X(n) ok = (vk_.n = reinterpret_cast<PFN_vk##n>( \
                        vk_.GetDeviceProcAddr(device_, "vk" #n))) != nullptr && ok;
     SVMS_VK_DEVICE_FNS(X)
@@ -367,6 +465,12 @@ bool VulkanBackend::CreateDeviceObjects(std::string& error) {
         return false;
     }
     vk_.GetDeviceQueue(device_, family_, 0u, &queue_);
+    if (dci.enabledExtensionCount != 0u)
+        getCalibrated_ = reinterpret_cast<PFN_vkGetCalibratedTimestampsEXT>(
+            vk_.GetDeviceProcAddr(device_, "vkGetCalibratedTimestampsEXT"));
+    if (trace_) TraceInit();
+    }
+    (void)queueIndex;
 
     VkDescriptorSetLayoutBinding binds[kBindings];
     for (uint32_t i = 0u; i < kBindings; ++i) {
@@ -443,10 +547,47 @@ bool VulkanBackend::CreateDeviceObjects(std::string& error) {
 
 bool VulkanBackend::Init(uint32_t adapterIndex, std::string& error) {
     created_ = true;
-    if (!LoadLibraryAndInstance(error) || !PickDevice(adapterIndex, error) ||
+    shared_ = std::getenv("SVMS_GPU_SHARED_DEVICE") != nullptr;
+    std::unique_lock<std::mutex> lock;
+    if (shared_) {
+        SharedDevice& g = Shared();
+        lock = std::unique_lock<std::mutex>(g.m);
+        if (g.refs != 0u) {
+            adopted_ = true;
+            vk_ = g.vk;
+            lib_ = g.lib;
+            instance_ = g.instance;
+            phys_ = g.phys;
+            device_ = g.device;
+            family_ = g.family;
+            memProps_ = g.memProps;
+            maxStorageRange_ = g.maxStorageRange;
+            subgroup32_ = g.subgroup32;
+            name_ = g.name;
+        }
+    }
+    if ((!adopted_ && (!LoadLibraryAndInstance(error) || !PickDevice(adapterIndex, error))) ||
         !CreateDeviceObjects(error)) {
         if (error.empty()) error = name_;
         return false;
+    }
+    if (shared_) {
+        SharedDevice& g = Shared();
+        if (!adopted_) {
+            g.vk = vk_;
+            g.lib = lib_;
+            g.instance = instance_;
+            g.phys = phys_;
+            g.device = device_;
+            g.family = family_;
+            g.memProps = memProps_;
+            g.maxStorageRange = maxStorageRange_;
+            g.subgroup32 = subgroup32_;
+            g.name = name_;
+            g.calibrated = getCalibrated_;
+        }
+        ++g.refs;
+        sharedRef_ = true;
     }
     return true;
 }
@@ -546,6 +687,10 @@ void VulkanBackend::UpdateDescriptors() {
 }
 
 void VulkanBackend::WaitIdle() {
+    if (shared_) {
+        if (queue_) vk_.QueueWaitIdle(queue_);
+        return;
+    }
     if (device_) vk_.DeviceWaitIdle(device_);
 }
 
@@ -675,6 +820,12 @@ bool VulkanBackend::OpenBlock() {
 bool VulkanBackend::Recording(VkCommandBuffer& cmd, VkFence& fence) {
     if (!pending_) {
         if (!BeginOp(pendingCmd_, pendingFence_)) return false;
+        if (tracePool_) {
+            pendingQuery_ = (traceNext_++ % kTraceRing) * 2u;
+            vk_.CmdResetQueryPool(pendingCmd_, tracePool_, pendingQuery_, 2u);
+            vk_.CmdWriteTimestamp(pendingCmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                  tracePool_, pendingQuery_);
+        }
         Barrier(pendingCmd_, false);
         pending_ = true;
     }
@@ -857,9 +1008,18 @@ bool VulkanBackend::Submit(const uint32_t* list, uint32_t count, const uint32_t*
     }
     Barrier(cmd, true);
     pending_ = false;
+    if (tracePool_)
+        vk_.CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tracePool_,
+                              pendingQuery_ + 1u);
+    LARGE_INTEGER submitQpc{}, submittedQpc{};
+    QueryPerformanceCounter(&submitQpc);
     if (!EndOp(cmd, fence)) return false;
+    QueryPerformanceCounter(&submittedQpc);
 
     Part& p = parts_[part];
+    p.query = pendingQuery_;
+    p.submitQpc = submitQpc.QuadPart;
+    p.submittedQpc = submittedQpc.QuadPart;
     p.fence = fence;
     p.submitted = true;
     p.slot = curSlot_;
@@ -922,6 +1082,11 @@ Result VulkanBackend::Collect(uint64_t timeoutMicros, const float** mixLR,
         // back.
         if (spins > 2000u) std::this_thread::yield();
     }
+    if (tracePool_) {
+        LARGE_INTEGER seen{};
+        QueryPerformanceCounter(&seen);
+        TraceCollect(p, seen.QuadPart);
+    }
     Slot& s = slots_[p.slot];
     for (Buf* b : {&s.mixRead, &s.dynRead, &s.envDynRead}) {
         if (b->coherent) continue;
@@ -938,10 +1103,106 @@ Result VulkanBackend::Collect(uint64_t timeoutMicros, const float** mixLR,
     return Result::Ok;
 }
 
+void VulkanBackend::TraceInit() {
+    uint32_t qn = 0u;
+    vk_.GetPhysicalDeviceQueueFamilyProperties(phys_, &qn, nullptr);
+    std::vector<VkQueueFamilyProperties> fams(qn);
+    if (qn) vk_.GetPhysicalDeviceQueueFamilyProperties(phys_, &qn, fams.data());
+    const uint32_t bits = family_ < qn ? fams[family_].timestampValidBits : 0u;
+    if (bits == 0u) return;
+    tsMask_ = bits >= 64u ? ~0ull : ((1ull << bits) - 1ull);
+    VkPhysicalDeviceProperties props;
+    vk_.GetPhysicalDeviceProperties(phys_, &props);
+    tsPeriodNs_ = props.limits.timestampPeriod;
+    LARGE_INTEGER f{};
+    QueryPerformanceFrequency(&f);
+    qpcPerNs_ = static_cast<double>(f.QuadPart) / 1.0e9;
+    VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qi.queryCount = kTraceRing * 2u;
+    if (vk_.CreateQueryPool(device_, &qi, nullptr, &tracePool_) != VK_SUCCESS)
+        tracePool_ = VK_NULL_HANDLE;
+    traceSamples_.reserve(kTraceEvery);
+    TraceCalibrate();
+}
+
+void VulkanBackend::TraceCalibrate() {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    lastCalQpc_ = now.QuadPart;
+    if (!getCalibrated_) return;
+    VkCalibratedTimestampInfoEXT infos[2] = {
+        {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, nullptr, VK_TIME_DOMAIN_DEVICE_EXT},
+        {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, nullptr,
+         VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT}};
+    uint64_t ts[2] = {};
+    uint64_t deviation = 0u;
+    if (getCalibrated_(device_, 2u, infos, ts, &deviation) == VK_SUCCESS) {
+        calGpu_ = ts[0];
+        calQpc_ = static_cast<int64_t>(ts[1]);
+    }
+}
+
+int64_t VulkanBackend::GpuToQpc(uint64_t ticks) const {
+    const int64_t d = static_cast<int64_t>((ticks - calGpu_) & tsMask_) -
+                      (((ticks - calGpu_) & tsMask_) > (tsMask_ >> 1)
+                           ? static_cast<int64_t>(tsMask_) + 1 : 0);
+    return calQpc_ + static_cast<int64_t>(static_cast<double>(d) * tsPeriodNs_ * qpcPerNs_);
+}
+
+void VulkanBackend::TraceCollect(const Part& p, int64_t seenQpc) {
+    uint64_t ts[2] = {};
+    if (vk_.GetQueryPoolResults(device_, tracePool_, p.query, 2u, sizeof(ts), ts,
+                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+    const double us = 1.0 / (qpcPerNs_ * 1000.0);
+    const int64_t start = GpuToQpc(ts[0]);
+    const int64_t end = GpuToQpc(ts[1]);
+    TraceSample s;
+    s.submitCall = (p.submittedQpc - p.submitQpc) * us;
+    s.toStart = getCalibrated_ ? (start - p.submitQpc) * us : -1.0;
+    s.exec = static_cast<double>((ts[1] - ts[0]) & tsMask_) * tsPeriodNs_ / 1000.0;
+    s.toSeen = getCalibrated_ ? (seenQpc - end) * us : -1.0;
+    s.total = (seenQpc - p.submitQpc) * us;
+    s.idleBefore = lastGpuEndQpc_ != 0 && getCalibrated_ ? (start - lastGpuEndQpc_) * us : -1.0;
+    lastGpuEndQpc_ = end;
+    traceSamples_.push_back(s);
+    if (traceSamples_.size() >= kTraceEvery) TraceFlush();
+    if ((seenQpc - lastCalQpc_) * us > 1.0e6) TraceCalibrate();
+}
+
+void VulkanBackend::TraceFlush() {
+    if (traceSamples_.empty()) return;
+    char path[MAX_PATH + 32];
+    const DWORD n = GetTempPathA(MAX_PATH, path);
+    if (n == 0u || n > MAX_PATH) return;
+    strcat_s(path, sizeof(path), "svms_gpu_trace.log");
+    FILE* file = nullptr;
+    if (fopen_s(&file, path, "a") != 0 || !file) return;
+    std::fprintf(file, "[pid %lu dev %p] n=%zu",
+                 static_cast<unsigned long>(GetCurrentProcessId()),
+                 static_cast<void*>(this), traceSamples_.size());
+    const char* names[6] = {"submit_call", "to_start", "exec", "to_seen", "total", "idle_before"};
+    for (int k = 0; k < 6; ++k) {
+        std::vector<double> v;
+        v.reserve(traceSamples_.size());
+        for (const TraceSample& s : traceSamples_) v.push_back((&s.submitCall)[k]);
+        std::sort(v.begin(), v.end());
+        const auto at = [&](double q) { return v[static_cast<size_t>(q * (v.size() - 1u))]; };
+        std::fprintf(file, " | %s p50=%.0f p90=%.0f p99=%.0f", names[k], at(0.5), at(0.9), at(0.99));
+    }
+    std::fprintf(file, " (us)\n");
+    std::fclose(file);
+    traceSamples_.clear();
+}
+
 void VulkanBackend::Shutdown() {
     if (!created_) return;
     if (device_) {
         WaitIdle();
+        TraceFlush();
+        if (tracePool_) vk_.DestroyQueryPool(device_, tracePool_, nullptr);
+        tracePool_ = VK_NULL_HANDLE;
         for (Slot& s : slots_) {
             for (VkFence f : s.fences) vk_.DestroyFence(device_, f, nullptr);
             if (s.pool) vk_.DestroyCommandPool(device_, s.pool, nullptr);
@@ -959,8 +1220,28 @@ void VulkanBackend::Shutdown() {
         if (descPool_) vk_.DestroyDescriptorPool(device_, descPool_, nullptr);
         if (pipeLayout_) vk_.DestroyPipelineLayout(device_, pipeLayout_, nullptr);
         if (setLayout_) vk_.DestroyDescriptorSetLayout(device_, setLayout_, nullptr);
-        vk_.DestroyDevice(device_, nullptr);
     }
+    bool ownsDevice = !adopted_;
+    if (shared_) {
+        SharedDevice& g = Shared();
+        std::lock_guard<std::mutex> lock(g.m);
+        if (sharedRef_) {
+            sharedRef_ = false;
+            ownsDevice = --g.refs == 0u;
+            if (ownsDevice) {
+                g.device = VK_NULL_HANDLE;
+                g.instance = VK_NULL_HANDLE;
+                g.nextQueue = 0u;
+            }
+        }
+    }
+    if (!ownsDevice) {
+        device_ = VK_NULL_HANDLE;
+        instance_ = VK_NULL_HANDLE;
+        created_ = false;
+        return;
+    }
+    if (device_) vk_.DestroyDevice(device_, nullptr);
     if (instance_ && vk_.DestroyInstance) vk_.DestroyInstance(instance_, nullptr);
     device_ = VK_NULL_HANDLE;
     instance_ = VK_NULL_HANDLE;

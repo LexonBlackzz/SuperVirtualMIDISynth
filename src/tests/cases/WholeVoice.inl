@@ -3034,6 +3034,75 @@ void TestNoteModeCull() {
     Check(voices.CullToNoteCap() == kLimit / 2u,
           "the lowered cap culls the surplus at the next block");
     svms::RequestRuntimeVoiceLimit(0u);
+
+    // Through RenderBlock: a full pool of ringing release tails, then one
+    // note-on at frame 200.  The cut must land on that frame: up to it the
+    // block equals the same block without the note-on, bit for bit, and
+    // exactly one tail is shortened.
+    constexpr uint32_t kCap = 16u;
+    constexpr uint32_t kFrames = 512u;
+    constexpr uint32_t kHitFrame = 200u;
+    std::vector<int16_t> samples(4096u + 8u, 0);
+    for (uint32_t i = 0; i < 4096u; ++i)
+        samples[i] = static_cast<int16_t>(
+            (0.35f * std::sin(static_cast<float>(i) * 0.071f)) * 32767.0f);
+    svms::RuntimeConfigSnapshot cfg{};
+    cfg.masterVolume = 1.0f;
+    cfg.panLaw = svms::PanLaw::ConstantPower;
+    cfg.correctnessMode = true;
+    svms::ChannelCache channels;
+    channels.SetMasterVolume(1.0f);
+    channels.RebuildCache(cfg, 44100.0f);
+    auto hit = std::make_unique<svms::VoiceManager>();
+    ConfigureWholeVoiceSeedPool(*hit, channels, kCap, kCap);
+    for (uint32_t p = 0u; p < hit->GetActiveCount(); ++p) {
+        const uint32_t h = hit->activeList_[p];
+        hit->StartRelease(static_cast<svms::VoiceHandle>(h));
+        hit->v.releaseDecay[h] = 0.99999f;
+        hit->v.releaseSamplesRemaining[h] = 100000u;
+    }
+    auto quiet = std::make_unique<svms::VoiceManager>(*hit);
+    svms::ChannelCache hitChannels = channels;
+    svms::ChannelCache quietChannels = channels;
+    svms::RenderScalar hitRenderer;
+    svms::RenderScalar quietRenderer;
+    Check(hitRenderer.ReserveVoiceCapacity(hit->GetMaxVoices()) &&
+              quietRenderer.ReserveVoiceCapacity(quiet->GetMaxVoices()) &&
+              hitRenderer.ConfigureRenderThreads(1u, kFrames) &&
+              quietRenderer.ConfigureRenderThreads(1u, kFrames),
+          "note mode renderers start");
+    WholeVoiceLaunchContext hitContext{hit.get(), hitChannels.GetParams()};
+    WholeVoiceLaunchContext quietContext{quiet.get(), quietChannels.GetParams()};
+    hitRenderer.SetEventBatchDispatcher(DispatchWholeVoiceLaunchEvent, &hitContext);
+    quietRenderer.SetEventBatchDispatcher(DispatchWholeVoiceLaunchEvent,
+                                          &quietContext);
+    svms::RenderEvent on{};
+    on.type = svms::RenderEventType::NoteOn;
+    on.data1 = 60u;
+    on.data2 = 100u;
+    on.frameOffset = kHitFrame;
+    on.count = 1u;
+    std::vector<float> hitL(kFrames), hitR(kFrames), quietL(kFrames), quietR(kFrames);
+    hitRenderer.RenderBlock(*hit, hitChannels, samples.data(), 4096u, hitL.data(),
+                            hitR.data(), kFrames, cfg, &on, 1u, true, 30000u);
+    quietRenderer.RenderBlock(*quiet, quietChannels, samples.data(), 4096u,
+                              quietL.data(), quietR.data(), kFrames, cfg,
+                              nullptr, 0u, true, 30000u);
+    Check(std::memcmp(hitL.data(), quietL.data(), kHitFrame * sizeof(float)) == 0 &&
+              std::memcmp(hitR.data(), quietR.data(), kHitFrame * sizeof(float)) == 0,
+          "note mode: nothing changes before the note-on frame");
+    Check(std::memcmp(hitL.data() + kHitFrame, quietL.data() + kHitFrame,
+                      (kFrames - kHitFrame) * sizeof(float)) != 0,
+          "note mode: the note-on frame changes the block");
+    uint32_t shortened = 0u;
+    for (uint32_t p = 0u; p < hit->GetActiveCount(); ++p) {
+        const uint32_t h = hit->activeList_[p];
+        if (hit->v.state[h] == static_cast<uint8_t>(svms::VoiceState::Releasing) &&
+            hit->v.releaseSamplesRemaining[h] <= cullSamples)
+            ++shortened;
+    }
+    Check(shortened == 1u && hit->GetNoteCullCount() == 1u,
+          "note mode: one over-cap note-on shortens exactly one tail");
     svms::g_noteMode.store(saved);
 }
 
