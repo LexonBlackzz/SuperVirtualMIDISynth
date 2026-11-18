@@ -93,6 +93,7 @@ struct Options {
     bool streamNoteTable = false;      // --bassmidi-stream: the windowed note-table renderer
     bool noteTable = false;            // --note-table CAP: experimental note-table renderer
     uint32_t noteTableCap = 0u;        //   voice limit for it (0 = unlimited)
+    bool keyKernels = false;           // --key-kernels: spike, per-key convolution of note tails
     uint32_t oversample = 1u;          // --oversample: sample-store oversampling (1 = off)
     uint32_t shards = 1u;              // --shards: key-sharded parallel planning
     uint32_t maxSeconds = 0u;          // --max-seconds: stop the MIDI after N s (0 = all)
@@ -393,6 +394,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& o) {
         else if (arg == L"--min-note-ms") { uint32_t v = 0; const auto p=value(); if (!p || !ParseU32(p,0,200,v)) return false; o.minNoteMs = static_cast<int32_t>(v); }
         else if (arg == L"--bassmidi-mode") { o.bassMode = true; o.noteTable = true; o.minNoteMs = 4; g_keepDcOffset = true; }
         else if (arg == L"--bassmidi-stream") { o.bassMode = true; o.noteTable = true; o.streamNoteTable = true; o.minNoteMs = 4; g_keepDcOffset = true; }
+        else if (arg == L"--key-kernels") { o.keyKernels = true; }
         else if (arg == L"--note-table") { const auto p=value(); if (!p || !ParseU32(p,0,4000000,o.noteTableCap)) return false; o.noteTable = true; }
         else if (arg == L"--oversample") { const auto p=value(); if (!p || !ParseU32(p,1,8,o.oversample)) return false; }
         else if (arg == L"--shards") { const auto p=value(); if (!p || !ParseU32(p,1,64,o.shards)) return false; }
@@ -826,6 +828,7 @@ public:
     void SetRawMix(bool raw) { synth_.SetRawMix(raw); }
     float StealLevel(uint8_t ch, uint8_t key) const { return synth_.StealLevel(ch, key); }
     uint32_t VoiceCount(uint8_t ch, uint8_t key) const { return synth_.VoiceCount(ch, key); }
+    float FirstVoiceReleaseDecay() const { return synth_.FirstVoiceReleaseDecay(); }
     void PostProcess(float* l, float* r, uint32_t n) { synth_.PostProcess(l, r, n); }
     bool RenderEvents(const RealtimeEvent* events, size_t count, float* left,
                       float* right, uint32_t frames, uint64_t frame) override {
@@ -1403,6 +1406,7 @@ int RunStems(const svms::Options& o, const svms::EngineConfig& cfg) {
 }
 #include "synth/NoteTableRender.inl"
 #include "synth/NoteTableStream.inl"
+#include "synth/KeyKernelRender.inl"
 } // namespace
 
 // Entry point shared by the Windows and POSIX mains: loads the engine config,
@@ -1442,6 +1446,7 @@ int RendererMain(int argc, wchar_t** argv) {
         Usage();
         return 2;
     }
+    if (o.keyKernels) return RunKeyKernels(o, engineConfig);
     if (o.noteTable) return o.streamNoteTable ? RunNoteTableStream(o, engineConfig) : RunNoteTable(o, engineConfig);
     if (!o.stems.empty() && !o.scanOnly) return RunStems(o, engineConfig);
     return RenderOne(o, engineConfig);

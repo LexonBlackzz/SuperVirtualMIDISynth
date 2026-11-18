@@ -800,6 +800,10 @@ public:
     }
 
     uint32_t Active() const { return voices_.GetActiveCount(); }
+    // Spike: per-frame release factor of the first sounding voice (1 = none).
+    float FirstVoiceReleaseDecay() const {
+        return voices_.GetActiveCount() ? voices_.v.releaseDecay[voices_.activeList_[0]] : 1.0f;
+    }
     uint32_t Tails() const { return voices_.GetStealTailCount(); }
     void ChannelVoices(uint32_t (&out)[16]) const {
         for (uint8_t c = 0; c < 16; ++c) {
