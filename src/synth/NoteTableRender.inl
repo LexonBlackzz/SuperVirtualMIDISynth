@@ -166,8 +166,10 @@ struct NtCollect {
         states.push_back(current[0]);
         for (auto& id : currentId) id = 0;
     }
+    bool foldChannels = false;  // key kernels: every channel but 9 sounds alike once CC is dropped
     uint32_t ProbeId(uint32_t state, uint8_t prog, uint8_t ch, uint8_t key, uint8_t vel) {
-        const uint64_t k = (uint64_t(state) << 32) | (uint64_t(prog) << 24) | (uint64_t(ch) << 16) |
+        const uint8_t kc = foldChannels && ch != 9u ? 0u : ch;
+        const uint64_t k = (uint64_t(state) << 32) | (uint64_t(prog) << 24) | (uint64_t(kc) << 16) |
                            (uint64_t(key) << 8) | vel;
         const uint32_t slot = ch * 128u + key;
         if (lastProbeKey[slot] == k + 1u) return lastProbeId[slot];

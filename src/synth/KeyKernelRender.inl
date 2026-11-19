@@ -64,6 +64,7 @@ void KkRender(LegacyOfflineSession& S, uint64_t key, const NtState& st, uint32_t
     size_t len = out.l.size();
     while (len > 0u && out.l[len - 1u] == 0.0f && out.r[len - 1u] == 0.0f) --len;
     out.l.resize(len); out.r.resize(len);
+    out.l.shrink_to_fit(); out.r.shrink_to_fit();   // the reserve above was `need` frames
 }
 
 // SVMS_KK_START=<seconds>: notes before it are dropped and every frame is
@@ -139,6 +140,10 @@ int RunKeyKernels(const svms::Options& o, const svms::EngineConfig& cfg) {
     NtCollect collect;
     collect.maxFrames = maxFrames;
     collect.maxNotes = NtNoteBudget();
+    // Channel state is not part of the sound here (see KkSink), so every
+    // channel but the drum channel shares its kernels. SVMS_KK_KEEPCH=1 keeps them apart.
+    collect.foldChannels = !std::getenv("SVMS_KK_KEEPCH");
+    std::vector<uint64_t> cursors(threads, uint64_t(1) << 20);
     {
         MappedMidiFile midi;
         if (!midi.Open(o.midi.c_str(), error)) { std::fprintf(stderr, "error: %s\n", error.c_str()); return 1; }
@@ -156,6 +161,61 @@ int RunKeyKernels(const svms::Options& o, const svms::EngineConfig& cfg) {
     for (auto& n : notes) if (n.end == kNtNone) n.end = static_cast<uint32_t>(maxFrames);
     const size_t ids = collect.probeKeys.size();
     std::fprintf(stderr, "[kk] decode: %zu notes, %zu identities, %.2fs\n", notes.size(), ids, since(t0));
+
+    // 1b. velocity families: a velocity that only changes a note's level plays
+    //     the loudest velocity's waveform times a gain. Checked per identity
+    //     with a short probe (attack, hold and release start) fitted as a
+    //     scaled copy; only near-exact fits share (velocity filters, layers or
+    //     envelope changes keep their own kernel). SVMS_KK_NOVELSHARE=1 skips it.
+    std::vector<float> noteGain(notes.size(), 1.0f);
+    if (!std::getenv("SVMS_KK_NOVELSHARE")) {
+        t0 = Clock::now();
+        constexpr uint32_t kProbeOff = 2048, kProbeLen = 4096;
+        std::vector<KkWave> probe(ids);
+        KkParallel(threads, ids, [&](uint32_t w, size_t id) {
+            const uint64_t key = collect.probeKeys[id];
+            KkRender(*sessions[w], key, collect.states[key >> 32], kProbeOff, kProbeLen, probe[id], cursors[w]);
+        });
+        std::unordered_map<uint64_t, uint32_t> loudest;  // identity without velocity -> id
+        for (uint32_t id = 0; id < ids; ++id) {
+            const uint64_t fam = collect.probeKeys[id] & ~uint64_t(0xff);
+            auto it = loudest.find(fam);
+            if (it == loudest.end()) loudest.emplace(fam, id);
+            else if ((collect.probeKeys[id] & 0xff) > (collect.probeKeys[it->second] & 0xff)) it->second = id;
+        }
+        std::vector<uint32_t> alias(ids);
+        std::vector<float> gain(ids, 1.0f);
+        uint32_t shared = 0;
+        for (uint32_t id = 0; id < ids; ++id) {
+            const uint32_t ref = loudest[collect.probeKeys[id] & ~uint64_t(0xff)];
+            alias[id] = id;
+            if (ref == id) continue;
+            const KkWave& p = probe[id];
+            const KkWave& r = probe[ref];
+            double pr = 0.0, rr = 0.0, pp = 0.0;
+            const size_t n = (std::max)(p.l.size(), r.l.size());
+            auto at = [](const std::vector<float>& v, size_t t) { return t < v.size() ? double(v[t]) : 0.0; };
+            for (size_t t = 0; t < n; ++t) {
+                const double a = at(p.l, t), b = at(r.l, t), c = at(p.r, t), d = at(r.r, t);
+                pr += a * b + c * d; rr += b * b + d * d; pp += a * a + c * c;
+            }
+            if (rr <= 0.0 || pp <= 0.0) continue;
+            const double g = pr / rr;
+            double e = 0.0;
+            for (size_t t = 0; t < n; ++t) {
+                const double a = at(p.l, t) - g * at(r.l, t), c = at(p.r, t) - g * at(r.r, t);
+                e += a * a + c * c;
+            }
+            if (e > 1e-10 * pp) continue;  // not a scaled copy within 100 dB
+            alias[id] = ref; gain[id] = float(g); ++shared;
+        }
+        for (size_t i = 0; i < notes.size(); ++i) {
+            noteGain[i] = gain[notes[i].base];
+            notes[i].base = alias[notes[i].base];
+        }
+        std::fprintf(stderr, "[kk] velocity sharing: %u of %zu identities play a louder velocity's kernel, %.2fs\n",
+                     shared, ids, since(t0));
+    }
 
     // 2. lengths: per identity the shortest short note (the kernel's own length),
     //    and every distinct (identity, length)
@@ -189,7 +249,6 @@ int RunKeyKernels(const svms::Options& o, const svms::EngineConfig& cfg) {
     }
     std::vector<KkWave> kernel(ids), held(ids);
     std::vector<float> decay(ids, 1.0f);
-    std::vector<uint64_t> cursors(threads, uint64_t(1) << 20);
     KkParallel(threads, ids, [&](uint32_t w, size_t id) {
         if (d0[id] == kNtNone) return;
         const uint64_t key = collect.probeKeys[id];
@@ -269,15 +328,16 @@ int RunKeyKernels(const svms::Options& o, const svms::EngineConfig& cfg) {
                 const size_t len = (std::min<size_t>)(isLong ? H.l.size() : (std::min<size_t>)(H.l.size(), uint32_t(shapes[s])),
                                                       outFrames - n.start);
                 float* dl = L + n.start; float* dr = R + n.start;
+                const float g = noteGain[i];
                 if (isLong) {
-                    for (size_t t = 0; t < len; ++t) { dl[t] += H.l[t]; dr[t] += H.r[t]; }
+                    for (size_t t = 0; t < len; ++t) { dl[t] += g * H.l[t]; dr[t] += g * H.r[t]; }
                 } else {
                     const KkWave& K = kernel[n.base];
                     const float c = coef[s];
                     const size_t kl = (std::min)(len, K.l.size());
                     size_t t = 0;
-                    for (; t < kl; ++t) { dl[t] += H.l[t] - c * K.l[t]; dr[t] += H.r[t] - c * K.r[t]; }
-                    for (; t < len; ++t) { dl[t] += H.l[t]; dr[t] += H.r[t]; }
+                    for (; t < kl; ++t) { dl[t] += g * (H.l[t] - c * K.l[t]); dr[t] += g * (H.r[t] - c * K.r[t]); }
+                    for (; t < len; ++t) { dl[t] += g * H.l[t]; dr[t] += g * H.r[t]; }
                 }
                 frames[w] += len;
             }
@@ -307,7 +367,7 @@ int RunKeyKernels(const svms::Options& o, const svms::EngineConfig& cfg) {
             const uint64_t block = notes[list[i]].start / B, base = block * B;
             std::fill(xr.begin(), xr.end(), 0.0); std::fill(xi.begin(), xi.end(), 0.0);
             for (; i < list.size() && notes[list[i]].start / B == block; ++i)
-                xr[notes[list[i]].start - base] += coef[noteShape[list[i]]];
+                xr[notes[list[i]].start - base] += coef[noteShape[list[i]]] * noteGain[list[i]];
             svms::hilbert_detail::Fft(xr.data(), xi.data(), N, false, *tw);
             for (uint32_t k = 0; k < N; ++k) {
                 const double a = xr[k], b = xi[k];
@@ -348,7 +408,8 @@ int RunKeyKernels(const svms::Options& o, const svms::EngineConfig& cfg) {
             const KkWave& W = full[noteShape[i]];
             const size_t len = (std::min<size_t>)(W.l.size(), outFrames - notes[i].start);
             float* dl = rl.data() + notes[i].start; float* dr = rr.data() + notes[i].start;
-            for (size_t t = 0; t < len; ++t) { dl[t] += W.l[t]; dr[t] += W.r[t]; }
+            const float g = noteGain[i];
+            for (size_t t = 0; t < len; ++t) { dl[t] += g * W.l[t]; dr[t] += g * W.r[t]; }
             refFrames += len;
         }
         double ref2 = 0.0, diff2 = 0.0, peak = 0.0, peakDiff = 0.0;
