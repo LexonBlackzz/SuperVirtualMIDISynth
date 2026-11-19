@@ -7,6 +7,7 @@
 #include <locale>
 #endif
 #include "events/MidiStream.h"
+#include "events/MidiChunkStore.h"
 #include "synth/SoundFont.h"
 #include "synth/VoiceManager.h"
 #include "synth/ChannelCache.h"
@@ -1180,7 +1181,8 @@ bool RingSink(const PackedMidiEvent& e, void* p) {
 } // namespace
 } // namespace svms
 
-static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig);
+static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
+                     const svms::MappedMidiFile* shared = nullptr);
 
 namespace {
 std::string NarrowPath(const std::wstring& path) {
@@ -1306,6 +1308,19 @@ std::wstring MakeStemDir(const std::wstring& out, const std::wstring& midi) {
     return make(path) ? path + L"/" : L"";
 }
 
+// Opens the MIDI; a compressed or archived one gets one line saying how long
+// it took and what it keeps in memory.
+bool OpenMidiFile(svms::MappedMidiFile& midi, const std::wstring& path, std::string& error) {
+    const auto start = std::chrono::steady_clock::now();
+    if (!midi.Open(path.c_str(), error)) return false;
+    if (const svms::MidiChunkStore* store = midi.Store()) {
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "loaded %s MIDI in %.1f s: %.0f MB in memory for %.0f MB of MIDI\n",
+                     midi.Format(), seconds, store->StoredBytes() / 1e6, store->MidiBytes() / 1e6);
+    }
+    return true;
+}
+
 // Stem rendering: finds the note-bearing tracks, renders each in its own synth
 // instance (up to --render-threads at once, the threads split between them),
 // then writes per-track WAVs, a merged sum, or both.
@@ -1314,14 +1329,12 @@ int RunStems(const svms::Options& o, const svms::EngineConfig& cfg) {
     using namespace svms;
     std::string error;
     std::vector<uint32_t> tracks;
-    {
-        MappedMidiFile midi;
-        if (!midi.Open(o.midi.c_str(), error) ||
-            !ParallelMidiDecoder::NoteTracks(midi, tracks, error)) {
-            MachineStatus(o, "ERROR", error);
-            std::fprintf(stderr, "error: %s\n", error.c_str());
-            return 1;
-        }
+    MappedMidiFile midi;   // opened once, read by every stem
+    if (!OpenMidiFile(midi, o.midi, error) ||
+        !ParallelMidiDecoder::NoteTracks(midi, tracks, error)) {
+        MachineStatus(o, "ERROR", error);
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 1;
     }
     if (tracks.empty()) {
         MachineStatus(o, "ERROR", "no track contains notes");
@@ -1369,7 +1382,7 @@ int RunStems(const svms::Options& o, const svms::EngineConfig& cfg) {
                 c.machineProgress = false;
                 c.renderThreads = perInstance;
                 c.eventBufferMB = (std::max)(8u, o.eventBufferMB / concurrent);
-                const int r = RenderOne(c, cfg);
+                const int r = RenderOne(c, cfg, &midi);
                 if (r != 0) {
                     int none = 0;
                     failure.compare_exchange_strong(none, r);
@@ -1454,7 +1467,8 @@ int RendererMain(int argc, wchar_t** argv) {
 
 // One complete render (decode -> synth -> WAV) of `o`. Stem mode runs several
 // of these side by side, each with its own synth instance.
-static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig) {
+static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
+                     const svms::MappedMidiFile* shared) {
     using namespace svms;
     auto fail = [&](const std::string& message) {
         MachineStatus(o, "ERROR", message);
@@ -1477,8 +1491,11 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig) {
         return cancel.load(std::memory_order_relaxed);
     };
 
-    MappedMidiFile midi;
-    if (!midi.Open(o.midi.c_str(), error)) return fail(error);
+    // Stems pass the MIDI their caller already opened (a compressed one would
+    // otherwise be decompressed and held once per stem).
+    MappedMidiFile own;
+    if (!shared && !OpenMidiFile(own, o.midi, error)) return fail(error);
+    const MappedMidiFile& midi = shared ? *shared : own;
 
     MidiStreamDecoder decoder;
     MidiStreamInfo info;
