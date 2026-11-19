@@ -68,14 +68,16 @@ void KkRender(LegacyOfflineSession& S, uint64_t key, const NtState& st, uint32_t
 
 // SVMS_KK_START=<seconds>: notes before it are dropped and every frame is
 // shifted so the window starts at 0 (channel state is still followed).
-struct KkWindow { NtCollect* collect; uint64_t start; };
+struct KkWindow { NtCollect* collect; uint64_t start; bool noCc; };
 bool KkSink(const PackedMidiEvent& e, void* p) {
     auto& w = *static_cast<KkWindow*>(p);
     // Speed test: controllers other than bank select, and pitch bend, are
     // dropped, so a note's identity is (program, channel, key, velocity).
     // Volume, expression and pan would be per-channel gains after the
     // convolution; bend would need a time-warped kernel. Neither is built.
-    if (std::getenv("SVMS_KK_NOCC")) {
+    // (w.noCc is read once: getenv per event took a lock per event and was
+    // most of the decode time.)
+    if (w.noCc) {
         const uint8_t st = static_cast<uint8_t>(e.message);
         const uint8_t type = st & 0xf0u, d1 = (e.message >> 8) & 0x7fu;
         if (type == 0xe0u || (type == 0xb0u && d1 != 0u && d1 != 32u)) return true;
@@ -140,11 +142,14 @@ int RunKeyKernels(const svms::Options& o, const svms::EngineConfig& cfg) {
     {
         MappedMidiFile midi;
         if (!midi.Open(o.midi.c_str(), error)) { std::fprintf(stderr, "error: %s\n", error.c_str()); return 1; }
+        std::fprintf(stderr, "[kk] open (%s): %.2fs\n", midi.Format(), since(t0));
+        const auto tDecode = Clock::now();
         ParallelMidiDecoder decoder;
         std::atomic<bool> cancel{false};
         MidiStreamInfo info{};
-        KkWindow window{&collect, startFrame};
+        KkWindow window{&collect, startFrame, std::getenv("SVMS_KK_NOCC") != nullptr};
         decoder.Decode(midi, o.sampleRate, KkSink, &window, &cancel, &info, error);
+        std::fprintf(stderr, "[kk] events: %.2fs\n", since(tDecode));
         if (collect.overflow) { std::fprintf(stderr, "error: notes do not fit in memory\n"); return 1; }
     }
     auto& notes = collect.notes;
