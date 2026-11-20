@@ -749,6 +749,7 @@ if(NOT SVMS_XP_COMPAT AND SVMS_BASS_SHIM)
         "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
     add_library(svmsbass SHARED frontends/FrontWinMM.cpp
         $<TARGET_OBJECTS:svms_offline_render>
+        ${SVMS_KERNEL_SOURCES}
         "${SVMS_GENERATED_DIR}/SVMSDriverVersion.rc")
     target_link_libraries(svmsbass PRIVATE svms_canonical_engine)
     list(APPEND SVMS_DLL_TARGETS svmsbass)

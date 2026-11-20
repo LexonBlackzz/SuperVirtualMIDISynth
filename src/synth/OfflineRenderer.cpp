@@ -19,6 +19,7 @@
 #include "synth/StandaloneSynth.h"
 #include "render/RealtimeBlock.h"
 #include "canonical/CanonicalEngine.h"
+#include "kernels/KernelNotes.h"
 #if !defined(SVMS_XP_COMPAT) && defined(_WIN32)
 #include "render/GpuSynth.h"
 #endif
@@ -30,6 +31,7 @@
 #include <cwchar>
 #include <ctime>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <condition_variable>
@@ -825,6 +827,9 @@ public:
     }
     void ReleaseAll() override { synth_.ReleaseAll(); }
     void SetRawMix(bool raw) { synth_.SetRawMix(raw); }
+    void SetUncountedRelease(bool on) { synth_.SetUncountedRelease(on); }
+    uint32_t MaxReleaseCount() const { return synth_.MaxReleaseCount(); }
+    void ChannelMixScale(uint8_t ch, float& l, float& r) const { synth_.ChannelMixScale(ch, l, r); }
     float StealLevel(uint8_t ch, uint8_t key) const { return synth_.StealLevel(ch, key); }
     uint32_t VoiceCount(uint8_t ch, uint8_t key) const { return synth_.VoiceCount(ch, key); }
     void PostProcess(float* l, float* r, uint32_t n) { synth_.PostProcess(l, r, n); }
@@ -1416,6 +1421,7 @@ int RunStems(const svms::Options& o, const svms::EngineConfig& cfg) {
 }
 #include "synth/NoteTableRender.inl"
 #include "synth/NoteTableStream.inl"
+#include "synth/KeyKernelM0.inl"
 } // namespace
 
 // Entry point shared by the Windows and POSIX mains: loads the engine config,
@@ -1451,6 +1457,7 @@ int RendererMain(int argc, wchar_t** argv) {
     Options o;
     ApplyConfigDefaults(engineConfig, o);
     o.tuning = &engineConfig;
+    if (argc >= 2 && std::wstring(argv[1]) == L"--kk-m0") return RunKeyKernelM0(argc, argv, o, engineConfig);
     if (!ParseOptions(argc, argv, o)) {
         Usage();
         return 2;

@@ -801,6 +801,23 @@ public:
 
     uint32_t Active() const { return voices_.GetActiveCount(); }
     uint32_t Tails() const { return voices_.GetStealTailCount(); }
+    // Key-kernel measurement: voices launched from now on release without a
+    // sample count, so they ring on until the gain floor retires them.
+    void SetUncountedRelease(bool on) { uncountedRelease_ = on; }
+    // Longest counted release among the sounding voices (0 = none counted).
+    uint32_t MaxReleaseCount() const {
+        uint32_t most = 0;
+        for (uint32_t i = 0; i < voices_.GetActiveCount(); ++i) {
+            const uint32_t r = voices_.v.releaseSamplesRemaining[voices_.activeList_[i]];
+            if (r != UINT32_MAX) most = (std::max)(most, r);
+        }
+        return most;
+    }
+    // The channel's current mix scale (volume x expression x pan x master).
+    void ChannelMixScale(uint8_t channel, float& left, float& right) const {
+        left = channels_.GetParams()[channel & 15u].mixScaleLeft;
+        right = channels_.GetParams()[channel & 15u].mixScaleRight;
+    }
     void ChannelVoices(uint32_t (&out)[16]) const {
         for (uint8_t c = 0; c < 16; ++c) {
             uint32_t n = 0;
@@ -908,6 +925,7 @@ private:
     };
 
     uint32_t holdOnset_ = 0;      // BASSMIDI-style onset ramp (frames) for hold mode, 0 = engine attack
+    bool uncountedRelease_ = false;
     float holdGain_ = 1.0f;       // level of a hold-mode voice during its first ms
     uint32_t tuningEdo_ = 12u;
     bool releaseAll_ = false;     // BASSMIDI 2018: a note-off frees every generation on the key
@@ -1292,7 +1310,7 @@ private:
             const uint32_t attackFrames = holdOnset_ ? holdOnset_ : prepared.attack;
             voice.attackSamples = attackFrames;
             voice.decaySamples = prepared.decay;
-            voice.releaseSamples = prepared.release;
+            voice.releaseSamples = uncountedRelease_ ? 0u : prepared.release;
             const float baseStep = RetunePhaseStep(prepared.baseStep[note], note, prepared.bendScale, edo31);
             voice.phaseStep = baseStep * bendRatio;
             voice.basePhaseStep = baseStep;
