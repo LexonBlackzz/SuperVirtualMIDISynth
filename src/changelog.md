@@ -10,6 +10,7 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-11-20 `feat(v3): partitioned convolver with retro-injection for key kernels` - one key-kernel stream: uniform partitioned overlap-save that accepts impulses in the past (a note's tail weight is only known at its note-off), re-transforms only the partitions that changed, and skips empty input and kernel partitions.
 - 2026-11-20 `feat(v3): float real FFT for the key-kernel module` - first piece of the key-kernel renderer (note tails as one convolution per sound): a portable in-place real FFT in `src/kernels/`, with its own test target.
 - 2026-11-20 `fix(v3): live settings reach every shard core` - with `synth.shards` above 1, most live settings from the configurator (note-on coalescing, re-excite, decimation, per-key cap, ghost budget, bulk admission and more) only changed the master core, so they applied to roughly 1/N of the keys and looked like they did nothing. The master now hands each per-core command to every shard. A test drives a two-core engine and checks coalescing on and off.
 - 2026-11-19 `perf(v3): stem renders share one opened MIDI` - every stem opened the MIDI itself, so a compressed MIDI was decompressed and held once per stem running at the same time (up to 16 copies of DYHTM's 1 GB store). The stems now read the copy the stem runner opened; the stem WAVs are byte-identical.
