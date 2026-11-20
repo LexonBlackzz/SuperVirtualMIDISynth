@@ -1,6 +1,7 @@
 #include "kernels/KernelNotes.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace svms::kk {
 
@@ -76,7 +77,11 @@ bool KernelNoteEngine::NoteOff(uint64_t frame, KernelNoteHandle h) {
     const float c = id.Weight(j, L);
     const uint64_t key = (uint64_t(n.identityIndex) << 32) | j;
     std::unique_ptr<KernelConvolver>& stream = streams_[key];
-    if (!stream) stream = std::make_unique<KernelConvolver>(K, p_);
+    if (!stream) {
+        const auto t0 = std::chrono::steady_clock::now();
+        stream = std::make_unique<KernelConvolver>(K, p_);
+        stats_.createSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
     const float wl = n.gain * gainL_[n.channel] * c, wr = n.gain * gainR_[n.channel] * c;
     stream->AddImpulse(n.start, wl, wr);
     tails_[n.channel].push_back({key, n.start, n.start + K.l.size(), wl, wr});
@@ -99,7 +104,11 @@ void KernelNoteEngine::KillChannel(uint64_t, uint8_t channel) {
 }
 
 void KernelNoteEngine::Render(uint64_t start, uint32_t frames, float* outL, float* outR) {
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
     for (auto& s : streams_) s.second->Render(start, frames, outL, outR);
+    const auto t1 = Clock::now();
+    stats_.streamSeconds += std::chrono::duration<double>(t1 - t0).count();
 
     const uint64_t stop = start + frames;
     size_t keep = 0;
@@ -139,6 +148,7 @@ void KernelNoteEngine::Render(uint64_t start, uint32_t frames, float* outL, floa
         }
     }
     heads_.resize(keep);
+    stats_.headSeconds += std::chrono::duration<double>(Clock::now() - t1).count();
 
     for (auto it = streams_.begin(); it != streams_.end();) {
         if (it->second->Idle()) {

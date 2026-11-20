@@ -635,7 +635,7 @@ int RunKeyKernelM0(int argc, wchar_t** argv, svms::Options o, const svms::Engine
                 "\"note_counts\":{\"kernel_plus_real\":%llu,\"mode_off\":%llu,\"reference\":%llu,\"equal\":%s},"
                 "\"identities\":%zu,\"identities_kernelable\":%llu,\"rungs_occupied\":%llu,"
                 "\"kernel_bytes_occupied\":%llu,\"kernel_bytes_all_rungs\":%.0f,\"records_peak\":%llu,"
-                "\"macs\":%llu,\"injections\":%llu,\"late_refusals\":%llu,\"killed_at_start\":%llu,\"rhythm_part_events\":%llu,\"build_s\":%.2f,"
+                "\"kernel_s\":{\"create\":%.3f,\"streams\":%.3f,\"heads\":%.3f},\"streams_peak\":%llu,\"macs\":%llu,\"injections\":%llu,\"late_refusals\":%llu,\"killed_at_start\":%llu,\"rhythm_part_events\":%llu,\"build_s\":%.2f,"
                 "\"cpu_s\":{\"kernel\":%.4f,\"real_voices\":%.4f,\"mode_off\":%.4f,\"reference\":%.4f},"
                 "\"block_us\":{\"kernel_p50\":%.1f,\"kernel_p99\":%.1f,\"real_p50\":%.1f,\"real_p99\":%.1f,\"off_p50\":%.1f,\"off_p99\":%.1f},"
                 "\"accuracy_db\":%.2f,\"accuracy_db_per_second\":[%s],\"reference_steals\":%u%s}\n",
@@ -647,6 +647,7 @@ int RunKeyKernelM0(int argc, wchar_t** argv, svms::Options o, const svms::Engine
                 equal ? "true" : "false",
                 idKey.size(), (unsigned long long)kernelable, (unsigned long long)rungs,
                 (unsigned long long)occupied, allRungs, (unsigned long long)kstats.recordsPeak,
+                kstats.createSeconds, kstats.streamSeconds, kstats.headSeconds, (unsigned long long)kstats.streamsPeak,
                 (unsigned long long)kstats.macs, (unsigned long long)kstats.injections, (unsigned long long)lateRefusals, (unsigned long long)skippedKilled, (unsigned long long)col.rhythmPart,
                 buildSeconds, kernelTimes.total, realTimes.total, offTimes.total, refTimes.total,
                 kernelTimes.Pct(0.5), kernelTimes.Pct(0.99), realTimes.Pct(0.5), realTimes.Pct(0.99),

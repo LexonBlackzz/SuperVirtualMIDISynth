@@ -46,6 +46,7 @@ struct KernelNoteHandle { uint32_t index = 0xffffffffu; uint32_t generation = 0;
 struct KernelStats {
     uint64_t notes = 0, injections = 0, streamsLive = 0, streamsPeak = 0, macs = 0, records = 0, recordsPeak = 0;
     size_t bytes = 0;
+    double createSeconds = 0.0, streamSeconds = 0.0, headSeconds = 0.0;   // wall time inside the engine
 };
 
 class KernelNoteEngine {
