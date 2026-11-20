@@ -1,6 +1,7 @@
 // Part of OfflineRenderer.cpp; included inside its anonymous namespace after
 // NoteTableStream.inl. Not standalone.
 //
+// svms_v3_render --kk-m0 <midi> --census   (note-ons per second, JSON array)
 // svms_v3_render --kk-m0 <midi> [--start-seconds S] [--window-seconds W]
 //                [--out-dir DIR] [--kk-budget-mb MB]
 //
@@ -344,6 +345,29 @@ int RunKeyKernelM0(int argc, wchar_t** argv, svms::Options o, const svms::Engine
     const uint32_t rate = o.sampleRate;
     auto fail = [](const std::string& m) { std::fprintf(stderr, "error: %s\n", m.c_str()); return 1; };
     auto since = [](Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); };
+    std::string error;
+
+    // --census: note-ons per second over the whole song (for picking windows)
+    if (argc >= 4 && std::wstring(argv[3]) == L"--census") {
+        struct Count { uint32_t rate; std::vector<uint64_t> perSecond; } count{rate, {}};
+        MappedMidiFile midi;
+        if (!OpenMidiFile(midi, o.midi, error)) return fail(error);
+        ParallelMidiDecoder decoder;
+        std::atomic<bool> cancel{false};
+        MidiStreamInfo info{};
+        decoder.Decode(midi, rate, [](const PackedMidiEvent& e, void* p) {
+            auto& c = *static_cast<Count*>(p);
+            if ((e.message & 0xf0u) != 0x90u || ((e.message >> 16) & 0x7fu) == 0u || IsInternalEngineMessage(e.message)) return true;
+            const size_t s = size_t(e.outputFrame / c.rate);
+            if (s >= c.perSecond.size()) c.perSecond.resize(s + 1u, 0u);
+            ++c.perSecond[s];
+            return true;
+        }, &count, &cancel, &info, error);
+        std::printf("[");
+        for (size_t s = 0; s < count.perSecond.size(); ++s) std::printf("%s%llu", s ? "," : "", (unsigned long long)count.perSecond[s]);
+        std::printf("]\n");
+        return 0;
+    }
 
     // 1. the window's notes and channel events
     auto colPtr = std::make_unique<Collector>();
@@ -351,7 +375,6 @@ int RunKeyKernelM0(int argc, wchar_t** argv, svms::Options o, const svms::Engine
     col.s0 = uint64_t(startSeconds * rate);
     col.w = uint64_t(windowSeconds * rate);
     col.gate.SetRotation(o.phaseRotationMode != 0u);
-    std::string error;
     {
         const auto t0 = Clock::now();
         MappedMidiFile midi;
