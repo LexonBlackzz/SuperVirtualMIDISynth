@@ -1,7 +1,7 @@
 // Part of OfflineRenderer.cpp; included inside its anonymous namespace after
 // NoteTableStream.inl. Not standalone.
 //
-// svms_v3_render --kk-m0 <midi> --census   (note-ons per second, JSON array)
+// svms_v3_render --kk-m0 <midi> --census [frames]   (note-ons per second or per bucket, JSON array)
 // svms_v3_render --kk-m0 <midi> [--start-seconds S] [--window-seconds W]
 //                [--out-dir DIR] [--kk-budget-mb MB]
 //
@@ -340,6 +340,7 @@ int RunKeyKernelM0(int argc, wchar_t** argv, svms::Options o, const svms::Engine
         else if (a == L"--out-dir") outDir = argv[i + 1];
         else if (a == L"--kk-budget-mb") budgetMb = std::wcstod(argv[i + 1], nullptr);
         else if (a == L"--config") {}
+        else if (a == L"--census") break;
         else { std::fwprintf(stderr, L"unknown option %ls\n", argv[i]); return 2; }
     }
     const uint32_t rate = o.sampleRate;
@@ -347,9 +348,11 @@ int RunKeyKernelM0(int argc, wchar_t** argv, svms::Options o, const svms::Engine
     auto since = [](Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); };
     std::string error;
 
-    // --census: note-ons per second over the whole song (for picking windows)
+    // --census [frames]: note-ons per second (or per bucket of `frames`) over
+    // the whole song, for picking windows
     if (argc >= 4 && std::wstring(argv[3]) == L"--census") {
-        struct Count { uint32_t rate; std::vector<uint64_t> perSecond; } count{rate, {}};
+        const uint32_t bucket = argc >= 5 ? uint32_t(std::wcstoul(argv[4], nullptr, 10)) : rate;
+        struct Count { uint32_t rate; std::vector<uint64_t> perSecond; } count{(std::max)(1u, bucket), {}};
         MappedMidiFile midi;
         if (!OpenMidiFile(midi, o.midi, error)) return fail(error);
         ParallelMidiDecoder decoder;
@@ -405,6 +408,9 @@ int RunKeyKernelM0(int argc, wchar_t** argv, svms::Options o, const svms::Engine
     }
     std::vector<uint32_t> build;
     for (uint32_t id = 0; id < idKey.size(); ++id) if (!idNotes[id].empty()) build.push_back(id);
+    // The memory budget goes to the identities that play the most notes.
+    std::stable_sort(build.begin(), build.end(),
+                     [&](uint32_t x, uint32_t y) { return idNotes[x].size() > idNotes[y].size(); });
 
     // Every session first: Initialize sets the global retire floor.
     const uint32_t workers = (std::max)(1u, (std::min)({std::thread::hardware_concurrency(), 8u, uint32_t(build.size())}));

@@ -59,6 +59,9 @@ public:
     void SetChannelGains(uint64_t frame, uint8_t channel, float gainL, float gainR);
     // False (and the note is dropped) when the note is as long as lmax or
     // longer: the caller plays it as a real voice. Length 0 counts as 1.
+    // Only safe before any of the note's head was rendered: a refused note
+    // that already sounded stops abruptly, and a real voice started then
+    // would repeat what was heard. Route such notes before their note-on.
     bool NoteOff(uint64_t frame, KernelNoteHandle note);
     // Silences the channel's heads and tails from `frame` (between Render calls).
     void KillChannel(uint64_t frame, uint8_t channel);
