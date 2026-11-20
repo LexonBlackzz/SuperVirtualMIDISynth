@@ -28,10 +28,12 @@ public:
     // the right. Impulses older than the kernel reach are ignored.
     void AddImpulse(uint64_t at, float wl, float wr);
     // Adds output for [start, start + frames) into outL/outR. Calls are
-    // contiguous and increasing from frame 0.
+    // contiguous and increasing; the first may start at any frame.
     void Render(uint64_t start, uint32_t frames, float* outL, float* outR);
     // Nothing non-zero left that can reach future output.
     bool Idle() const;
+    size_t Bytes() const;                              // approximate heap footprint
+    size_t KernelFrames() const { return size_t(kp_) * p_; }
     uint64_t MacCount() const { return macs_; }  // complex multiply-adds so far
 
 private:

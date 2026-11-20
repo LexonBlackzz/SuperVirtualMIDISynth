@@ -10,8 +10,8 @@ namespace {
 constexpr uint32_t kFitHalf = 128;   // H extends 2 x kFitHalf frames past lmax
 constexpr uint32_t kFitWindow = 8;   // the weight fit uses L +- 8 frames
 
-// Solves the 3x3 system m y = v and returns y[0]; false if singular.
-bool SolveFirst3(double m[3][3], double v[3], double& y0) {
+// Solves the 3x3 system m y = v; false if singular.
+bool Solve3(double m[3][3], double v[3], double y[3]) {
     double a[3][4];
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) a[r][c] = m[r][c];
@@ -30,8 +30,8 @@ bool SolveFirst3(double m[3][3], double v[3], double& y0) {
             for (int c = col; c < 4; ++c) a[r][c] -= f * a[col][c];
         }
     }
-    y0 = a[0][3] / a[0][0];
-    return std::isfinite(y0);
+    for (int r = 0; r < 3; ++r) y[r] = a[r][3] / a[r][r];
+    return std::isfinite(y[0]) && std::isfinite(y[1]) && std::isfinite(y[2]);
 }
 
 bool Finite(const StereoKernel& k) {
@@ -89,26 +89,46 @@ float KernelIdentity::Weight(uint32_t j, uint32_t length) {
     if (slot < table.size() && !std::isnan(table[slot])) return table[slot];
     // Past the rung's note-off, held / rung at frame t is the weight a note
     // released at t would get: the sample cancels, so it is a pure envelope
-    // ratio, smooth in t but steep in an attack. Fit
-    // held ~ (c + e x + f x^2) K over a few frames around L (x = t - L) and
+    // ratio, smooth in t except at envelope stage changes. Fit
+    // held ~ (c + e x + f x^2) K over a few frames near L (x = t - L) and
     // take c; averaging over the window keeps a zero crossing at L harmless.
-    const uint32_t from = (std::max)(d, L > kFitWindow ? L - kFitWindow : 0u);
-    const uint32_t to = L + kFitWindow + 1u;
-    double m[3][3] = {}, v[3] = {};
-    for (uint32_t t = from; t < to; ++t) {
-        const double x = double(t) - double(L);
-        for (int ch = 0; ch < 2; ++ch) {
-            const double k = At(ch ? K.r : K.l, t), h = At(ch ? held.r : held.l, t);
-            const double basis[3] = {k, x * k, x * x * k};
-            for (int a = 0; a < 3; ++a) {
-                v[a] += h * basis[a];
-                for (int b = 0; b < 3; ++b) m[a][b] += basis[a] * basis[b];
+    // A window that straddles a stage change fits badly, so the centered,
+    // left and right windows are tried and the best fit wins.
+    double best = 0.0, bestResidual = std::numeric_limits<double>::infinity();
+    const uint32_t windows[3][2] = {{kFitWindow, kFitWindow}, {2u * kFitWindow, 0u}, {0u, 2u * kFitWindow}};
+    for (const auto& win : windows) {
+        const uint32_t from = (std::max)(d, L > win[0] ? L - win[0] : 0u);
+        const uint32_t to = L + win[1] + 1u;
+        if (to - from < 4u && bestResidual < std::numeric_limits<double>::infinity()) continue;
+        double m[3][3] = {}, v[3] = {}, hh = 0.0;
+        for (uint32_t t = from; t < to; ++t) {
+            const double x = double(t) - double(L);
+            for (int ch = 0; ch < 2; ++ch) {
+                const double k = At(ch ? K.r : K.l, t), h = At(ch ? held.r : held.l, t);
+                const double basis[3] = {k, x * k, x * x * k};
+                hh += h * h;
+                for (int a = 0; a < 3; ++a) {
+                    v[a] += h * basis[a];
+                    for (int b = 0; b < 3; ++b) m[a][b] += basis[a] * basis[b];
+                }
             }
         }
+        double y[3] = {0.0, 0.0, 0.0};
+        if (!Solve3(m, v, y)) {
+            if (!(m[0][0] > 0.0)) continue;
+            y[0] = v[0] / m[0][0];
+            y[1] = y[2] = 0.0;
+        }
+        // |h - basis y|^2 from the normal equations, relative to the window energy.
+        double fit = 0.0;
+        for (int a = 0; a < 3; ++a) {
+            fit -= 2.0 * y[a] * v[a];
+            for (int b = 0; b < 3; ++b) fit += y[a] * m[a][b] * y[b];
+        }
+        const double residual = hh > 0.0 ? (hh + fit) / hh : 0.0;
+        if (std::isfinite(y[0]) && residual < bestResidual) { bestResidual = residual; best = y[0]; }
     }
-    double w = 0.0;
-    if (!SolveFirst3(m, v, w) && m[0][0] > 0.0) w = v[0] / m[0][0];
-    const float result = std::isfinite(w) ? float(w) : 0.0f;
+    const float result = std::isfinite(best) ? float(best) : 0.0f;
     if (slot < table.size()) table[slot] = result;
     return result;
 }

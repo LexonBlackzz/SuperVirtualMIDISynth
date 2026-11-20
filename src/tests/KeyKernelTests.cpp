@@ -2,6 +2,7 @@
 //   svms_v3_key_kernels_tests
 #include "kernels/KernelConvolver.h"
 #include "kernels/KernelIdentity.h"
+#include "kernels/KernelNotes.h"
 #include "kernels/RealFft.h"
 
 #include <algorithm>
@@ -229,6 +230,30 @@ void TestConvolverIdle() {
     CHECK(c.Idle());
 }
 
+// A stream created late in a song: its first render starts far from frame 0,
+// impulses land before that frame, before and after the first render.
+void TestConvolverStartsLate() {
+    const svms::kk::StereoKernel k = DecayingKernel(5000);
+    svms::kk::KernelConvolver c(k, 256u);
+    const uint64_t b = 2000000;
+    const Impulse a{b - 3000, 0.7f, -0.4f}, late{b + 200 - 4500, -0.5f, 0.6f};
+    c.AddImpulse(a.at, a.wl, a.wr);
+    std::vector<float> l, r;
+    RenderChunks(c, b, b + 200, l, r);
+    c.AddImpulse(late.at, late.wl, late.wr);
+    RenderChunks(c, b + 200, b + 12000, l, r);
+    std::vector<double> rl, rr;
+    DirectConvolve(k, {a, late}, b + 12000, rl, rr);
+    std::vector<double> ol, orr;
+    DirectConvolve(k, {a}, b + 200, ol, orr);
+    double worst, peak;
+    Compare(l, r, ol, orr, b, b + 200, worst, peak);
+    CHECK(peak > 0.0 && worst <= 1e-5 * peak);
+    Compare(l, r, rl, rr, b + 200, b + 12000, worst, peak);
+    if (!(worst <= 1e-5 * peak)) std::printf("  worst=%g peak=%g\n", worst, peak);
+    CHECK(worst <= 1e-5 * peak);
+}
+
 // ── Identities ─────────────────────────────────────────────────────────────
 
 // A synthetic voice shaped like the engine's: a non-periodic sample, linear
@@ -301,7 +326,8 @@ void TestIdentityReconstructsNotes() {
     CHECK(svms::kk::BuildKernelIdentity(v.Fn(), TestParams(), id, &why));
     CHECK(id.kernelable);
     const uint32_t R = 4800;
-    for (uint32_t L : {1u, 37u, 480u, 1600u, 4799u, 9000u, 11999u}) {
+    // 190..210 straddle the attack-to-decay corner at frame 200.
+    for (uint32_t L : {1u, 37u, 190u, 196u, 199u, 200u, 201u, 204u, 210u, 480u, 1600u, 4799u, 9000u, 11999u}) {
         svms::kk::StereoKernel note;
         v.Render(L, L + R, false, note);
         const uint32_t j = id.RungFor(L);
@@ -376,6 +402,259 @@ void TestIdentityRejectsSilentOrNaN() {
     }
 }
 
+// ── Note engine ────────────────────────────────────────────────────────────
+
+struct TestNote { uint64_t s, e; uint8_t ch; uint32_t id; float g; };
+struct GainChange { uint64_t f; uint8_t ch; float gl, gr; };
+
+struct NoteWorld {
+    std::vector<SynthVoice> voices;
+    std::vector<svms::kk::KernelIdentity> ids;
+    explicit NoteWorld(uint32_t count) : voices(count), ids(count) {
+        for (uint32_t i = 0; i < count; ++i) {
+            voices[i].seed = 3u + i * 5u;
+            svms::kk::BuildKernelIdentity(voices[i].Fn(), TestParams(), ids[i], nullptr);
+        }
+    }
+};
+
+// Channel gains in effect at frame t (changes apply from their frame on).
+void GainsAt(const std::vector<GainChange>& g, uint8_t ch, uint64_t t, float& gl, float& gr) {
+    gl = gr = 1.0f;
+    for (const GainChange& c : g)
+        if (c.ch == ch && c.f <= t) { gl = c.gl; gr = c.gr; }
+}
+
+// Per-note reference: head frames at the gains of their frame, tail frames at
+// the gains of the note-off. The release rings on past its counted end and
+// stops where the note's rung stops, as a kernel note does (how close that is
+// to a real voice is pinned by the identity tests, not here).
+void ReferenceMix(NoteWorld& w, const std::vector<TestNote>& notes, const std::vector<GainChange>& g,
+                  size_t frames, std::vector<double>& l, std::vector<double>& r) {
+    l.assign(frames, 0.0);
+    r.assign(frames, 0.0);
+    for (const TestNote& n : notes) {
+        const uint32_t L = uint32_t((std::max<uint64_t>)(1u, n.e - n.s));
+        svms::kk::StereoKernel wave;
+        const svms::kk::KernelIdentity& id = w.ids[n.id];
+        w.voices[n.id].Render(L, id.RungStart(id.RungFor(L)) + TestParams().kernelTailFrames, true, wave);
+        float tl, tr;
+        GainsAt(g, n.ch, n.e, tl, tr);
+        for (size_t t = 0; t < wave.l.size() && n.s + t < frames; ++t) {
+            float gl = tl, gr = tr;
+            if (t < L) GainsAt(g, n.ch, n.s + t, gl, gr);
+            l[n.s + t] += double(n.g) * gl * wave.l[t];
+            r[n.s + t] += double(n.g) * gr * wave.r[t];
+        }
+    }
+}
+
+// Feeds notes and gain changes in frame order (gains first on a tie, then
+// note-ons, then note-offs) and renders in ragged chunks that stop at every
+// gain change. Notes refused at their note-off are reported in `refused`.
+void Drive(NoteWorld& w, svms::kk::KernelNoteEngine& eng, const std::vector<TestNote>& notes,
+           const std::vector<GainChange>& gains, uint64_t frames, std::vector<float>& l,
+           std::vector<float>& r, std::vector<size_t>* refused = nullptr, bool oneCall = false) {
+    struct Ev { uint64_t f; int kind; size_t i; };   // kind: 0 gain, 1 on, 2 off
+    std::vector<Ev> ev;
+    for (size_t i = 0; i < gains.size(); ++i) ev.push_back({gains[i].f, 0, i});
+    for (size_t i = 0; i < notes.size(); ++i) {
+        ev.push_back({notes[i].s, 1, i});
+        ev.push_back({notes[i].e, 2, i});
+    }
+    std::stable_sort(ev.begin(), ev.end(), [](const Ev& a, const Ev& b) {
+        return a.f != b.f ? a.f < b.f : a.kind < b.kind;
+    });
+    std::vector<svms::kk::KernelNoteHandle> handle(notes.size());
+    l.assign(frames, 0.0f);
+    r.assign(frames, 0.0f);
+    static const uint32_t chunks[] = {441u, 1024u, 7u, 256u};
+    size_t next = 0, chunk = 0;
+    uint64_t cursor = 0;
+    while (cursor < frames) {
+        while (next < ev.size() && ev[next].kind == 0 && ev[next].f == cursor) {
+            const GainChange& c = gains[ev[next].i];
+            eng.SetChannelGains(cursor, c.ch, c.gl, c.gr);
+            ++next;
+        }
+        uint64_t end = oneCall ? frames : (std::min<uint64_t>)(frames, cursor + chunks[chunk++ % 4u]);
+        for (size_t k = next; k < ev.size() && ev[k].f < end; ++k)
+            if (ev[k].kind == 0) { end = ev[k].f; break; }
+        while (next < ev.size() && ev[next].f < end) {
+            const Ev& e = ev[next++];
+            const TestNote& n = notes[e.i];
+            if (e.kind == 1) {
+                handle[e.i] = eng.NoteOn(n.s, n.ch, &w.ids[n.id], n.id, n.g);
+            } else if (!eng.NoteOff(n.e, handle[e.i]) && refused) {
+                refused->push_back(e.i);
+            }
+        }
+        eng.Render(cursor, uint32_t(end - cursor), l.data() + cursor, r.data() + cursor);
+        cursor = end;
+    }
+}
+
+double ErrorRatio(const std::vector<float>& l, const std::vector<float>& r,
+                  const std::vector<double>& rl, const std::vector<double>& rr,
+                  size_t from, size_t to) {
+    double err = 0.0, sig = 0.0;
+    for (size_t t = from; t < to; ++t) {
+        err += (l[t] - rl[t]) * (l[t] - rl[t]) + (r[t] - rr[t]) * (r[t] - rr[t]);
+        sig += rl[t] * rl[t] + rr[t] * rr[t];
+    }
+    return sig > 0.0 ? err / sig : (err > 0.0 ? 1.0 : 0.0);
+}
+
+void TestNotesMatchPerNoteSum() {
+    NoteWorld w(3);
+    std::mt19937 rng(77u);
+    std::uniform_int_distribution<uint64_t> start(0, 59999);
+    std::uniform_int_distribution<uint32_t> shortLen(1, 999), longLen(1000, 11999), id(0, 2), ch(0, 7);
+    std::uniform_real_distribution<float> gain(0.2f, 1.0f);
+    std::vector<TestNote> notes(2000);
+    for (size_t i = 0; i < notes.size(); ++i) {
+        TestNote& n = notes[i];
+        n.s = start(rng);
+        n.e = n.s + (i % 2u ? shortLen(rng) : longLen(rng));
+        n.ch = uint8_t(ch(rng));
+        n.id = id(rng);
+        n.g = gain(rng);
+    }
+    std::vector<GainChange> gains;
+    for (uint8_t c = 0; c < 8; ++c) gains.push_back({0, c, gain(rng), gain(rng)});
+    svms::kk::KernelNoteEngine eng(256u);
+    std::vector<float> l, r;
+    Drive(w, eng, notes, gains, 80000, l, r);
+    std::vector<double> rl, rr;
+    ReferenceMix(w, notes, gains, 80000, rl, rr);
+    const double e = ErrorRatio(l, r, rl, rr, 0, 80000);
+    if (!(e <= std::pow(10.0, -7.5))) std::printf("  err ratio %g\n", e);
+    CHECK(e <= std::pow(10.0, -7.5));
+}
+
+void TestSameFrameNotesSum() {
+    NoteWorld w(1);
+    std::vector<TestNote> notes;
+    for (uint32_t i = 0; i < 100; ++i) notes.push_back({5000, 5000 + 1 + (i % 10u) * 523u, 0, 0, 0.3f + 0.005f * i});
+    svms::kk::KernelNoteEngine eng(256u);
+    std::vector<float> l, r;
+    Drive(w, eng, notes, {}, 20000, l, r);
+    std::vector<double> rl, rr;
+    ReferenceMix(w, notes, {}, 20000, rl, rr);
+    const double e = ErrorRatio(l, r, rl, rr, 0, 20000);
+    if (!(e <= 1e-8)) std::printf("  err ratio %g\n", e);
+    CHECK(e <= 1e-8);
+}
+
+void TestZeroLengthNote() {
+    NoteWorld w(1);
+    const std::vector<TestNote> notes = {{3000, 3000, 0, 0, 1.0f}};
+    svms::kk::KernelNoteEngine eng(256u);
+    std::vector<float> l, r;
+    Drive(w, eng, notes, {}, 12000, l, r);
+    std::vector<double> rl, rr;
+    ReferenceMix(w, notes, {}, 12000, rl, rr);
+    const double e = ErrorRatio(l, r, rl, rr, 0, 12000);
+    if (!(e <= 1e-8)) std::printf("  err ratio %g\n", e);
+    CHECK(e <= 1e-8);
+}
+
+void TestNoteOffAcrossBlocks() {
+    NoteWorld w(1);
+    for (int variant = 0; variant < 2; ++variant) {
+        // One call covering both ends, then the note-off three calls later.
+        const std::vector<TestNote> notes = {{1000, variant == 0 ? 1200u : 2500u, 0, 0, 1.0f}};
+        svms::kk::KernelNoteEngine eng(256u);
+        std::vector<float> l, r;
+        Drive(w, eng, notes, {}, 12000, l, r, nullptr, variant == 0);
+        std::vector<double> rl, rr;
+        ReferenceMix(w, notes, {}, 12000, rl, rr);
+        const double e = ErrorRatio(l, r, rl, rr, 0, 12000);
+        if (!(e <= 1e-8)) std::printf("  variant %d err ratio %g\n", variant, e);
+        CHECK(e <= 1e-8);
+    }
+}
+
+void TestKillChannelSilencesTails() {
+    NoteWorld w(1);
+    std::vector<TestNote> all, keep;
+    for (uint32_t i = 0; i < 40; ++i) {
+        const TestNote n{100u + i * 97u, 100u + i * 97u + 50u + (i % 7u) * 300u, uint8_t(i % 2u), 0, 0.5f};
+        all.push_back(n);
+        if (n.ch == 1) keep.push_back(n);
+    }
+    const uint64_t f = 6000;   // after every note-off
+    svms::kk::KernelNoteEngine eng(256u);
+    std::vector<svms::kk::KernelNoteHandle> h(all.size());
+    std::vector<float> l(20000, 0.0f), r(20000, 0.0f);
+    for (size_t i = 0; i < all.size(); ++i) h[i] = eng.NoteOn(all[i].s, all[i].ch, &w.ids[0], 0, all[i].g);
+    // Feed note-offs in frame order between render calls.
+    std::vector<size_t> order(all.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return all[a].e < all[b].e; });
+    uint64_t cursor = 0;
+    for (size_t i : order) {
+        if (all[i].e > cursor) { eng.Render(cursor, uint32_t(all[i].e - cursor), l.data() + cursor, r.data() + cursor); cursor = all[i].e; }
+        eng.NoteOff(all[i].e, h[i]);
+    }
+    eng.Render(cursor, uint32_t(f - cursor), l.data() + cursor, r.data() + cursor);
+    eng.KillChannel(f, 0);
+    eng.Render(f, uint32_t(20000 - f), l.data() + f, r.data() + f);
+    std::vector<double> al, ar, kl, kr;
+    ReferenceMix(w, all, {}, 20000, al, ar);
+    ReferenceMix(w, keep, {}, 20000, kl, kr);
+    const double before = ErrorRatio(l, r, al, ar, 0, f), after = ErrorRatio(l, r, kl, kr, f, 20000);
+    if (!(before <= std::pow(10.0, -7.5)) || !(after <= std::pow(10.0, -7.5)))
+        std::printf("  before %g after %g\n", before, after);
+    CHECK(before <= std::pow(10.0, -7.5));
+    CHECK(after <= std::pow(10.0, -7.5));
+}
+
+void TestChannelGainsHeadsLiveTailsFrozen() {
+    NoteWorld w(1);
+    std::vector<TestNote> notes;
+    for (uint32_t i = 0; i < 30; ++i) notes.push_back({500u + i * 211u, 500u + i * 211u + 300u + (i % 5u) * 900u, 2, 0, 0.6f});
+    const std::vector<GainChange> gains = {{2000, 2, 0.3f, 0.9f}, {4100, 2, 1.0f, 0.2f}, {7333, 2, 0.5f, 0.5f}};
+    svms::kk::KernelNoteEngine eng(256u);
+    std::vector<float> l, r;
+    Drive(w, eng, notes, gains, 20000, l, r);
+    std::vector<double> rl, rr;
+    ReferenceMix(w, notes, gains, 20000, rl, rr);
+    const double e = ErrorRatio(l, r, rl, rr, 0, 20000);
+    if (!(e <= 1e-8)) std::printf("  err ratio %g\n", e);
+    CHECK(e <= 1e-8);
+}
+
+void TestNoteOffPastLmaxRefused() {
+    NoteWorld w(1);
+    const std::vector<TestNote> notes = {{1000, 1000 + 12000, 0, 0, 1.0f}, {2000, 2600, 0, 0, 1.0f}};
+    svms::kk::KernelNoteEngine eng(256u);
+    std::vector<float> l, r;
+    std::vector<size_t> refused;
+    Drive(w, eng, notes, {}, 20000, l, r, &refused, true);
+    CHECK(refused.size() == 1u && refused[0] == 0u);
+    std::vector<double> rl, rr;
+    ReferenceMix(w, {notes[1]}, {}, 20000, rl, rr);
+    const double e = ErrorRatio(l, r, rl, rr, 0, 20000);
+    if (!(e <= 1e-8)) std::printf("  err ratio %g\n", e);
+    CHECK(e <= 1e-8);
+}
+
+void TestGateRules() {
+    using svms::kk::RealReason;
+    svms::kk::ChannelGate gate(12000u);
+    CHECK(gate.Check(50000, 0) == RealReason::None);
+    gate.PitchBend(1000, 1, 9000);
+    CHECK(gate.Check(30000, 1) == RealReason::Bend);
+    gate.PitchBend(29900, 1, 8192);
+    CHECK(gate.Check(30000, 1) == RealReason::Bend);
+    CHECK(gate.Check(29900 + 12000, 1) == RealReason::None);
+    gate.ModWheel(100, 2, 10);
+    CHECK(gate.Check(50000, 2) == RealReason::Modulation);
+    gate.SetRotation(true);
+    CHECK(gate.Check(50000, 0) == RealReason::Rotation);
+}
+
 }  // namespace
 
 int main() {
@@ -393,6 +672,15 @@ int main() {
         {"IdentityRungFor", TestIdentityRungFor},
         {"IdentityRejectsNonSeparable", TestIdentityRejectsNonSeparable},
         {"IdentityRejectsSilentOrNaN", TestIdentityRejectsSilentOrNaN},
+        {"ConvolverStartsLate", TestConvolverStartsLate},
+        {"NotesMatchPerNoteSum", TestNotesMatchPerNoteSum},
+        {"SameFrameNotesSum", TestSameFrameNotesSum},
+        {"ZeroLengthNote", TestZeroLengthNote},
+        {"NoteOffAcrossBlocks", TestNoteOffAcrossBlocks},
+        {"KillChannelSilencesTails", TestKillChannelSilencesTails},
+        {"ChannelGainsHeadsLiveTailsFrozen", TestChannelGainsHeadsLiveTailsFrozen},
+        {"NoteOffPastLmaxRefused", TestNoteOffPastLmaxRefused},
+        {"GateRules", TestGateRules},
     };
     for (const Case& c : cases) {
         const int before = g_failures;

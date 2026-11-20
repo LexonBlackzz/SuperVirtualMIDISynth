@@ -51,6 +51,12 @@ void KernelConvolver::Insert(Slot& slot, uint32_t offset, float wl, float wr) {
 }
 
 void KernelConvolver::AdvanceTo(uint64_t partition) {
+    // A stream created late (or silent for long) skips straight to the last
+    // ring's worth of partitions; anything older cannot reach the output.
+    if (partition - head_ > ring_.size()) {
+        head_ = partition - ring_.size();
+        pending_.erase(pending_.begin(), pending_.upper_bound(head_));
+    }
     while (head_ < partition) {
         ++head_;
         Slot& s = ring_[head_ % ring_.size()];
@@ -142,6 +148,12 @@ void KernelConvolver::Render(uint64_t start, uint32_t frames, float* outL, float
         done += n;
     }
     next_ = start + frames;
+}
+
+size_t KernelConvolver::Bytes() const {
+    const size_t spectrum = size_t(p_ + 1u) * sizeof(std::complex<float>);
+    const size_t slot = 2u * (size_t(p_) * sizeof(float) + spectrum);
+    return 2u * size_t(kp_) * spectrum + ring_.size() * slot + pending_.size() * 48u;
 }
 
 bool KernelConvolver::Idle() const {
