@@ -93,16 +93,24 @@ float KernelIdentity::Weight(uint32_t j, uint32_t length) {
     // held ~ (c + e x + f x^2) K over a few frames near L (x = t - L) and
     // take c; averaging over the window keeps a zero crossing at L harmless.
     // A window that straddles a stage change fits badly, so the centered,
-    // left and right windows are tried and the best fit wins.
+    // left and right windows are tried and the best fit wins. A release that
+    // starts from the held gain `releaseLag` frames before the note-off has
+    // its weight there (a note released at the rung start is the rung).
+    const uint32_t lag = params.releaseLag;
+    if (lag > 0u && L == d) {
+        if (slot < table.size()) table[slot] = 1.0f;
+        return 1.0f;
+    }
+    const uint32_t at = L >= d + lag ? L - lag : d;
     double best = 0.0, bestResidual = std::numeric_limits<double>::infinity();
     const uint32_t windows[3][2] = {{kFitWindow, kFitWindow}, {2u * kFitWindow, 0u}, {0u, 2u * kFitWindow}};
     for (const auto& win : windows) {
-        const uint32_t from = (std::max)(d, L > win[0] ? L - win[0] : 0u);
-        const uint32_t to = L + win[1] + 1u;
+        const uint32_t from = (std::max)(d, at > win[0] ? at - win[0] : 0u);
+        const uint32_t to = at + win[1] + 1u;
         if (to - from < 4u && bestResidual < std::numeric_limits<double>::infinity()) continue;
         double m[3][3] = {}, v[3] = {}, hh = 0.0;
         for (uint32_t t = from; t < to; ++t) {
-            const double x = double(t) - double(L);
+            const double x = double(t) - double(at);
             for (int ch = 0; ch < 2; ++ch) {
                 const double k = At(ch ? K.r : K.l, t), h = At(ch ? held.r : held.l, t);
                 const double basis[3] = {k, x * k, x * x * k};

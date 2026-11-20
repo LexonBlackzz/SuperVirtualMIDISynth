@@ -263,6 +263,7 @@ struct SynthVoice {
     uint32_t seed = 1, release = 4800;
     bool releaseFilter = false;   // filter whose cutoff drops at the note-off
     bool silent = false, nan = false;
+    bool lag = false;             // engine-style: the release starts from the gain one frame before the note-off
     float Sample(uint32_t t) const {
         double s = 0.0;
         for (int i = 1; i <= 3; ++i) {
@@ -282,7 +283,7 @@ struct SynthVoice {
         for (uint32_t t = 0; t < frames; ++t) {
             held = t < 200u ? float(t + 1u) / 200.0f : 0.6f + (held - 0.6f) * decayStep;
             if (t < off) gain = held;
-            else if (t == off) gain = held;
+            else if (t == off) gain = lag ? gain * rel : held;
             else gain *= rel;
             if (off != svms::kk::kHeld && !extend && t >= off + release) break;
             float l = Sample(t) * gain, r = Sample(t + 17u) * gain * 0.8f;
@@ -319,11 +320,10 @@ double Energy(const std::vector<float>& l, const std::vector<float>& r, size_t f
     return e;
 }
 
-void TestIdentityReconstructsNotes() {
-    const SynthVoice v;
+void CheckReconstructs(const SynthVoice& v, const svms::kk::IdentityParams& p) {
     svms::kk::KernelIdentity id;
     std::string why;
-    CHECK(svms::kk::BuildKernelIdentity(v.Fn(), TestParams(), id, &why));
+    CHECK(svms::kk::BuildKernelIdentity(v.Fn(), p, id, &why));
     CHECK(id.kernelable);
     const uint32_t R = 4800;
     // 190..210 straddle the attack-to-decay corner at frame 200.
@@ -347,6 +347,17 @@ void TestIdentityReconstructsNotes() {
         if (!(extra <= std::pow(10.0, -7.5) * e)) std::printf("  L=%u extra/e=%g\n", L, extra / e);
         CHECK(extra <= std::pow(10.0, -7.5) * e);
     }
+}
+
+void TestIdentityReconstructsNotes() { CheckReconstructs(SynthVoice(), TestParams()); }
+
+// The engine releases from the gain of the frame before the note-off.
+void TestIdentityReleaseLag() {
+    SynthVoice v;
+    v.lag = true;
+    svms::kk::IdentityParams p = TestParams();
+    p.releaseLag = 1;
+    CheckReconstructs(v, p);
 }
 
 void TestIdentityRungConditioning() {
@@ -668,6 +679,7 @@ int main() {
         {"ConvolverSkipsEmpty", TestConvolverSkipsEmpty},
         {"ConvolverIdle", TestConvolverIdle},
         {"IdentityReconstructsNotes", TestIdentityReconstructsNotes},
+        {"IdentityReleaseLag", TestIdentityReleaseLag},
         {"IdentityRungConditioning", TestIdentityRungConditioning},
         {"IdentityRungFor", TestIdentityRungFor},
         {"IdentityRejectsNonSeparable", TestIdentityRejectsNonSeparable},

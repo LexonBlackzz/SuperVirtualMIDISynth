@@ -29,6 +29,7 @@ struct IdentityParams {
     uint32_t lmax = 48000;          // longest kernel note; longer notes are real voices
     uint32_t releaseFrames = 0;     // R, the counted release length of this identity
     uint32_t kernelTailFrames = 0;  // rung length past its start (R plus the extended part)
+    uint32_t releaseLag = 0;        // the release starts from the held gain this many frames before the note-off
 };
 
 struct KernelIdentity {
