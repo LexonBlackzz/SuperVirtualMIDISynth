@@ -14,7 +14,8 @@ set(SVMS_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
 # Key-kernel module (portable, no driver dependencies): the offline renderer and its tests.
 set(SVMS_KERNEL_SOURCES
     kernels/RealFft.cpp
-    kernels/KernelConvolver.cpp)
+    kernels/KernelConvolver.cpp
+    kernels/KernelIdentity.cpp)
 file(GLOB SVMS_CODEC_SOURCES
     "${SVMS_THIRD_PARTY_DIR}/lzma/*.c"
     "${SVMS_THIRD_PARTY_DIR}/miniz/*.c"

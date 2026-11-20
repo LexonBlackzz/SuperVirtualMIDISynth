@@ -1,9 +1,11 @@
 // Key-kernel module tests: FFT, partitioned convolver, identities, note engine.
 //   svms_v3_key_kernels_tests
 #include "kernels/KernelConvolver.h"
+#include "kernels/KernelIdentity.h"
 #include "kernels/RealFft.h"
 
 #include <algorithm>
+#include <string>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -227,6 +229,153 @@ void TestConvolverIdle() {
     CHECK(c.Idle());
 }
 
+// ── Identities ─────────────────────────────────────────────────────────────
+
+// A synthetic voice shaped like the engine's: a non-periodic sample, linear
+// attack, exponential decay to a sustain level, exponential release from the
+// gain the note has at its note-off frame, cut at its counted end.
+struct SynthVoice {
+    uint32_t seed = 1, release = 4800;
+    bool releaseFilter = false;   // filter whose cutoff drops at the note-off
+    bool silent = false, nan = false;
+    float Sample(uint32_t t) const {
+        double s = 0.0;
+        for (int i = 1; i <= 3; ++i) {
+            const double f = 110.0 * i * (1.0 + 0.013 * double(seed + uint32_t(i)));
+            const double a = (1.0 / i) * (1.0 + 0.3 * std::sin(2.0 * 3.14159265358979 * t / (37000.0 * i)));
+            s += a * std::sin(2.0 * 3.14159265358979 * f * t / 48000.0 + seed * i);
+        }
+        return float(s);
+    }
+    bool Render(uint32_t noteOff, uint32_t frames, bool extend, svms::kk::StereoKernel& out) const {
+        out.l.assign(frames, 0.0f);
+        out.r.assign(frames, 0.0f);
+        if (silent) return true;
+        const float decayStep = std::exp(-5.0f / 2000.0f), rel = std::exp(-9.226f / float(release));
+        const uint32_t off = noteOff == svms::kk::kHeld ? svms::kk::kHeld : (std::max)(1u, noteOff);
+        float held = 0.0f, gain = 0.0f, zl = 0.0f, zr = 0.0f;
+        for (uint32_t t = 0; t < frames; ++t) {
+            held = t < 200u ? float(t + 1u) / 200.0f : 0.6f + (held - 0.6f) * decayStep;
+            if (t < off) gain = held;
+            else if (t == off) gain = held;
+            else gain *= rel;
+            if (off != svms::kk::kHeld && !extend && t >= off + release) break;
+            float l = Sample(t) * gain, r = Sample(t + 17u) * gain * 0.8f;
+            if (releaseFilter) {
+                const float a = (off != svms::kk::kHeld && t >= off) ? 0.8f : 0.2f;
+                zl = a * zl + (1.0f - a) * l; zr = a * zr + (1.0f - a) * r;
+                l = zl; r = zr;
+            }
+            out.l[t] = l;
+            out.r[t] = r;
+        }
+        if (nan && frames > 100u) out.l[100] = std::nanf("");
+        return true;
+    }
+    svms::kk::NoteRenderFn Fn() const {
+        const SynthVoice v = *this;
+        return [v](uint32_t off, uint32_t frames, bool extend, svms::kk::StereoKernel& out) {
+            return v.Render(off, frames, extend, out);
+        };
+    }
+};
+
+svms::kk::IdentityParams TestParams() {
+    svms::kk::IdentityParams p;
+    p.lmax = 12000;
+    p.releaseFrames = 4800;
+    p.kernelTailFrames = 4800 + 2400;
+    return p;
+}
+
+double Energy(const std::vector<float>& l, const std::vector<float>& r, size_t from, size_t to) {
+    double e = 0.0;
+    for (size_t t = from; t < to && t < l.size(); ++t) e += double(l[t]) * l[t] + double(r[t]) * r[t];
+    return e;
+}
+
+void TestIdentityReconstructsNotes() {
+    const SynthVoice v;
+    svms::kk::KernelIdentity id;
+    std::string why;
+    CHECK(svms::kk::BuildKernelIdentity(v.Fn(), TestParams(), id, &why));
+    CHECK(id.kernelable);
+    const uint32_t R = 4800;
+    for (uint32_t L : {1u, 37u, 480u, 1600u, 4799u, 9000u, 11999u}) {
+        svms::kk::StereoKernel note;
+        v.Render(L, L + R, false, note);
+        const uint32_t j = id.RungFor(L);
+        const svms::kk::StereoKernel& K = id.Rung(j);
+        const float c = id.Weight(j, L);
+        double err = 0.0, extra = 0.0;
+        for (uint32_t t = 0; t < L + R; ++t) {
+            const float rl = t < L ? id.held.l[t] : c * (t < K.l.size() ? K.l[t] : 0.0f);
+            const float rr = t < L ? id.held.r[t] : c * (t < K.r.size() ? K.r[t] : 0.0f);
+            err += double(rl - note.l[t]) * (rl - note.l[t]) + double(rr - note.r[t]) * (rr - note.r[t]);
+        }
+        for (size_t t = L + R; t < K.l.size(); ++t)
+            extra += double(c * K.l[t]) * (c * K.l[t]) + double(c * K.r[t]) * (c * K.r[t]);
+        const double e = Energy(note.l, note.r, 0, L + R);
+        if (!(err <= 1e-8 * e)) std::printf("  L=%u err/e=%g\n", L, err / e);
+        CHECK(err <= 1e-8 * e);
+        if (!(extra <= std::pow(10.0, -7.5) * e)) std::printf("  L=%u extra/e=%g\n", L, extra / e);
+        CHECK(extra <= std::pow(10.0, -7.5) * e);
+    }
+}
+
+void TestIdentityRungConditioning() {
+    svms::kk::KernelIdentity id;
+    CHECK(svms::kk::BuildKernelIdentity(SynthVoice().Fn(), TestParams(), id, nullptr));
+    float heldPeak = 0.0f;
+    for (size_t t = 0; t < id.held.l.size(); ++t)
+        heldPeak = (std::max)(heldPeak, (std::max)(std::fabs(id.held.l[t]), std::fabs(id.held.r[t])));
+    for (uint32_t L = 1; L < 12000u; L += 97u) {
+        const uint32_t j = id.RungFor(L);
+        const float c = id.Weight(j, L);
+        CHECK(std::isfinite(c));
+        const svms::kk::StereoKernel& K = id.Rung(j);
+        float carried = 0.0f;
+        for (uint32_t t = id.RungStart(j); t < L && t < K.l.size(); ++t)
+            carried = (std::max)(carried, (std::max)(std::fabs(c * K.l[t]), std::fabs(c * K.r[t])));
+        if (!(carried <= 25.0f * heldPeak)) std::printf("  L=%u carried=%g heldPeak=%g\n", L, carried, heldPeak);
+        CHECK(carried <= 25.0f * heldPeak);
+    }
+}
+
+void TestIdentityRungFor() {
+    svms::kk::KernelIdentity id;
+    CHECK(svms::kk::BuildKernelIdentity(SynthVoice().Fn(), TestParams(), id, nullptr));
+    const uint32_t s = id.spacing;
+    CHECK(s == 1600u);
+    CHECK(id.RungStart(0) == 1u);
+    for (uint32_t L : {1u, s - 1u, s, 5u * s + 3u}) {
+        const uint32_t j = id.RungFor(L);
+        CHECK(id.RungStart(j) <= L);
+        CHECK(id.RungStart(j + 1u) > L);
+    }
+}
+
+void TestIdentityRejectsNonSeparable() {
+    SynthVoice v;
+    v.releaseFilter = true;
+    svms::kk::KernelIdentity id;
+    std::string why;
+    svms::kk::BuildKernelIdentity(v.Fn(), TestParams(), id, &why);
+    CHECK(!id.kernelable);
+    CHECK(!why.empty());
+}
+
+void TestIdentityRejectsSilentOrNaN() {
+    for (int variant = 0; variant < 2; ++variant) {
+        SynthVoice v;
+        (variant == 0 ? v.silent : v.nan) = true;
+        svms::kk::KernelIdentity id;
+        std::string why;
+        svms::kk::BuildKernelIdentity(v.Fn(), TestParams(), id, &why);
+        CHECK(!id.kernelable);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -239,6 +388,11 @@ int main() {
         {"ConvolverCancelAtBarrier", TestConvolverCancelAtBarrier},
         {"ConvolverSkipsEmpty", TestConvolverSkipsEmpty},
         {"ConvolverIdle", TestConvolverIdle},
+        {"IdentityReconstructsNotes", TestIdentityReconstructsNotes},
+        {"IdentityRungConditioning", TestIdentityRungConditioning},
+        {"IdentityRungFor", TestIdentityRungFor},
+        {"IdentityRejectsNonSeparable", TestIdentityRejectsNonSeparable},
+        {"IdentityRejectsSilentOrNaN", TestIdentityRejectsSilentOrNaN},
     };
     for (const Case& c : cases) {
         const int before = g_failures;
