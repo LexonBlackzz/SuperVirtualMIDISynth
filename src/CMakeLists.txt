@@ -11,6 +11,9 @@ include_directories("${CMAKE_CURRENT_SOURCE_DIR}")
 # whatever compiles events/MidiStream.cpp needs them, and the linker drops
 # them from the rest.
 set(SVMS_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+# Key-kernel module (portable, no driver dependencies): the offline renderer and its tests.
+set(SVMS_KERNEL_SOURCES
+    kernels/RealFft.cpp)
 file(GLOB SVMS_CODEC_SOURCES
     "${SVMS_THIRD_PARTY_DIR}/lzma/*.c"
     "${SVMS_THIRD_PARTY_DIR}/miniz/*.c"
@@ -366,6 +369,7 @@ if(NOT WIN32)
     add_executable(svms_v3_render
         synth/OfflineRenderer.cpp
         events/MidiStream.cpp events/MidiChunkStore.cpp events/MidiArchive.cpp
+        ${SVMS_KERNEL_SOURCES}
         ${SVMS_PORTABLE_RENDER_SOURCES})
     target_include_directories(svms_v3_render PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -1130,6 +1134,7 @@ target_link_options(svmsapi PRIVATE
 if(NOT SVMS_XP_COMPAT)
     add_executable(svms_v3_render
         synth/OfflineRenderer.cpp
+        ${SVMS_KERNEL_SOURCES}
         synth/Config.cpp
         events/MidiStream.cpp events/MidiChunkStore.cpp events/MidiArchive.cpp
         synth/SoundFont.cpp
@@ -1427,6 +1432,13 @@ if(SVMS_BUILD_TESTS)
         add_test(NAME svms_v3_shard_commands
                  COMMAND svms_v3_shard_commands_tests "$<TARGET_FILE:svmsapi>")
         set_tests_properties(svms_v3_shard_commands PROPERTIES TIMEOUT 120)
+
+        add_executable(svms_v3_key_kernels_tests tests/KeyKernelTests.cpp
+            ${SVMS_KERNEL_SOURCES})
+        target_include_directories(svms_v3_key_kernels_tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME svms_v3_key_kernels COMMAND svms_v3_key_kernels_tests)
+        set_tests_properties(svms_v3_key_kernels PROPERTIES TIMEOUT 120)
     endif()
 
     add_executable(svms_v3_offline_stack_smoke
