@@ -1,5 +1,161 @@
 # Changelog
 
+## 0.12.0 (2026-11-28) — 229 commits since v3-0.11 (2026-10-17)
+
+A GPU render stage, a 3D stage, compressed MIDIs, live audio output changes,
+and another long round of Black MIDI performance work.
+
+### GPU render stage (experimental, off by default)
+
+- Steady voices can render on the graphics card through **OpenGL 4.3,
+  Vulkan 1.1 or CUDA** (`synth.gpu_api`; Auto tries CUDA, then OpenGL).
+  It takes sustained loops, release tails, attack/decay and one-shot rows,
+  and rows that start or release inside the block. Anything it can't take
+  stays on the CPU.
+- Each shard gets its own stage, and they share one Vulkan device. Big
+  blocks go up in parts so the CPU passes overlap the kernels. Row state
+  stays on the GPU, and results come back through pinned memory.
+- A late GPU block is waited for instead of being redone on the CPU. When
+  Vulkan still holds an earlier block, the next one goes to the CPU.
+- Works live, in offline renders (`svms_v3_render --gpu-api`) and in native
+  realtime sessions. The monitors show the GPU's share.
+
+### 3D stage (off by default)
+
+- A **3D Stage** page: a room you can orbit, 16 channel dots, the listener
+  and furniture, with five scenes (studio, living room, concert hall,
+  cathedral, open field).
+- Early reflections come from a room solver: image sources to third order,
+  furniture bounces, four bands, ISO air absorption. The tail is ray traced
+  on the CPU or on Vulkan ray queries. The direct sound goes through a head
+  measured from the HUTUBS set.
+- Import an OBJ room model. Each channel has its own level, room send and
+  width. Seats: surround ring, 5.1 by instrument, and more. It can also play
+  the finished mix through two virtual loudspeakers.
+- Listening tests run live on the page (a loop, an arpeggio, a channel tour,
+  a 5.1 test), and room changes are heard while they play.
+
+### MIDI files
+
+- Open **.xz, .gz, .zst, .zip and .7z** MIDIs directly, nested up to four
+  layers, without extracting them. Tracks go into a deduplicated chunk store,
+  so DYHTM Community Merge (35 MB .xz, 6.6 GB MIDI) loads in 9.4 s and keeps
+  960 MB.
+- Corrupt compressed files fail instead of loading with wrong notes.
+
+### Audio output
+
+- **Change the output live**: backend, device, buffer size, sample rate and
+  ASIO output pair restart the output in place. Voices, SoundFonts and MIDI
+  state stay as they are.
+- **One thread owns every ASIO driver**, so hardware drivers no longer crash
+  or refuse to open when a player reopens the synth from another thread.
+  Resets, rate changes and hung drivers recover on that thread.
+- The Output page lists every buffer size an ASIO driver accepts (down to
+  8 frames) and its output pairs.
+- **Mono output** (`audio.mono_downmix`).
+
+### Renderer and performance
+
+- **Lean path for tiny blocks** (on by default, `synth.lean_voices`): quiet
+  voices render eight to a vector at 8–64-frame blocks, so 32k voices at
+  8 frames are possible. Bit-identical.
+- **Staged note launches** switch on by themselves for pools of 1024 voices
+  or more (`voices.launch_staging_auto`). 25–30% faster on extreme Black
+  MIDI, bit-identical.
+- AVX2 kernels: a 32.32 fixed-point voice cursor; envelope gains for eight
+  voices from one vector chain; filter state kept in registers; pitch bends
+  stepped inside the kernel, and volume/pan applied as a per-channel gain
+  curve, instead of cutting spans; filtered attack/decay voices eight to a
+  vector.
+- Plan and stealing: lazy same-frame launches; deferred ghost copies; steal
+  tree repairs that stop early; reject checks before region setup; prefetched
+  retirements; nested note-off that stops at the newest generation.
+- A GM reset with nothing launched since the last one no longer wipes every
+  voice array, which stalled files that reset on every track.
+- The Hilbert pair store is built only when phase rotation needs it (Arachno
+  loads in 0.07 s instead of 4.2 s).
+
+### Offline rendering
+
+- **Per-track renders** (`--stems separate|merge|both`, `--tracks A,B`),
+  each in its own folder; stems share one opened MIDI.
+- `--shards`, `--full-velocity` and `--max-seconds`. Sharded renders read
+  the next block while the shards render the current one.
+- Offline sessions take a SoundFont stack, with entries limited to a bank or
+  program.
+- **Release bus** (experimental, off by default): short notes' release tails
+  rendered as one convolution per key instead of as voices. A checkbox on the
+  Render to file page, or `--release-bus`. It can be faster at very high
+  voice limits but uses more memory, and it can sound slightly different.
+- A uniform half-rate engine for the offline tools (`--uniform-half-rate`).
+
+### New options (all off unless noted)
+
+Render time cap (keeps each block under a share of its time by dropping quiet
+voices and new notes) · bulk note admission · sampled voice stealing (after
+SSV2) · drop instant-steal blips · half-rate voices for steady, dull voices ·
+nested note-off pairing (a short note inside a long one on the same key no
+longer ends the long one) · keep the engine loaded between programs.
+
+The Configurator has a new **Experimental** page for the riskier ones.
+
+### Configurator
+
+- The Performance and Experimental pages use compact rows with one-line
+  descriptions. Shortcuts are grouped as Free / Costs a little sound /
+  Costs exactness.
+- Talks to the engine through SVMSAPI (remote attach), on Windows and Linux.
+- The minimum window size follows the UI size.
+
+### Sound
+
+- **CC7 and CC11 follow the squared GM volume curve** (`quality.volume_curve`,
+  default `gm`). Channels below full volume were several dB too loud before.
+- CC74/71/73/72 and GS NRPN cutoff, resonance, attack and release at note
+  launch.
+- More SFZ opcodes: `<master>`, `#define`, `fil_veltrack`/`fil_keytrack`,
+  pitch LFO, sends.
+- Multi-SoundFont stacks: an SFZ no longer answers every program, and
+  channels can be pinned to a SoundFont.
+
+### Changed behaviour
+
+- The CC7/CC11 curve above changes how mixed channels balance.
+- Reset All Controllers (CC121) keeps channel volume and pan.
+- The Fast and Scan steal policies are gone.
+- The BASS/BASSMIDI shim (bass.dll and friends, the Kiva/KMC path) is no
+  longer built by default (`SVMS_BASS_SHIM`).
+
+### Fixes
+
+- SF2 generators resolve per level, so a preset-level offset no longer
+  silences or closes a region.
+- Live settings reach every shard, not only the first.
+- The Configurator saves reverb on/off, mix and room size again.
+- Non-looping attack/decay voices that run off their sample retire; short
+  release spans keep their filter; a pool that grows with phase rotation on
+  sizes its rotation state.
+- A live sample-rate change keeps note timing.
+- Offline: long blocks no longer pump on dense material, events in a split
+  block keep their frames, and a frame with a huge event burst is no longer
+  quadratic.
+- The player no longer fails every second song it opens.
+
+### Integrations
+
+- SVMSAPI: live params, telemetry V3, a driver schema, remote attach from
+  another process, and `send_short_batch_direct` for players that feed events
+  themselves.
+- More winmm forwarders (FL Studio 12 imports).
+
+### Build / tooling
+
+- Sources moved from `src/V3` to `src` with synth/render/events/driver/
+  frontends/configurator folders, and the big files were split. Build scripts
+  are now `build.bat` and `build.sh`.
+- `svms_v3_midi_song` and `svms_policy_lab` for testing steal policies by ear.
+
 ## 0.11.0 (2026-10-17) — 131 commits since v3-0.10 (2026-09-09)
 
 A new Configurator, a single renderer, and a lot of Black MIDI performance work.
