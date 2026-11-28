@@ -108,6 +108,14 @@ else()
     message(STATUS "SVMS: Vulkan kernels not embedded (no Vulkan SDK; set VULKAN_SDK)")
 endif()
 
+# The Configurator's GPU list counts Vulkan devices the way the stage does; it
+# needs only the headers (no glslc).
+if(SVMS_VULKAN_INCLUDE)
+    set_source_files_properties(render/GpuDevices.cpp PROPERTIES
+        COMPILE_DEFINITIONS SVMS_HAVE_VULKAN=1
+        INCLUDE_DIRECTORIES "${SVMS_VULKAN_INCLUDE}")
+endif()
+
 # The 3D Stage page's test loop (mono, 48 kHz, 16-bit) embedded as a byte array.
 set(SVMS_STAGE_LOOP_GEN "${CMAKE_CURRENT_BINARY_DIR}/stage_loop")
 add_custom_command(
@@ -540,6 +548,7 @@ if(NOT WIN32)
                 configurator/PageSound.cpp
                 configurator/PagePerformance.cpp
                 configurator/PageExperimental.cpp
+                render/GpuDevices.cpp
                 configurator/PageMidi.cpp
                 configurator/PageOffline.cpp
                 configurator/PageLiveRecording.cpp
@@ -1224,6 +1233,7 @@ if(NOT SVMS_XP_COMPAT)
         configurator/PageSound.cpp
         configurator/PagePerformance.cpp
         configurator/PageExperimental.cpp
+        render/GpuDevices.cpp
         configurator/PageMidi.cpp
         configurator/PageOffline.cpp
         configurator/PageLiveRecording.cpp

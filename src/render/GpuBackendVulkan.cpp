@@ -37,6 +37,7 @@
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include "render/VulkanDeviceOrder.h"
 
 #include "VoiceStageVulkan_spv.h"
 
@@ -315,44 +316,7 @@ bool VulkanBackend::LoadLibraryAndInstance(std::string& error) {
 }
 
 bool VulkanBackend::PickDevice(uint32_t adapterIndex, std::string& error) {
-    uint32_t n = 0u;
-    vk_.EnumeratePhysicalDevices(instance_, &n, nullptr);
-    std::vector<VkPhysicalDevice> devices(n);
-    if (n) vk_.EnumeratePhysicalDevices(instance_, &n, devices.data());
-    struct Candidate {
-        VkPhysicalDevice device;
-        uint32_t family;
-        uint32_t queues;
-        int rank;
-    };
-    std::vector<Candidate> found;
-    for (VkPhysicalDevice d : devices) {
-        VkPhysicalDeviceProperties props;
-        vk_.GetPhysicalDeviceProperties(d, &props);
-        if (props.apiVersion < VK_API_VERSION_1_1) continue;
-        uint32_t qn = 0u;
-        vk_.GetPhysicalDeviceQueueFamilyProperties(d, &qn, nullptr);
-        std::vector<VkQueueFamilyProperties> fams(qn);
-        if (qn) vk_.GetPhysicalDeviceQueueFamilyProperties(d, &qn, fams.data());
-        // A compute family without graphics keeps the work off the 3D engine.
-        int best = -1;
-        uint32_t family = 0u;
-        for (uint32_t i = 0u; i < qn; ++i) {
-            if ((fams[i].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0u) continue;
-            const int score = (fams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) ? 1 : 2;
-            if (score > best) {
-                best = score;
-                family = i;
-            }
-        }
-        if (best < 0) continue;
-        // Discrete GPUs first, then integrated, then the rest.
-        const int rank = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 0
-                         : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 2;
-        found.push_back({d, family, fams[family].queueCount, rank});
-    }
-    std::stable_sort(found.begin(), found.end(),
-                     [](const Candidate& a, const Candidate& b) { return a.rank < b.rank; });
+    const std::vector<VulkanCandidate> found = OrderVulkanDevices(vk_, instance_);
     if (adapterIndex >= found.size()) {
         error = "no Vulkan compute device at index " + std::to_string(adapterIndex);
         return false;
