@@ -40,6 +40,38 @@ struct CoreClassMasks {
     ULONG_PTR efficiency = 0;  // 0 unless the CPU reports mixed classes
 };
 
+struct CoreClassEntry {
+    BYTE efficiencyClass;  // higher = faster
+    ULONG_PTR mask;
+};
+
+// Performance = cores of the fastest class.  Efficiency = cores of the next
+// class below it, so on three-class CPUs (Meteor/Arrow Lake H: P, E and the
+// low-power island) the E-cores are the efficiency set and the slow LP
+// E-cores get no pinned threads at all.  One class = not hybrid, both empty.
+inline CoreClassMasks SplitCoreClasses(const CoreClassEntry* cores,
+                                       size_t count) {
+    if (count == 0u) return {};
+    BYTE fastest = cores[0].efficiencyClass;
+    for (size_t i = 1u; i < count; ++i)
+        if (cores[i].efficiencyClass > fastest)
+            fastest = cores[i].efficiencyClass;
+    int second = -1;
+    for (size_t i = 0u; i < count; ++i)
+        if (cores[i].efficiencyClass < fastest &&
+            int(cores[i].efficiencyClass) > second)
+            second = cores[i].efficiencyClass;
+    if (second < 0) return {};
+    CoreClassMasks masks;
+    for (size_t i = 0u; i < count; ++i) {
+        if (cores[i].efficiencyClass == fastest)
+            masks.performance |= cores[i].mask;
+        else if (int(cores[i].efficiencyClass) == second)
+            masks.efficiency |= cores[i].mask;
+    }
+    return masks;
+}
+
 // Single-processor-group systems only: SetThreadAffinityMask is group-blind.
 // Multi-group systems return empty masks (feature disabled) rather than a
 // wrong pin.
@@ -64,9 +96,7 @@ inline CoreClassMasks DetectCoreClassMasks() {
         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
     if (!infoEx(RelationProcessorCore, info, &size)) return {};
 
-    CoreClassMasks masks;
-    bool hybrid = false;
-    ULONG_PTR seenGroupsMask = 0;
+    std::vector<CoreClassEntry> cores;
     for (DWORD offset = 0; offset < size;) {
         auto* const entry = reinterpret_cast<
             SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
@@ -74,24 +104,17 @@ inline CoreClassMasks DetectCoreClassMasks() {
             const GROUP_AFFINITY& group = entry->Processor.GroupMask[0];
             if (entry->Processor.GroupCount != 1 || group.Group != 0)
                 return {};  // multi-group topology: opt out entirely
-            seenGroupsMask |= group.Mask;
-            if (entry->Processor.EfficiencyClass > 0) {
-                masks.performance |= group.Mask;
-                hybrid = true;
-            } else {
-                masks.efficiency |= group.Mask;
-            }
+            cores.push_back({entry->Processor.EfficiencyClass, group.Mask});
         }
         offset += entry->Size;
     }
-    if (!hybrid) masks.efficiency = 0;
-    return masks;
+    return SplitCoreClasses(cores.data(), cores.size());
 #endif
 }
 
-// Mask of logical processors on efficiency-class cores (P-cores on hybrid
-// CPUs such as Raptor Lake).  Returns 0 when the system reports a single
-// efficiency class (pinning would be a no-op) or on pre-Win7 systems.
+// Masks of logical processors on the fastest and next-fastest core classes.
+// Both return 0 when the system reports a single efficiency class (pinning
+// would be a no-op) or on pre-Win7 systems.
 inline ULONG_PTR PerformanceCoreMask() {
     return DetectCoreClassMasks().performance;
 }

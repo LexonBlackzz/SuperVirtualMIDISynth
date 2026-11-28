@@ -338,3 +338,22 @@ void TestEnvelopeConversions() {
     Check(NearlyEqual(voices->v.currentGain[voice], 0.75f),
           "zero-attack decay starts at initial gain rather than silence");
 }
+
+void TestCoreClassSplit() {
+    using svms::CoreClassEntry;
+    // Raptor Lake: P = class 1, E = class 0.
+    const CoreClassEntry two[] = {{1, 0x3}, {1, 0xC}, {0, 0x10}, {0, 0x20}};
+    svms::CoreClassMasks m = svms::SplitCoreClasses(two, 4);
+    Check(m.performance == 0xF && m.efficiency == 0x30,
+          "core classes: two-class split unchanged");
+    // Arrow Lake H: P = 2, E = 1, LP E = 0; the LP E-cores get neither mask.
+    const CoreClassEntry three[] = {{2, 0x1}, {2, 0x2}, {1, 0x4},
+                                    {1, 0x8}, {0, 0x10}, {0, 0x20}};
+    m = svms::SplitCoreClasses(three, 6);
+    Check(m.performance == 0x3 && m.efficiency == 0xC,
+          "core classes: three-class split skips the LP E-cores");
+    const CoreClassEntry one[] = {{0, 0x1}, {0, 0x2}};
+    m = svms::SplitCoreClasses(one, 2);
+    Check(m.performance == 0 && m.efficiency == 0,
+          "core classes: single class is not hybrid");
+}

@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-11-28 `fix(v3): thread affinity tells P, E and LP E-cores apart on three-class CPUs` - the core-class split counted every class above the slowest as a P-core, so on Meteor/Arrow Lake H the E-cores joined the "P-core" pin and mode 2 parked every render worker on the two low-power island cores. Performance is now the fastest class and efficiency the next one down; the LP E-cores get no pinned threads. Two-class CPUs (Alder/Raptor Lake) get the same masks as before.
+
 ## 0.12.0 (2026-11-28)
 
 - 2026-11-28 `feat(v3): render-time cap sheds quiet voices and new notes while a block runs over` - voices.render_cap_percent (0 = off, Configurator Performance > CPU and threads, live). Over the cap each block's time is split into planning and voice rendering: planning keeps at most half the cap (past it only the loudest new note-ons start), voices get the rest (past it the voice limit comes down and the quietest voices leave over a 50 ms release). Limits grow back by up to a quarter per block and lift after 0.7 s of headroom; off is byte-identical. DYHTM on 4 cores at 80%: 0:00-4:15 keeps at least 1.12x realtime with 11% of note-ons skipped.
