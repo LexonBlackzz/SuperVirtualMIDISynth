@@ -334,8 +334,15 @@ bool Driver::Initialize() {
                 ? cfg.renderThreads : SelectAutomaticRenderThreadCount();
             cfg.renderThreads = (std::max)(1u, lanes / shardCount_);
             cfg.channelLimiterEnabled = false;
-            LOG("Sharded engine: %u cores, %u voices each", shardCount_,
-                cfg.maxVoices);
+            // Notes go to one core by (channel,key) hash, the rest to all, so
+            // each core's rings carry about 1/N of the stream: give each its
+            // share plus half again for uneven key spread.
+            cfg.eventRingCapacity = static_cast<uint32_t>((std::max)(
+                uint64_t{4096u},
+                static_cast<uint64_t>(cfg.eventRingCapacity) * 3u /
+                    (2u * shardCount_)));
+            LOG("Sharded engine: %u cores, %u voices and %u events each",
+                shardCount_, cfg.maxVoices, cfg.eventRingCapacity);
         }
     }
 
@@ -365,7 +372,11 @@ bool Driver::Initialize() {
         } catch (...) {
             return false;
         }
-        const uint32_t actualBlockCapacity = blockCapacity;
+        // A block dispatches only what the scheduler holds, so a buffer
+        // larger than its capacity is never written past that point.
+        const uint32_t actualBlockCapacity = (std::min)(
+            blockCapacity, (std::max)(pagedScheduler_.Capacity(),
+                                      eventScheduler_.Capacity()));
         if (static_cast<size_t>(actualBlockCapacity) >
             (std::numeric_limits<size_t>::max)() / sizeof(svms::RenderEvent)) {
             return false;
