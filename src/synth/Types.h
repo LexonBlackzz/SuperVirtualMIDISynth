@@ -24,9 +24,12 @@ constexpr uint32_t kMaxVoicesDefault = 1000;
 
 constexpr uint32_t kMixBufferAlign = 64;
 
-// Matches OmniMIDI's default logical EV-buffer size.  This is a logical
-// event count, not a byte count; TimestampedMidiEvent remains compact.
-constexpr uint32_t kDefaultEventRingCapacity = 393216;
+// Logical event counts, not bytes.  Only the queued part of the ring is ever
+// touched, so a big ring costs memory, not cache; it just absorbs bursts.  The
+// per-block cap matches it: one 1024-frame block at 15M notes/s is ~320k
+// events, and overload is the render-time cap's job, not this one's.
+constexpr uint32_t kDefaultEventRingCapacity = 2097152;
+constexpr uint32_t kDefaultMaxEventsPerBlock = 2097152;
 constexpr uint32_t kEventBufferCapacity = kDefaultEventRingCapacity;
 // Configuration is intentionally not capped to a cache-size-derived value.
 // Runtime allocation and the process address space define the practical

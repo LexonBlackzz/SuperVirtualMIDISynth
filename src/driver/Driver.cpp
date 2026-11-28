@@ -382,6 +382,10 @@ bool Driver::Initialize() {
         return true;
     };
 
+    // The pre-0.12 defaults: small enough to fit where the configured sizes
+    // did not.
+    constexpr uint32_t kFallbackEventRing = 393216u;
+    constexpr uint32_t kFallbackEventsPerBlock = 65536u;
     if (!configureEventStorage(cfg.eventRingCapacity,
                                cfg.maxEventsPerBlock)) {
         char warning[256]{};
@@ -390,14 +394,14 @@ bool Driver::Initialize() {
             "[SVMS] configuration warning: event capacity %u / block %u "
             "could not be allocated; using %u / %u\n",
             cfg.eventRingCapacity, cfg.maxEventsPerBlock,
-            kDefaultEventRingCapacity, 65536u);
+            kFallbackEventRing, kFallbackEventsPerBlock);
         OutputDebugStringA(warning);
         LOG("Configuration warning: event capacity %u / block %u could not "
             "be allocated; falling back to %u / %u",
             cfg.eventRingCapacity, cfg.maxEventsPerBlock,
-            kDefaultEventRingCapacity, 65536u);
-        cfg.eventRingCapacity = kDefaultEventRingCapacity;
-        cfg.maxEventsPerBlock = 65536u;
+            kFallbackEventRing, kFallbackEventsPerBlock);
+        cfg.eventRingCapacity = kFallbackEventRing;
+        cfg.maxEventsPerBlock = kFallbackEventsPerBlock;
         if (!configureEventStorage(cfg.eventRingCapacity,
                                    cfg.maxEventsPerBlock)) {
             LOG("FAILED: Could not allocate default event storage");

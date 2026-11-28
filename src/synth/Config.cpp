@@ -1291,7 +1291,7 @@ EngineConfig EngineConfig::Default() {
     cfg.eventOverflowMode = EventOverflowMode::LosslessBackpressure;
     cfg.highPriorityVelocity = 96;
     cfg.shedStartPercent = 70;
-    cfg.maxEventsPerBlock = 65536;
+    cfg.maxEventsPerBlock = kDefaultMaxEventsPerBlock;
     cfg.voiceRetireThreshold = 0.00177828f;  // -55 dB (default picked by listening tests)
     cfg.perKeyVoiceCap = 0;  // opt-in: no per-key limit by default
     cfg.stealReject = false;  // opt-in: every note-on launches by default
