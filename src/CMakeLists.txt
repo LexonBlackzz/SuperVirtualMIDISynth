@@ -22,6 +22,13 @@ target_include_directories(svms_midi_codecs PUBLIC "${SVMS_THIRD_PARTY_DIR}")
 set_target_properties(svms_midi_codecs PROPERTIES POSITION_INDEPENDENT_CODE ON)
 link_libraries(svms_midi_codecs)
 
+# Ed25519 signature checks for the auto-tune player download (configurator and
+# its tests only; third_party/monocypher/VERSION.txt).
+add_library(svms_monocypher STATIC
+    "${SVMS_THIRD_PARTY_DIR}/monocypher/monocypher.c"
+    "${SVMS_THIRD_PARTY_DIR}/monocypher/monocypher-ed25519.c")
+target_include_directories(svms_monocypher PUBLIC "${SVMS_THIRD_PARTY_DIR}/monocypher")
+
 option(SVMS_XP_COMPAT "Build the 32-bit Windows XP DirectSound variant" OFF)
 option(SVMS_CUDA "Embed the CUDA kernels of the GPU render stage (needs nvcc; point CUDA_PATH at the toolkit)" ON)
 option(SVMS_VULKAN "Embed the SPIR-V kernels of the GPU render stage (needs the Vulkan SDK: headers and glslc)" ON)
@@ -106,6 +113,14 @@ if(SVMS_VULKAN_INCLUDE AND SVMS_GLSLC)
     message(STATUS "SVMS: Vulkan kernels enabled (${SVMS_GLSLC})")
 else()
     message(STATUS "SVMS: Vulkan kernels not embedded (no Vulkan SDK; set VULKAN_SDK)")
+endif()
+
+# The Configurator's GPU list counts Vulkan devices the way the stage does; it
+# needs only the headers (no glslc).
+if(SVMS_VULKAN_INCLUDE)
+    set_source_files_properties(render/GpuDevices.cpp PROPERTIES
+        COMPILE_DEFINITIONS SVMS_HAVE_VULKAN=1
+        INCLUDE_DIRECTORIES "${SVMS_VULKAN_INCLUDE}")
 endif()
 
 # The 3D Stage page's test loop (mono, 48 kHz, 16-bit) embedded as a byte array.
@@ -540,6 +555,7 @@ if(NOT WIN32)
                 configurator/PageSound.cpp
                 configurator/PagePerformance.cpp
                 configurator/PageExperimental.cpp
+                render/GpuDevices.cpp
                 configurator/PageMidi.cpp
                 configurator/PageOffline.cpp
                 configurator/PageLiveRecording.cpp
@@ -1224,6 +1240,7 @@ if(NOT SVMS_XP_COMPAT)
         configurator/PageSound.cpp
         configurator/PagePerformance.cpp
         configurator/PageExperimental.cpp
+        render/GpuDevices.cpp
         configurator/PageMidi.cpp
         configurator/PageOffline.cpp
         configurator/PageLiveRecording.cpp
@@ -1233,6 +1250,12 @@ if(NOT SVMS_XP_COMPAT)
         render/StageTracerVulkan.cpp
         render/StageHrtfData.cpp
         configurator/PageDiagnostics.cpp
+        configurator/PageAutoTune.cpp
+        configurator/tune/AutoTuneSession.cpp
+        configurator/tune/KimrashiFetch.cpp
+        configurator/tune/TrialRunner.cpp
+        configurator/tune/TuneSearch.cpp
+        configurator/tune/StressMidi.cpp
         configurator/PageSettings.cpp
         configurator/Tour.cpp
     )
@@ -1250,7 +1273,7 @@ if(NOT SVMS_XP_COMPAT)
     )
     target_compile_definitions(svms_v3_configurator PRIVATE
         NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
-    target_link_libraries(svms_v3_configurator PRIVATE
+    target_link_libraries(svms_v3_configurator PRIVATE svms_monocypher bcrypt
         d3d11 dxgi d3dcompiler dwmapi user32 gdi32 shell32 ole32 uuid comdlg32 winhttp
         mfplat mfreadwrite mfuuid shlwapi)
     if(SVMS_WITH_ASIO_DEF)
@@ -1542,6 +1565,24 @@ if(SVMS_BUILD_TESTS)
     target_include_directories(svms_v3_limiter_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME svms_v3_limiter COMMAND svms_v3_limiter_tests)
+
+    if(NOT SVMS_XP_COMPAT)
+        add_executable(svms_v3_autotune_tests
+            tests/AutoTuneTests.cpp
+            configurator/tune/KimrashiFetch.cpp
+            configurator/tune/TuneSearch.cpp
+            configurator/tune/StressMidi.cpp
+            configurator/tune/TrialRunner.cpp
+            configurator/ConfigDocument.cpp
+            configurator/PlatformUtil.cpp
+            frontends/RemoteClient.cpp)
+        target_compile_definitions(svms_v3_autotune_tests PRIVATE
+            NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+        target_include_directories(svms_v3_autotune_tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+        target_link_libraries(svms_v3_autotune_tests PRIVATE svms_monocypher bcrypt winhttp shell32)
+        add_test(NAME svms_v3_autotune COMMAND svms_v3_autotune_tests)
+    endif()
 
     add_executable(svms_v3_release_convolver_tests
         tests/ReleaseConvolverTests.cpp)

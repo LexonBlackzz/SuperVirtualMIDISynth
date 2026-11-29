@@ -37,6 +37,7 @@
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include "render/VulkanDeviceOrder.h"
 
 #include "VoiceStageVulkan_spv.h"
 
@@ -120,6 +121,17 @@ struct SharedDevice {
     bool subgroup32 = false;
     std::string name;
     std::mutex queueLocks[kMaxQueues];
+    // Sample stores on the device, one per (data, frames), shared by every
+    // backend (shard) that renders from it. Guarded by `lock`.
+    struct Store {
+        const void* data;
+        uint32_t frames;
+        VkBuffer buf;
+        VkDeviceMemory mem;
+        VkDeviceSize size;
+        uint32_t refs;
+    };
+    std::vector<Store> stores;
 };
 
 SharedDevice& Shared() {
@@ -188,6 +200,7 @@ private:
     bool CreateDeviceObjects(std::string& error);
     bool AllocBuf(Buf& b, VkDeviceSize bytes, VkBufferUsageFlags usage, Mem kind);
     void FreeBuf(Buf& b);
+    void ReleaseStore();
     void UpdateDescriptors();
     bool OpenBlock();
     bool Recording(VkCommandBuffer& cmd, VkFence& fence);
@@ -315,44 +328,7 @@ bool VulkanBackend::LoadLibraryAndInstance(std::string& error) {
 }
 
 bool VulkanBackend::PickDevice(uint32_t adapterIndex, std::string& error) {
-    uint32_t n = 0u;
-    vk_.EnumeratePhysicalDevices(instance_, &n, nullptr);
-    std::vector<VkPhysicalDevice> devices(n);
-    if (n) vk_.EnumeratePhysicalDevices(instance_, &n, devices.data());
-    struct Candidate {
-        VkPhysicalDevice device;
-        uint32_t family;
-        uint32_t queues;
-        int rank;
-    };
-    std::vector<Candidate> found;
-    for (VkPhysicalDevice d : devices) {
-        VkPhysicalDeviceProperties props;
-        vk_.GetPhysicalDeviceProperties(d, &props);
-        if (props.apiVersion < VK_API_VERSION_1_1) continue;
-        uint32_t qn = 0u;
-        vk_.GetPhysicalDeviceQueueFamilyProperties(d, &qn, nullptr);
-        std::vector<VkQueueFamilyProperties> fams(qn);
-        if (qn) vk_.GetPhysicalDeviceQueueFamilyProperties(d, &qn, fams.data());
-        // A compute family without graphics keeps the work off the 3D engine.
-        int best = -1;
-        uint32_t family = 0u;
-        for (uint32_t i = 0u; i < qn; ++i) {
-            if ((fams[i].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0u) continue;
-            const int score = (fams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) ? 1 : 2;
-            if (score > best) {
-                best = score;
-                family = i;
-            }
-        }
-        if (best < 0) continue;
-        // Discrete GPUs first, then integrated, then the rest.
-        const int rank = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 0
-                         : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 2;
-        found.push_back({d, family, fams[family].queueCount, rank});
-    }
-    std::stable_sort(found.begin(), found.end(),
-                     [](const Candidate& a, const Candidate& b) { return a.rank < b.rank; });
+    const std::vector<VulkanCandidate> found = OrderVulkanDevices(vk_, instance_);
     if (adapterIndex >= found.size()) {
         error = "no Vulkan compute device at index " + std::to_string(adapterIndex);
         return false;
@@ -616,6 +592,24 @@ void VulkanBackend::FreeBuf(Buf& b) {
     b = Buf{};
 }
 
+// Drops this backend's reference to its shared store; the last one frees it.
+// The caller has waited for this backend's queue.
+void VulkanBackend::ReleaseStore() {
+    if (!store_.buf) return;
+    SharedDevice& shared = Shared();
+    std::lock_guard<std::mutex> guard(shared.lock);
+    for (size_t i = 0u; i < shared.stores.size(); ++i) {
+        if (shared.stores[i].buf != store_.buf) continue;
+        if (--shared.stores[i].refs == 0u) {
+            FreeBuf(store_);
+            shared.stores.erase(shared.stores.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+        store_ = Buf{};
+        return;
+    }
+    FreeBuf(store_);  // not registered (should not happen): plain free
+}
+
 void VulkanBackend::UpdateDescriptors() {
     if (!store_.buf || !rows_.buf) return;
     for (Slot& s : slots_) {
@@ -656,6 +650,19 @@ bool VulkanBackend::UploadStore(const int16_t* data, uint32_t frames) {
     if (total > maxStorageRange_) {
         name_ += " [store: larger than the device's storage buffer range]";
         return false;
+    }
+    ReleaseStore();
+    // Held through the upload so shards arming together upload it once.
+    SharedDevice& shared = Shared();
+    std::lock_guard<std::mutex> storeGuard(shared.lock);
+    for (SharedDevice::Store& s : shared.stores) {
+        if (s.data != data || s.frames != frames) continue;
+        ++s.refs;
+        store_.buf = s.buf;
+        store_.mem = s.mem;
+        store_.size = s.size;
+        UpdateDescriptors();
+        return true;
     }
     if (!AllocBuf(store_, total, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, Mem::Device) ||
@@ -700,6 +707,7 @@ bool VulkanBackend::UploadStore(const int16_t* data, uint32_t frames) {
     vk_.DestroyCommandPool(device_, pool, nullptr);
     if (!ok) return false;
     FreeBuf(staging_);
+    shared.stores.push_back({data, frames, store_.buf, store_.mem, store_.size, 1u});
     UpdateDescriptors();
     return true;
 }
@@ -1053,7 +1061,8 @@ void VulkanBackend::Shutdown() {
                 FreeBuf(*b);
             }
         }
-        for (Buf* b : {&store_, &rows_, &envRows_, &state_, &timeline_, &partial_, &mix_, &dyn_,
+        ReleaseStore();
+        for (Buf* b : {&rows_, &envRows_, &state_, &timeline_, &partial_, &mix_, &dyn_,
                        &envDyn_, &staging_}) {
             FreeBuf(*b);
         }

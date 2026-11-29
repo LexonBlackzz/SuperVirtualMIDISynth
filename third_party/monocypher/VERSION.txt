@@ -1,0 +1,6 @@
+Monocypher 4.0.2: src/monocypher.{c,h} and src/optional/monocypher-ed25519.{c,h}
+(ed25519 with SHA-512, used to check signed Kimrashi releases) from the release tarball.
+Downloaded from https://monocypher.org/download/monocypher-4.0.2.tar.gz
+SHA-256 of the archive: 38d07179738c0c90677dba3ceb7a7b8496bcfea758ba1a53e803fed30ae0879c
+SHA-512 matches the published monocypher-4.0.2.tar.gz.sha512.
+Used under the 2-clause BSD licence or CC-0, at the user's choice (LICENSE).

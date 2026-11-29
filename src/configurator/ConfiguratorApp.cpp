@@ -24,6 +24,10 @@
 #include "configurator/PageStage.h"
 #include "synth/StageWire.h"
 #include "configurator/PageDiagnostics.h"
+#ifdef _WIN32
+#include "configurator/PageAutoTune.h"
+#include "configurator/tune/TrialRunner.h"
+#endif
 #include "configurator/PageSettings.h"
 #ifndef _WIN32
 #include "configurator/PageDriverFeatures.h"
@@ -64,6 +68,9 @@ static VersionRelation CompareDriverVersion(
 
 bool ConfiguratorApp::Initialize(int argc, char** argv) {
     platform_ = CreatePlatform();
+#ifdef _WIN32
+    CleanUpAutoTune();
+#endif
 
     easterEggs_ = RollEasterEggs(argc, argv);
     showMegaFuckerPopup_ = easterEggs_.megaFuckerDac;
@@ -136,6 +143,9 @@ void ConfiguratorApp::Shutdown() {
     rlClient_.Close();
     rlConnected_ = false;
     offlineRendererPage_.Shutdown();
+#ifdef _WIN32
+    ShutdownAutoTune();
+#endif
 
     if (platform_) {
         platform_->ShutdownBackends();
@@ -250,6 +260,9 @@ const NavItem kNavTools[] = {
     {NavPage::Render, "Render to file", "M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M12 12v6M9 15l3 3 3-3"},
     {NavPage::Record, "Record", "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"},
     {NavPage::Diagnostics, "Diagnostics", "M22 12h-4l-3 9L9 3l-3 9H2"},
+#ifdef _WIN32
+    {NavPage::AutoTune, "Auto-tune", "M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"},
+#endif
 #ifndef _WIN32
     {NavPage::DriverFeatures, "Driver features", "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"},
 #endif
@@ -274,6 +287,7 @@ const PageHeader kPageHeaders[] = {
     {NavPage::Render, "Render to file", "Turn a MIDI file into a WAV, faster than realtime, with the settings you have now."},
     {NavPage::Record, "Record", "Capture exactly what you hear (after reverb and limiter) to a WAV file."},
     {NavPage::Diagnostics, "Diagnostics", "For bug reports. Copy the report and paste it into an issue."},
+    {NavPage::AutoTune, "Auto-tune", "Let SVMS find the fastest settings for this computer."},
     {NavPage::Settings, "Settings", "How this window looks, where the config lives, and about SVMS."},
     {NavPage::DriverFeatures, "Driver features", nullptr},
 };
@@ -1093,6 +1107,9 @@ void ConfiguratorApp::DrawPageContent() {
                                 rlConnected_, static_cast<HWND>(platform_->NativeWindow()));
         break;
     case NavPage::Diagnostics: DrawDiagnosticsPage(config_); break;
+#ifdef _WIN32
+    case NavPage::AutoTune:    DrawAutoTunePage(config_); break;
+#endif
     case NavPage::Settings:
         DrawSettingsPage(config_, updateService_);
         break;
@@ -1575,6 +1592,11 @@ bool ConfiguratorApp::TryAutoDiscoverDriver() {
             if (pass == 0u && hosts[i].pid != rlLastKnownPid_) continue;
             if (pass == 1u && hosts[i].pid == rlLastKnownPid_) continue;
             if (!hosts[i].fresh) continue;
+#ifdef _WIN32
+            // An auto-tune trial's engine plays at trial settings: adopting
+            // its live state would pull them into the working copy.
+            if (hosts[i].pid == svms::cfg::tune::RunningTrialPid()) continue;
+#endif
             if (rlClient_.Open(hosts[i].pid)) return true;
         }
     }

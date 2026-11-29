@@ -334,8 +334,15 @@ bool Driver::Initialize() {
                 ? cfg.renderThreads : SelectAutomaticRenderThreadCount();
             cfg.renderThreads = (std::max)(1u, lanes / shardCount_);
             cfg.channelLimiterEnabled = false;
-            LOG("Sharded engine: %u cores, %u voices each", shardCount_,
-                cfg.maxVoices);
+            // Notes go to one core by (channel,key) hash, the rest to all, so
+            // each core's rings carry about 1/N of the stream: give each its
+            // share plus half again for uneven key spread.
+            cfg.eventRingCapacity = static_cast<uint32_t>((std::max)(
+                uint64_t{4096u},
+                static_cast<uint64_t>(cfg.eventRingCapacity) * 3u /
+                    (2u * shardCount_)));
+            LOG("Sharded engine: %u cores, %u voices and %u events each",
+                shardCount_, cfg.maxVoices, cfg.eventRingCapacity);
         }
     }
 
@@ -365,7 +372,11 @@ bool Driver::Initialize() {
         } catch (...) {
             return false;
         }
-        const uint32_t actualBlockCapacity = blockCapacity;
+        // A block dispatches only what the scheduler holds, so a buffer
+        // larger than its capacity is never written past that point.
+        const uint32_t actualBlockCapacity = (std::min)(
+            blockCapacity, (std::max)(pagedScheduler_.Capacity(),
+                                      eventScheduler_.Capacity()));
         if (static_cast<size_t>(actualBlockCapacity) >
             (std::numeric_limits<size_t>::max)() / sizeof(svms::RenderEvent)) {
             return false;
@@ -382,6 +393,10 @@ bool Driver::Initialize() {
         return true;
     };
 
+    // The pre-0.12 defaults: small enough to fit where the configured sizes
+    // did not.
+    constexpr uint32_t kFallbackEventRing = 393216u;
+    constexpr uint32_t kFallbackEventsPerBlock = 65536u;
     if (!configureEventStorage(cfg.eventRingCapacity,
                                cfg.maxEventsPerBlock)) {
         char warning[256]{};
@@ -390,14 +405,14 @@ bool Driver::Initialize() {
             "[SVMS] configuration warning: event capacity %u / block %u "
             "could not be allocated; using %u / %u\n",
             cfg.eventRingCapacity, cfg.maxEventsPerBlock,
-            kDefaultEventRingCapacity, 65536u);
+            kFallbackEventRing, kFallbackEventsPerBlock);
         OutputDebugStringA(warning);
         LOG("Configuration warning: event capacity %u / block %u could not "
             "be allocated; falling back to %u / %u",
             cfg.eventRingCapacity, cfg.maxEventsPerBlock,
-            kDefaultEventRingCapacity, 65536u);
-        cfg.eventRingCapacity = kDefaultEventRingCapacity;
-        cfg.maxEventsPerBlock = 65536u;
+            kFallbackEventRing, kFallbackEventsPerBlock);
+        cfg.eventRingCapacity = kFallbackEventRing;
+        cfg.maxEventsPerBlock = kFallbackEventsPerBlock;
         if (!configureEventStorage(cfg.eventRingCapacity,
                                    cfg.maxEventsPerBlock)) {
             LOG("FAILED: Could not allocate default event storage");

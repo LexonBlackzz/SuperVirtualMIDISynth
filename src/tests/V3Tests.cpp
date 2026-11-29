@@ -20,6 +20,7 @@
 #include "render/ChannelLimiter.h"
 #include "events/NoteOnCollapse.h"
 #include "events/NoteMerge.h"
+#include "synth/ThreadAffinity.h"
 
 #include <windows.h>
 
@@ -126,6 +127,7 @@ int main() {
         std::puts(g_failures == 0 ? "lean tests passed" : "lean tests FAILED");
         return g_failures == 0 ? 0 : 1;
     }
+    TestCoreClassSplit();
     TestMidiByteStream();
     TestReExciteKey();
     TestReExciteRenderDifferential(128u, 0);

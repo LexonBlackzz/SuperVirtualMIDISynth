@@ -165,11 +165,11 @@ ConfigValues ConfigDocument::Defaults() {
     d.reverbHighCutHz = 16000.0f;
     d.phaseRotationMode = 0u;
     d.tuningEdo = 12u;
-    d.eventRingCapacity = 393216;
+    d.eventRingCapacity = 2097152;
     d.noteOnCollapseThreshold = 1u;
     d.highPriorityVelocity = 96;
     d.shedStartPercent = 70;
-    d.maxEventsPerBlock = 65536;
+    d.maxEventsPerBlock = 2097152;
     d.voiceRetireThreshold = 0.00177828f;  // -55 dB
     d.perKeyVoiceCap = 0u;
     d.stealReject = false;

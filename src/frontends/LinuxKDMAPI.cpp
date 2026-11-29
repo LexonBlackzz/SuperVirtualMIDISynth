@@ -43,7 +43,7 @@ namespace {
 
 using json = nlohmann::json;
 
-constexpr uint32_t kDefaultEventCapacity = 393216u;
+constexpr uint32_t kDefaultEventCapacity = 2097152u;
 
 uint64_t MonotonicNanoseconds() {
     timespec value{};

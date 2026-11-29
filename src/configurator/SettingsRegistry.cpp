@@ -30,7 +30,8 @@ constexpr bool kAudioRestart = true;
 constexpr NavPage H = NavPage::Home, S = NavPage::Sound, E = NavPage::Effects,
                   O = NavPage::Output, P = NavPage::Performance, M = NavPage::Midi,
                   R = NavPage::Render, RC = NavPage::Record, G = NavPage::Diagnostics,
-                  T = NavPage::Settings, X = NavPage::Experimental, ST = NavPage::Stage;
+                  T = NavPage::Settings, X = NavPage::Experimental, ST = NavPage::Stage,
+                  AT = NavPage::AutoTune;
 
 // Searchable rows are the prototype's IDX table (names, places and keywords
 // verbatim). Rows without a name cover the remaining settings so every
@@ -76,7 +77,8 @@ const SettingDef kSettings[] = {
     {"unbounded", "Never skip ahead (unbounded render)", P, "Performance \xE2\x80\xBA Shortcuts that cost exactness", "unbounded recovery slow down", nullptr, nullptr, false, D(&V::unboundedRender)},
     {"threads", "Render threads", P, "Performance \xE2\x80\xBA CPU and threads", "threads cores cpu workers", nullptr, nullptr, true, D(&V::renderThreads)},
     {"shards", "Engine shards", P, "Performance \xE2\x80\xBA CPU and threads", "shards split engine", nullptr, nullptr, true, D(&V::shards)},
-    {"gpuStage", "GPU rendering (experimental)", X, "Experimental", "gpu opengl cuda nvidia vulkan d3d11 compute offload black midi voices", nullptr, nullptr, true, D(&V::gpuApi, &V::gpuDevice)},
+    {"gpuStage", "GPU rendering (experimental)", X, "Experimental", "gpu opengl cuda nvidia vulkan d3d11 compute offload black midi voices", nullptr, nullptr, true, D(&V::gpuApi)},
+    {"gpuDevice", "GPU device", X, "Experimental", "gpu device adapter graphics card nvidia intel amd igpu integrated discrete laptop", nullptr, nullptr, true, D(&V::gpuDevice)},
     {"affinity", "Core placement (thread affinity)", P, "Performance \xE2\x80\xBA CPU and threads", "hybrid thread affinity p-cores e-cores intel", nullptr, nullptr, false, D(&V::threadAffinityMode)},
     {"largePages", "Large memory pages", P, "Performance \xE2\x80\xBA CPU and threads", "large pages tlb memory", nullptr, nullptr, true, D(&V::largePages)},
     {"keepLoaded", "Keep the engine loaded", P, "Performance \xE2\x80\xBA CPU and threads", "keep loaded preload soundfont reload reset close reopen gpu shards", nullptr, nullptr, true, D(&V::keepLoaded)},
@@ -102,6 +104,9 @@ const SettingDef kSettings[] = {
     {"render", "Render a MIDI to WAV", R, "Tools", "offline renderer render export wav file", nullptr, nullptr, false, nullptr},
     {"record", "Record what you hear", RC, "Tools", "live recording record wav capture", nullptr, nullptr, false, nullptr},
     {"diag", "Diagnostics and system info", G, "Tools", "diagnostics bug report system", nullptr, nullptr, false, nullptr},
+#ifdef _WIN32
+    {"autotune", "Auto-tune performance", AT, "Tools", "auto tune autotune benchmark fastest settings voices find test", nullptr, nullptr, false, nullptr},
+#endif
     {"theme", "Theme (Modern / Rack), accent colour", T, "Settings", "theme colour color custom rack dark", nullptr, nullptr, false, nullptr},
     {"motion", "Motion (animations)", T, "Settings", "animation animations motion calm bouncy springs reduce", nullptr, nullptr, false, nullptr},
     {"uiscale", "UI size (scaling)", T, "Settings", "size scale scaling zoom bigger larger text dpi small", nullptr, nullptr, false, nullptr},

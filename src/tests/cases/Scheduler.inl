@@ -128,7 +128,7 @@ void TestConfiguredVelocityMapping() {
 }
 
 void TestEventRingWrapAndCapacity() {
-    constexpr uint32_t capacity = svms::kDefaultEventRingCapacity;
+    constexpr uint32_t capacity = 393216u;  // odd size: exercises the non-pow2 wrap
     svms::SPSCQueue<svms::TimestampedMidiEvent, capacity> queue;
     svms::TimestampedMidiEvent event{};
     for (uint32_t i = 0; i < capacity; ++i) {
@@ -532,7 +532,8 @@ void TestJsonConfigurationLifecycle() {
           "first-run JSON selects the current Windows default audio output");
     Check(!created.midiInputEnabled && created.midiInputDevice.empty(),
           "first-run JSON keeps direct physical MIDI routing opt-in");
-    Check(created.eventRingCapacity == 393216 && created.highPriorityVelocity == 96,
+    Check(created.eventRingCapacity == svms::kDefaultEventRingCapacity &&
+              created.maxEventsPerBlock == svms::kDefaultMaxEventsPerBlock && created.highPriorityVelocity == 96,
           "first-run JSON uses priority ingress defaults");
 #if defined(SVMS_XP_COMPAT)
     Check(created.diagnosticsEnabled && created.diagnosticsWindow,

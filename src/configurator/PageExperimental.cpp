@@ -6,10 +6,13 @@
 #include "configurator/Widgets.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "render/GpuDevices.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <string>
+#include <vector>
 
 namespace svms::cfg {
 
@@ -43,6 +46,33 @@ void ToggleRow(ConfigDocument& doc, const char* anchor, const char* title, const
     ui::EndRow();
 }
 
+// Which GPU the Vulkan or CUDA stage runs on.  The list is the driver's, in the
+// engine's own order, read once per API (loading a driver takes a moment).
+void DeviceRow(ConfigDocument& doc, ConfigValues& w) {
+    static uint32_t listedApi = UINT32_MAX;
+    static std::vector<std::string> names;
+    if (listedApi != w.gpuApi) {
+        listedApi = w.gpuApi;
+        names = gpu::ListDevices(w.gpuApi);
+    }
+    std::vector<std::string> shown = names;
+    if (w.gpuDevice >= shown.size())
+        shown.push_back(shown.empty() ? std::string("No device found")
+                                      : "Device " + std::to_string(w.gpuDevice) + " (not found)");
+    std::vector<const char*> items;
+    for (const std::string& name : shown) items.push_back(name.c_str());
+    int sel = static_cast<int>((std::min)(w.gpuDevice, static_cast<uint32_t>(shown.size() - 1u)));
+    const float width = 260.0f * ui::Scale();
+    ui::BeginRow("gpuDevice", "GPU device", "Laptops: pick the discrete GPU, not the integrated one.",
+                 ImVec2(width, 38.0f * ui::Scale()));
+    if (ui::Select("##gpudevice", &sel, items.data(), static_cast<int>(items.size()), width) &&
+        sel < static_cast<int>(names.size()) && static_cast<uint32_t>(sel) != w.gpuDevice) {
+        w.gpuDevice = static_cast<uint32_t>(sel);
+        doc.MarkDirty();
+    }
+    ui::EndRow();
+}
+
 } // namespace
 
 void DrawExperimentalPage(ConfigDocument& doc) {
@@ -71,13 +101,17 @@ void DrawExperimentalPage(ConfigDocument& doc) {
     {
         static const char* labels[6] = {"Off", "Auto", "OpenGL", "Vulkan", "D3D11", "CUDA"};
         int idx = static_cast<int>((std::min)(5u, w.gpuApi));
-        ui::BeginRow("gpuStage", "GPU rendering", "Sustained voices render on the GPU. No D3D11 yet.",
-                     ui::SegmentedSize(labels, 6));
+        const bool picksDevice = w.gpuApi == 3u || w.gpuApi == 5u;
+        const char* desc = w.gpuApi == 1u || w.gpuApi == 2u
+            ? "OpenGL runs on the GPU Windows gives the app. Use Vulkan or CUDA to pick one."
+            : "Sustained voices render on the GPU. No D3D11 yet.";
+        ui::BeginRow("gpuStage", "GPU rendering", desc, ui::SegmentedSize(labels, 6));
         if (ui::Segmented("##gpustage", &idx, labels, 6)) {
             w.gpuApi = static_cast<uint32_t>(idx);
             doc.MarkDirty();
         }
         ui::EndRow();
+        if (picksDevice) DeviceRow(doc, w);
     }
     ToggleRow(doc, "launchStaging", "Staged note launches (always)", "Lighter planning on huge files.",
               &w.launchStaging, &same);
