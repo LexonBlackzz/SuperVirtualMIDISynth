@@ -189,13 +189,21 @@ void JudgePassesCleanRun() {
     CHECK(Judge(Run(20), false, PassRules{}) == Verdict::Pass);
 }
 
-void JudgeFailsOnOverBudgetGrowth() {
-    const auto samples = Run(20, [](int i, TrialSample& s) { s.overBudget = i < 15 ? 0u : 3u; });
-    CHECK(Judge(samples, false, PassRules{}) == Verdict::Fail);
-    // Over-budget blocks during the warm-up do not count.
-    const auto warm = Run(20, [](int i, TrialSample& s) {
-        s.overBudget = static_cast<uint64_t>(i < kWarmupSamples ? i : kWarmupSamples);
+void JudgeFailsOnLateBlockRun() {
+    // Three late blocks in a row drain the device buffer: that is a dropout.
+    const auto run = Run(20, [](int i, TrialSample& s) {
+        s.overBudget = i < 15 ? 0u : 3u;
+        s.lateRun = i < 15 ? 0u : 3u;
     });
+    CHECK(Judge(run, false, PassRules{}) == Verdict::Fail);
+    // Single late blocks are absorbed by the buffer and are not heard.
+    const auto scattered = Run(20, [](int i, TrialSample& s) {
+        s.overBudget = static_cast<uint64_t>(i) * 5u;
+        s.lateRun = 2u;
+    });
+    CHECK(Judge(scattered, false, PassRules{}) == Verdict::Pass);
+    // A run during the warm-up (engine start) does not count.
+    const auto warm = Run(20, [](int i, TrialSample& s) { s.lateRun = i < 3 ? 0u : 6u; });
     CHECK(Judge(warm, false, PassRules{}) == Verdict::Pass);
 }
 
@@ -209,12 +217,13 @@ void JudgeFailsOnLateEvents() {
     CHECK(Judge(samples, false, PassRules{}) == Verdict::Fail);
 }
 
-void JudgeCapModeIgnoresHighLoad() {
-    const auto samples = Run(20, [](int, TrialSample& s) { s.p999 = 95.0f; });
-    CHECK(Judge(samples, false, PassRules{}) == Verdict::Fail);
-    PassRules cap;
-    cap.capMode = true;
-    CHECK(Judge(samples, false, cap) == Verdict::Pass);
+void JudgeIgnoresHighLoadAlone() {
+    // p99 and p99.9 over 100% without a run of late blocks is not heard.
+    const auto samples = Run(20, [](int, TrialSample& s) {
+        s.p99 = 104.0f;
+        s.p999 = 130.0f;
+    });
+    CHECK(Judge(samples, false, PassRules{}) == Verdict::Pass);
 }
 
 void JudgeTooFewSamplesIsInvalid() {
@@ -263,9 +272,11 @@ TrialSettings Current() {
 }
 
 // Drains the search, answering every trial with `verdict(request)` and samples
-// whose p99 is `p99(request)`. Returns the number of trials.
+// whose p99 is `p99(request)` and whose active voices are `voices(request)`
+// (default: the load fills the pool). Returns the number of trials.
 int Drain(TuneSearch& search, const std::function<Verdict(const TrialRequest&)>& verdict,
-          const std::function<float(const TrialRequest&)>& p99, std::vector<TrialRequest>* seen = nullptr) {
+          const std::function<float(const TrialRequest&)>& p99, std::vector<TrialRequest>* seen = nullptr,
+          const std::function<uint32_t(const TrialRequest&)>& voices = {}) {
     int n = 0;
     while (auto request = search.Next()) {
         if (seen) seen->push_back(*request);
@@ -273,7 +284,11 @@ int Drain(TuneSearch& search, const std::function<Verdict(const TrialRequest&)>&
         result.request = *request;
         result.verdict = verdict(*request);
         const float value = p99(*request);
-        result.samples = Run(20, [&](int, TrialSample& s) { s.p99 = value; });
+        const uint32_t active = voices ? voices(*request) : request->settings.maxVoices;
+        result.samples = Run(20, [&](int, TrialSample& s) {
+            s.p99 = value;
+            s.activeVoices = active;
+        });
         search.Report(result);
         if (++n > 500) break;
     }
@@ -492,6 +507,56 @@ void SearchDriftUsesHeldBaseline() {
     // The other two results come down with it.
     CHECK(o.cappedStormVoices < 19000u);
     CHECK(o.harshNps < 1000000u);
+}
+
+void SearchRaisesLoadToFillPool() {
+    // Each note keeps a voice for about 3 s (release tails): 64k notes/s
+    // fills about 192k voices. Bigger pools need more notes per second, and
+    // the search raises the rate until the pool fills.
+    TunePrefs prefs{false, Accuracy::Exact, 4096u};
+    TuneSearch search(EightCore(), prefs, Current());
+    std::vector<TrialRequest> seen;
+    Drain(search, AlwaysPass, Flat, &seen, [](const TrialRequest& r) {
+        if (r.phase == Phase::Sustained) return r.settings.maxVoices;
+        return static_cast<uint32_t>(std::min<uint64_t>(r.settings.maxVoices, r.targetNps * 3u));
+    });
+    const TuneOutcome& o = search.Outcome();
+    CHECK(o.decentVoices == 524288u);
+    CHECK(o.decentNps >= 524288u / 3u);
+    uint64_t topChopped = 0;
+    for (const TrialRequest& r : seen)
+        if (r.phase == Phase::Chopped) topChopped = std::max(topChopped, r.targetNps);
+    CHECK(topChopped > 64000u);
+}
+
+void SearchNeedsFilledPool() {
+    // Everything holds, but the decent load never sounds more than 200000
+    // voices: a bigger pool proves nothing, so the limit stops where the
+    // load stops filling it, and a note says more may hold.
+    TunePrefs prefs{false, Accuracy::Exact, 4096u};
+    TuneSearch search(EightCore(), prefs, Current());
+    Drain(search, AlwaysPass, Flat, nullptr,
+          [](const TrialRequest& r) { return std::min(r.settings.maxVoices, 200000u); });
+    const TuneOutcome& o = search.Outcome();
+    CHECK(o.decentVoices <= 222208u && o.decentVoices >= 180000u);   // filled to 90%
+    bool noted = false;
+    for (const std::string& note : o.notes) noted |= note.find("filled") != std::string::npos;
+    CHECK(noted);
+}
+
+void SearchHeldNotesScaleWithPool() {
+    // The held-notes half asks for as many notes as the pool holds.
+    TunePrefs prefs{false, Accuracy::Exact, 4096u};
+    TuneSearch search(EightCore(), prefs, Current());
+    std::vector<TrialRequest> seen;
+    Drain(search, AlwaysPass, Flat, &seen);
+    int sustained = 0;
+    for (const TrialRequest& r : seen)
+        if (r.phase == Phase::Sustained && r.settings.maxVoices >= 32768u) {
+            ++sustained;
+            CHECK(r.targetNps == r.settings.maxVoices);
+        }
+    CHECK(sustained > 0);
 }
 
 void SearchUsesRerunWhenWorse() {
@@ -774,12 +839,13 @@ void SampleFromTelemetryFields() {
     t.census.callback_p999_percent = 63.0f;
     t.census.over_budget_callbacks = 4u;
     t.census.late_events = 9u;
+    t.census.max_consecutive_over_budget = 5u;
     t.census.active_voices = 1234u;
     t.census.soundfont_loaded = 1u;
     t.gpu_mode = 2u;
     const TrialSample s = SampleFromTelemetry(t);
     CHECK(s.cpuLoad == 41.0f && s.p99 == 52.0f && s.p999 == 63.0f);
-    CHECK(s.overBudget == 4u && s.lateEvents == 9u && s.activeVoices == 1234u);
+    CHECK(s.overBudget == 4u && s.lateEvents == 9u && s.activeVoices == 1234u && s.lateRun == 5u);
     CHECK(s.soundfontLoaded == 1u && s.gpuMode == 2u);
 }
 
@@ -808,10 +874,10 @@ int main() {
     JudgeInvalidWhenSoundFontMissing();
     JudgeFlagsGpuUnavailable();
     JudgePassesCleanRun();
-    JudgeFailsOnOverBudgetGrowth();
+    JudgeFailsOnLateBlockRun();
     JudgeFailsOnLag();
     JudgeFailsOnLateEvents();
-    JudgeCapModeIgnoresHighLoad();
+    JudgeIgnoresHighLoadAlone();
     JudgeTooFewSamplesIsInvalid();
     EventCapacityFloor();
     AccuracyGates();
@@ -827,6 +893,9 @@ int main() {
     SearchPicksGpuByVoiceLimit();
     SearchGpuOptionFailsOthersGoOn();
     SearchDriftUsesHeldBaseline();
+    SearchRaisesLoadToFillPool();
+    SearchNeedsFilledPool();
+    SearchHeldNotesScaleWithPool();
     JudgeIgnoresSoundFontDuringWarmup();
     StressMidiDeterministic();
     StressMidiNoteCount();

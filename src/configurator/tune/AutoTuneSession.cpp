@@ -191,7 +191,7 @@ void AutoTuneSession::Worker(TunePrefs prefs, ConfigValues base, std::wstring ba
         TrialRequest reference;
         reference.settings = outcome.best;
         reference.phase = Phase::Chopped;
-        reference.targetNps = kExtraNps;
+        reference.targetNps = std::max(outcome.decentNps, kExtraNps);   // the rate that filled the pool
         reference.seconds = kExtraSeconds;
         reference.label = "reference";
         const float base99 = MedianP99(run(reference, env));

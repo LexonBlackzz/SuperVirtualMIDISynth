@@ -58,6 +58,7 @@ struct TrialSample {
     float p999 = 0.0f;
     uint64_t overBudget = 0u;
     uint64_t lateEvents = 0u;
+    uint32_t lateRun = 0u;   // longest run of over-budget blocks in a row so far
     uint32_t activeVoices = 0u;
     uint32_t gpuMode = 0u;   // 0 off, 1 requested but not running, 2 active
     uint32_t soundfontLoaded = 0u;
@@ -68,9 +69,8 @@ struct TrialSample {
 enum class Verdict { Pass, Fail, GpuUnavailable, Invalid };
 
 struct PassRules {
-    float p999Max = 90.0f;
+    uint32_t lateRunMax = 3u;   // over-budget blocks in a row that count as a dropout
     double lagMsMax = 50.0;
-    bool capMode = false;   // the render cap holds the load: high p99.9 alone is no failure
 };
 
 // The first two seconds of a trial (at four samples a second) are warm-up.
@@ -78,8 +78,9 @@ constexpr int kWarmupSamples = 8;
 
 // Invalid: the soundfont did not load, or too few samples after the warm-up.
 // GpuUnavailable: the GPU stage was requested and did not start.
-// Fail: over-budget blocks or late events grew, the player fell behind
-// (lagMs), or p99.9 went over p999Max (not in cap mode).
+// Fail: a new run of lateRunMax over-budget blocks in a row (single late
+// blocks are not heard), late events grew, or the player fell behind (lagMs).
+// High p99/p99.9 alone is no failure.
 Verdict Judge(const std::vector<TrialSample>& samples, bool gpuRequested, const PassRules& rules);
 
 // Ring capacity and per-block cap (equal): four blocks' worth of events at
@@ -108,6 +109,7 @@ struct TuneOutcome {
     TrialSettings best;              // decent result (what "Apply decent result" writes)
     TrialSettings storm;             // best + render cap 85 at cappedStormVoices
     uint32_t decentVoices = 0u;
+    uint64_t decentNps = 0u;         // notes/s the decent load needed to fill that pool
     uint64_t harshNps = 0u;          // highest storm NPS held at decentVoices
     uint32_t cappedStormVoices = 0u;
     bool rerunDrifted = false;
@@ -163,6 +165,9 @@ private:
     uint32_t lo_ = 0u, hi_ = 0u;
     bool decimationPass_ = false;  // capped: second search with decimation on
     uint32_t cappedPlain_ = 0u;
+    uint64_t choppedNps_ = 64000u; // decent load rate, raised until it fills the pool
+    bool fillLimited_ = false;     // even the top rate could not fill a probe
+    uint32_t fillPeak_ = 0u;       // most voices the load reached then
     float choppedP99_ = 0.0f;      // the probe in flight: its Chopped half
     float optionP99_ = 0.0f;       // the current option at lo_
     float decentP99_ = 0.0f;       // the winner at decentVoices (drift baseline)

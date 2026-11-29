@@ -176,6 +176,7 @@ TrialSample SampleFromTelemetry(const SVMS_TelemetryV3& t) {
     s.p999 = t.census.callback_p999_percent;
     s.overBudget = t.census.over_budget_callbacks;
     s.lateEvents = t.census.late_events;
+    s.lateRun = t.census.max_consecutive_over_budget;
     s.activeVoices = t.census.active_voices;
     s.gpuMode = t.gpu_mode;
     s.soundfontLoaded = t.census.soundfont_loaded;
@@ -350,9 +351,7 @@ TrialResult RunTrial(const TrialEnvironment& env, const TrialRequest& request, c
 
     if (cancel.load()) return fail("cancelled");
     if (!why.empty()) return fail(why);
-    PassRules rules;
-    rules.capMode = request.settings.renderCapPercent > 0u && request.phase == Phase::Storm;
-    result.verdict = Judge(result.samples, request.settings.gpuApi != 0u, rules);
+    result.verdict = Judge(result.samples, request.settings.gpuApi != 0u, PassRules{});
     return result;
 }
 

@@ -11,6 +11,14 @@ namespace {
 
 constexpr uint32_t kProbeVoices = 16384u;
 constexpr uint64_t kChoppedNps = 64000u;
+constexpr uint64_t kMaxDecentNps = 4000000u;   // past this the "decent" load is a storm
+constexpr double kFillFraction = 0.9;          // a probe counts once 90% of its pool sounds
+
+uint32_t PeakVoices(const TrialResult& r) {
+    uint32_t peak = 0u;
+    for (size_t i = kWarmupSamples; i < r.samples.size(); ++i) peak = std::max(peak, r.samples[i].activeVoices);
+    return peak;
+}
 constexpr uint32_t kMinVoices = 1024u;
 constexpr uint32_t kMaxVoices = 524288u;
 constexpr uint32_t kAboveMax = kMaxVoices * 2u;   // "nothing failed yet" for the bisection
@@ -75,11 +83,11 @@ Verdict Judge(const std::vector<TrialSample>& samples, bool gpuRequested, const 
     const TrialSample& last = samples.back();
     for (size_t i = kWarmupSamples; i < samples.size(); ++i)
         if (gpuRequested && samples[i].gpuMode == 1u) return Verdict::GpuUnavailable;
-    if (last.overBudget > first.overBudget || last.lateEvents > first.lateEvents) return Verdict::Fail;
-    for (size_t i = kWarmupSamples; i < samples.size(); ++i) {
+    // One late block is covered by the audio already queued; a run of them is a dropout.
+    if (last.lateRun >= rules.lateRunMax && last.lateRun > first.lateRun) return Verdict::Fail;
+    if (last.lateEvents > first.lateEvents) return Verdict::Fail;
+    for (size_t i = kWarmupSamples; i < samples.size(); ++i)
         if (samples[i].lagMs > rules.lagMsMax) return Verdict::Fail;
-        if (!rules.capMode && samples[i].p999 > rules.p999Max) return Verdict::Fail;
-    }
     return Verdict::Pass;
 }
 
@@ -236,7 +244,7 @@ void TuneSearch::StartGpuOption() {
     optionP99_ = 0.0f;
     TrialSettings s = OptionSettings();
     s.maxVoices = std::max(outcome_.decentVoices, kMinVoices);
-    pending_ = Make(s, Phase::Chopped, kChoppedNps, 10.0, s.gpuApi ? "voice limit with GPU" : "voice limit");
+    pending_ = Make(s, Phase::Chopped, choppedNps_, 10.0, s.gpuApi ? "voice limit with GPU" : "voice limit");
 }
 
 void TuneSearch::StartHarsh() {
@@ -266,7 +274,7 @@ void TuneSearch::Finish() {
     pending_.reset();
     outcome_.best = best_;
     outcome_.best.maxVoices = outcome_.decentVoices;
-    outcome_.best.eventCapacity = EventCapacityForNps(std::max<uint64_t>(outcome_.harshNps, kChoppedNps),
+    outcome_.best.eventCapacity = EventCapacityForNps(std::max({outcome_.harshNps, outcome_.decentNps, kChoppedNps}),
                                                       best_.bufferFrames, machine_.sampleRate);
     outcome_.storm = outcome_.best;
     outcome_.storm.renderCapPercent = kCapPercent;
@@ -335,12 +343,30 @@ void TuneSearch::Report(const TrialResult& input) {
         return;
     case Stage::Decent: {
         const uint32_t probe = r.request.settings.maxVoices;
+        bool unproven = false;
         if (r.request.phase == Phase::Chopped && r.verdict == Verdict::Pass) {
-            choppedP99_ = score;
-            pending_ = Make(r.request.settings, Phase::Sustained, 0u, 10.0, "voice limit (held notes)");
-            return;
+            // A pool the load does not fill proves nothing: play more notes per
+            // second until it fills, up to a ceiling.
+            const uint32_t peak = PeakVoices(r);
+            if (peak < static_cast<uint32_t>(probe * kFillFraction)) {
+                if (choppedNps_ < kMaxDecentNps) {
+                    const double scale = 1.25 * probe / std::max(1u, peak);
+                    choppedNps_ = std::min<uint64_t>(
+                        kMaxDecentNps, (static_cast<uint64_t>(choppedNps_ * scale) / 1000u + 1u) * 1000u);
+                    pending_ = Make(r.request.settings, Phase::Chopped, choppedNps_, 10.0, "voice limit (more notes)");
+                    return;
+                }
+                fillLimited_ = true;
+                fillPeak_ = std::max(fillPeak_, peak);
+                unproven = true;
+            } else {
+                choppedP99_ = score;
+                // As many held notes as the pool takes.
+                pending_ = Make(r.request.settings, Phase::Sustained, probe, 10.0, "voice limit (held notes)");
+                return;
+            }
         }
-        if (r.request.phase == Phase::Sustained && r.verdict == Verdict::Pass) {
+        if (!unproven && r.request.phase == Phase::Sustained && r.verdict == Verdict::Pass) {
             lo_ = probe;
             optionP99_ = choppedP99_;
         } else {
@@ -350,7 +376,7 @@ void TuneSearch::Report(const TrialResult& input) {
             if (const uint32_t next = Bisect(lo_, hi_)) {
                 TrialSettings s = OptionSettings();
                 s.maxVoices = next;
-                pending_ = Make(s, Phase::Chopped, kChoppedNps, 10.0,
+                pending_ = Make(s, Phase::Chopped, choppedNps_, 10.0,
                                 s.gpuApi ? "voice limit with GPU" : "voice limit");
                 return;
             }
@@ -369,6 +395,11 @@ void TuneSearch::Report(const TrialResult& input) {
             Finish();
             return;
         }
+        outcome_.decentNps = choppedNps_;
+        if (fillLimited_)
+            outcome_.notes.push_back("The test load filled at most " + std::to_string(fillPeak_) +
+                                     " voices even at " + std::to_string(kMaxDecentNps / 1000000u) +
+                                     "M notes/s, so the voice limit may be higher than shown.");
         StartHarsh();
         return;
     }
@@ -410,7 +441,7 @@ void TuneSearch::Report(const TrialResult& input) {
         stage_ = Stage::Rerun;
         TrialSettings s = best_;
         s.maxVoices = outcome_.decentVoices;
-        pending_ = Make(s, Phase::Chopped, kChoppedNps, 10.0, "re-run");
+        pending_ = Make(s, Phase::Chopped, choppedNps_, 10.0, "re-run");
         return;
     }
     case Stage::Rerun: {

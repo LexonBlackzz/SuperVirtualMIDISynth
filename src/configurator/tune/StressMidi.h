@@ -12,13 +12,14 @@
 
 namespace svms::cfg::tune {
 
-// Pattern length for a phase: 8 s of held notes; 2 s of note churn, shortened
-// so no pattern holds more than about five million notes.
+// Pattern length for a phase: 8 s of held notes; 8 s of Chopped and 2 s of
+// Ramp/Storm churn, shortened so no pattern holds more than about five million notes.
 double StressPatternSeconds(Phase phase, uint64_t targetNps);
 
-// Sustained: 32768 notes that start in the first tenth of the pattern and hold
-// to 90% of it (`targetNps` is ignored). Chopped and Ramp: notes 1/64 s long at
-// `targetNps`, spread over 128 keys and 16 channels. Storm: Chopped plus CC7,
+// Sustained: `targetNps` notes (0 = 32768) that start in the first tenth of the
+// pattern and hold to 90% of it. Chopped: a mix of note lengths (1/64 s to 1 s)
+// at `targetNps`; Ramp: notes 1/64 s long. Both spread over 128 keys and 16
+// channels. Storm: Ramp plus CC7,
 // CC10, CC11 and pitch bend on every channel, 2000 of each per second.
 // The same arguments always give the same bytes.
 bool WriteStressMidi(std::ostream& out, Phase phase, uint64_t targetNps, double seconds, uint32_t seed);

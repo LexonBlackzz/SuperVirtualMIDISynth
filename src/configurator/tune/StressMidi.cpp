@@ -63,7 +63,9 @@ std::vector<Event> TrackEvents(uint32_t channel, Phase phase, uint64_t targetNps
     };
 
     if (phase == Phase::Sustained) {
-        const uint32_t notes = kSustainedNotes / kChannels;
+        // targetNps, for held notes, is how many to hold (0 = the default 32768).
+        const uint64_t total = targetNps ? std::min<uint64_t>(targetNps, 1048576u) : kSustainedNotes;
+        const uint32_t notes = static_cast<uint32_t>((total + kChannels - 1u) / kChannels);
         const uint32_t spread = patternTicks / 10u;
         const uint32_t end = patternTicks * 9u / 10u;
         ev.reserve(notes * 2u);
