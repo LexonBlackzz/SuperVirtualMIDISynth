@@ -5,6 +5,7 @@
 #define SVMS_AUDIO_OUTPUT_FAKE_H
 
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <thread>
 #include <vector>
@@ -49,13 +50,37 @@ private:
                                               CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                               TIMER_ALL_ACCESS);
         if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-        const LONGLONG periodTicks = static_cast<LONGLONG>(frames_) * 10000000LL / rate_;
-        LARGE_INTEGER due;
+        // Blocks follow fixed deadlines (start + n periods) so render time and
+        // timer slack never add up; a slow cursor would make the engine skip
+        // frames to catch up with the wall clock. The timer sleeps to
+        // `margin` before the deadline and the rest is spun. Each overshoot
+        // widens the margin, so a coarse system timer ends up spinning.
+        LARGE_INTEGER freq{}, now{};
+        QueryPerformanceFrequency(&freq);
+        const double period = static_cast<double>(frames_) * freq.QuadPart / rate_;
+        double margin = 0.0005 * freq.QuadPart;
+        QueryPerformanceCounter(&now);
+        double deadline = static_cast<double>(now.QuadPart);
         while (!quit_) {
             if (callback_) callback_(block.data(), frames_, user_);
-            due.QuadPart = -(periodTicks > 0 ? periodTicks : 1);
-            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-            WaitForSingleObject(timer, 1000);
+            deadline += period;
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart > deadline + 4.0 * period) deadline = static_cast<double>(now.QuadPart);
+            const double ahead = deadline - margin - static_cast<double>(now.QuadPart);
+            if (ahead > 0.0) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(static_cast<LONGLONG>(ahead * 10000000.0 / freq.QuadPart) + 1);
+                SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+                WaitForSingleObject(timer, 1000);
+                QueryPerformanceCounter(&now);
+                const double over = static_cast<double>(now.QuadPart) - (deadline - margin);
+                if (over > 0.0) margin = (std::min)(period, margin + over);
+            }
+            while (!quit_) {
+                QueryPerformanceCounter(&now);
+                if (now.QuadPart >= deadline) break;
+                SwitchToThread();
+            }
         }
         CloseHandle(timer);
     }
