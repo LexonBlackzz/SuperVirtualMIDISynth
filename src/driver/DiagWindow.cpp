@@ -22,7 +22,8 @@ struct DiagStats {
     float masterVolume;
     bool waveOutFallback;
     RenderBackend renderBackend;
-    uint32_t renderThreadCount;
+    uint32_t renderThreadCount;   // all shards together
+    uint32_t shardCount;
     float multicoreEffectiveness;
     uint32_t activeVoices;
     uint32_t effectiveVoices;
@@ -224,10 +225,13 @@ static void OnPaint(HWND hwnd) {
     } else if (gpuMode == 1u) {
         std::wcscpy(gpuText, L" (GPU requested, unavailable)");
     }
+    wchar_t shardText[32] = L"";
+    if (s.shardCount > 1u)
+        std::swprintf(shardText, sizeof(shardText) / sizeof(shardText[0]), L" in %u shards", s.shardCount);
     std::swprintf(buf, sizeof(buf) / sizeof(buf[0]),
-                  L"%ls%ls, %u thread%ls, helpers %.0f%%",
+                  L"%ls%ls, %u thread%ls%ls, helpers %.0f%%",
                   renderer, gpuText, s.renderThreadCount,
-                  s.renderThreadCount == 1u ? L"" : L"s",
+                  s.renderThreadCount == 1u ? L"" : L"s", shardText,
                   s.multicoreEffectiveness);
     DrawStat(memDC, kPadX, y, L"Renderer:         ", buf);
     y += kLineH;
@@ -480,7 +484,7 @@ void DiagWindow_Update(uint32_t activeVoices, uint32_t maxVoices,
                         bool soundFontLoaded, uint32_t sampleRate,
                         uint32_t bufferFrames, float masterVolume,
                         bool waveOutFallback, RenderBackend renderBackend,
-                        uint32_t renderThreadCount,
+                        uint32_t renderThreadCount, uint32_t shardCount,
                         float multicoreEffectiveness,
                         float schedulerPercent, float dispatchPercent,
                         float synthesisPercent, float postPercent,
@@ -502,6 +506,7 @@ void DiagWindow_Update(uint32_t activeVoices, uint32_t maxVoices,
     stats.waveOutFallback = waveOutFallback;
     stats.renderBackend = renderBackend;
     stats.renderThreadCount = renderThreadCount;
+    stats.shardCount = shardCount;
     stats.multicoreEffectiveness = multicoreEffectiveness;
     stats.activeVoices = activeVoices;
     stats.effectiveVoices = effectiveVoices;
