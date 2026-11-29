@@ -4,6 +4,7 @@
 #include "configurator/tune/KimrashiFetch.h"
 #include "configurator/tune/TuneSearch.h"
 #include "configurator/tune/StressMidi.h"
+#include "configurator/tune/TrialRunner.h"
 
 #include <algorithm>
 #include <functional>
@@ -519,6 +520,92 @@ void StressMidiSizeBound() {
     CHECK(StressPatternSeconds(Phase::Sustained, 0u) == 8.0);
 }
 
+// --- trial runner (pure parts) -------------------------------------------------
+
+void ApplyTrialKeepsSound() {
+    svms::cfg::ConfigValues v;
+    v.enableReverb = true;
+    v.phaseRotationMode = 2u;
+    v.soundFontPath = L"D:\\fonts\\piano.sf2";
+    v.limiterEnabled = true;
+    v.masterVolume = 1.0f;
+    v.bulkAdmissionPercent = 400u;
+    TrialSettings s;
+    s.renderThreads = 7u;
+    s.shards = 2u;
+    s.affinityMode = 2u;
+    s.gpuApi = 3u;
+    s.gpuDevice = 1u;
+    s.bufferFrames = 2048u;
+    s.maxVoices = 65536u;
+    s.renderCapPercent = 85u;
+    s.decimation = true;
+    s.dropZeroLife = true;
+    s.eventCapacity = 8388608u;
+    ApplyTrialSettings(v, s);
+    CHECK(v.enableReverb);
+    CHECK(v.phaseRotationMode == 2u);
+    CHECK(v.soundFontPath == L"D:\\fonts\\piano.sf2");
+    CHECK(v.limiterEnabled);
+    CHECK(v.masterVolume == 0.005f);
+    CHECK(v.renderThreads == 7u && v.shards == 2u && v.threadAffinityMode == 2u);
+    CHECK(v.gpuApi == 3u && v.gpuDevice == 1u);
+    CHECK(v.bufferFrames == 2048u && v.maxVoices == 65536u);
+    CHECK(v.renderCapPercent == 85u && v.decimation && v.dropZeroLifeVictims);
+    CHECK(v.fastChunkMath && v.noteMerge && v.ccCollapse);
+    CHECK(v.eventRingCapacity == 8388608u && v.maxEventsPerBlock == 8388608u);
+    CHECK(v.bulkAdmissionPercent == 0u);
+}
+
+void ApplyChosenKeepsVolume() {
+    svms::cfg::ConfigValues v;
+    v.masterVolume = 0.7f;
+    TrialSettings s;
+    s.maxVoices = 32768u;
+    ApplyChosenSettings(v, s);
+    CHECK(v.masterVolume == 0.7f);
+    CHECK(v.maxVoices == 32768u);
+}
+
+void ParseKimrashiLineFields() {
+    const auto s = ParseKimrashiLine(
+        R"({"t":3.000,"nps":64000,"skipped_nps":0,"lag_ms":12.500,"load":40.00,"voices":1000,"late_per_s":0})");
+    CHECK(s.has_value());
+    if (s) {
+        CHECK(s->lagMs == 12.5);
+        CHECK(s->nps == 64000u);
+    }
+    CHECK(!ParseKimrashiLine(R"({"done":true,"elapsed_s":6.0})").has_value());
+    CHECK(!ParseKimrashiLine("loaded x.mid in 0.00 s").has_value());
+    CHECK(!ParseKimrashiLine("").has_value());
+}
+
+void SampleFromTelemetryFields() {
+    SVMS_TelemetryV3 t{};
+    t.cpu_load_percent = 41.0f;
+    t.census.callback_p99_percent = 52.0f;
+    t.census.callback_p999_percent = 63.0f;
+    t.census.over_budget_callbacks = 4u;
+    t.census.late_events = 9u;
+    t.census.active_voices = 1234u;
+    t.census.soundfont_loaded = 1u;
+    t.gpu_mode = 2u;
+    const TrialSample s = SampleFromTelemetry(t);
+    CHECK(s.cpuLoad == 41.0f && s.p99 == 52.0f && s.p999 == 63.0f);
+    CHECK(s.overBudget == 4u && s.lateEvents == 9u && s.activeVoices == 1234u);
+    CHECK(s.soundfontLoaded == 1u && s.gpuMode == 2u);
+}
+
+void KimrashiArgsQuoteAndLoop() {
+    const std::wstring args = KimrashiArguments(L"C:\\run dir\\chopped.mid", L"C:\\SVMS\\OmniMIDI.dll", 12.5, 4242u);
+    CHECK(args.find(L"--play \"C:\\run dir\\chopped.mid\"") != std::wstring::npos);
+    CHECK(args.find(L"--dll \"C:\\SVMS\\OmniMIDI.dll\"") != std::wstring::npos);
+    CHECK(args.find(L"--loop-for 12.5") != std::wstring::npos);
+    CHECK(args.find(L"--parent-pid 4242") != std::wstring::npos);
+    CHECK(args.find(L"--json") != std::wstring::npos);
+    CHECK(args.find(L"--no-skip") != std::wstring::npos);
+}
+
 } // namespace
 
 int main() {
@@ -553,6 +640,11 @@ int main() {
     StressMidiStormHasControllers();
     StressMidiSustainedHolds();
     StressMidiSizeBound();
+    ApplyTrialKeepsSound();
+    ApplyChosenKeepsVolume();
+    ParseKimrashiLineFields();
+    SampleFromTelemetryFields();
+    KimrashiArgsQuoteAndLoop();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
