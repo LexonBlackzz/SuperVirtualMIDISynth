@@ -606,13 +606,19 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
             // obsolete note-ons skipped by admitScheduled cost nothing
             // downstream, and counting them kept a backlog that was behind
             // from draining faster than a dense stream refilled it.
+            // Late note-offs do not count either: they launch nothing, and
+            // same-key runs compact into batches. A chord of 100M notes
+            // releases all at once; capped, its note-offs trickled in at the
+            // cap while the render sat half idle and the host waited on a
+            // full ingress ring. They stay bounded by the event budget.
             uint32_t taken = 0u;
             for (; taken < runCount; ++taken) {
                 if (run[taken].targetFrame < self->virtualRenderSample_) {
-                    if (lateDispatched >= lateBudget) break;
+                    const bool counts = run[taken].type != RenderEventType::NoteOff;
+                    if (counts && lateDispatched >= lateBudget) break;
                     const uint32_t before = admittedThisBlock;
                     admitScheduled(run[taken]);
-                    lateDispatched += admittedThisBlock - before;
+                    if (counts) lateDispatched += admittedThisBlock - before;
                 } else {
                     admitScheduled(run[taken]);
                 }
