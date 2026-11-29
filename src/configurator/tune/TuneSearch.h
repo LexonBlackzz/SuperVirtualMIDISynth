@@ -70,6 +70,8 @@ enum class Verdict { Pass, Fail, GpuUnavailable, Invalid };
 
 struct PassRules {
     uint32_t lateRunMax = 3u;   // over-budget blocks in a row that count as a dropout
+    double blocksPerSample = 0.0;   // audio blocks between two samples (0 = no share check)
+    double lateShareMax = 0.02;     // late blocks after the warm-up, as a share of all blocks
     double lagMsMax = 50.0;
 };
 

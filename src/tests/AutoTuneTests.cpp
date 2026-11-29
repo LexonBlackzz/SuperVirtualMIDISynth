@@ -226,6 +226,21 @@ void JudgeIgnoresHighLoadAlone() {
     CHECK(Judge(samples, false, PassRules{}) == Verdict::Pass);
 }
 
+void JudgeFailsOnManyLateBlocks() {
+    // The longest-run counter covers the whole engine life: a run during the
+    // warm-up hides shorter later runs. Many late blocks after the warm-up
+    // fail on their own. 12 samples after the warm-up at 6 blocks each = 72 blocks.
+    PassRules rules;
+    rules.blocksPerSample = 6.0;
+    const auto many = Run(20, [](int i, TrialSample& s) {
+        s.lateRun = 6u;   // set during the warm-up
+        s.overBudget = static_cast<uint64_t>(i);   // one late block per sample: 17%
+    });
+    CHECK(Judge(many, false, rules) == Verdict::Fail);
+    const auto few = Run(20, [](int i, TrialSample& s) { s.overBudget = i >= 15 ? 1u : 0u; });
+    CHECK(Judge(few, false, rules) == Verdict::Pass);
+}
+
 void JudgeTooFewSamplesIsInvalid() {
     CHECK(Judge(Run(kWarmupSamples), false, PassRules{}) == Verdict::Invalid);
 }
@@ -559,6 +574,18 @@ void SearchHeldNotesScaleWithPool() {
     CHECK(sustained > 0);
 }
 
+void SearchCappedNeedsFilledPool() {
+    // The render cap keeps the storm at about 150000 sounding voices however
+    // big the pool: the storm result is what sounds, not the pool size.
+    TunePrefs prefs{false, Accuracy::FewChunks, 4096u};
+    TuneSearch search(EightCore(), prefs, Current());
+    Drain(search, AlwaysPass, Flat, nullptr, [](const TrialRequest& r) {
+        return r.phase == Phase::Storm ? std::min(r.settings.maxVoices, 150000u) : r.settings.maxVoices;
+    });
+    const TuneOutcome& o = search.Outcome();
+    CHECK(o.cappedStormVoices >= 135000u && o.cappedStormVoices <= 166656u);
+}
+
 void SearchUsesRerunWhenWorse() {
     TunePrefs prefs{false, Accuracy::Exact, 4096u};
     TuneSearch search(EightCore(), prefs, Current());
@@ -878,6 +905,7 @@ int main() {
     JudgeFailsOnLag();
     JudgeFailsOnLateEvents();
     JudgeIgnoresHighLoadAlone();
+    JudgeFailsOnManyLateBlocks();
     JudgeTooFewSamplesIsInvalid();
     EventCapacityFloor();
     AccuracyGates();
@@ -896,6 +924,7 @@ int main() {
     SearchRaisesLoadToFillPool();
     SearchNeedsFilledPool();
     SearchHeldNotesScaleWithPool();
+    SearchCappedNeedsFilledPool();
     JudgeIgnoresSoundFontDuringWarmup();
     StressMidiDeterministic();
     StressMidiNoteCount();

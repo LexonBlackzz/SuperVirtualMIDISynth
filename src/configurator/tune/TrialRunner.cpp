@@ -7,6 +7,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cwchar>
 #include <filesystem>
@@ -351,7 +352,10 @@ TrialResult RunTrial(const TrialEnvironment& env, const TrialRequest& request, c
 
     if (cancel.load()) return fail("cancelled");
     if (!why.empty()) return fail(why);
-    result.verdict = Judge(result.samples, request.settings.gpuApi != 0u, PassRules{});
+    PassRules rules;
+    const double rate = env.base.sampleRate ? env.base.sampleRate : 48000.0;
+    rules.blocksPerSample = kSampleEvery.count() / 1000.0 * rate / std::max(1u, request.settings.bufferFrames);
+    result.verdict = Judge(result.samples, request.settings.gpuApi != 0u, rules);
     return result;
 }
 

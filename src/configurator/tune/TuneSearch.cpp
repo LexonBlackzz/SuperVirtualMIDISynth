@@ -85,6 +85,13 @@ Verdict Judge(const std::vector<TrialSample>& samples, bool gpuRequested, const 
         if (gpuRequested && samples[i].gpuMode == 1u) return Verdict::GpuUnavailable;
     // One late block is covered by the audio already queued; a run of them is a dropout.
     if (last.lateRun >= rules.lateRunMax && last.lateRun > first.lateRun) return Verdict::Fail;
+    // The run counter spans the engine's life, so a run during the warm-up
+    // hides later ones: many late blocks fail on their own.
+    if (rules.blocksPerSample > 0.0) {
+        const double blocks = rules.blocksPerSample * static_cast<double>(samples.size() - kWarmupSamples);
+        if (static_cast<double>(last.overBudget - first.overBudget) > rules.lateShareMax * blocks)
+            return Verdict::Fail;
+    }
     if (last.lateEvents > first.lateEvents) return Verdict::Fail;
     for (size_t i = kWarmupSamples; i < samples.size(); ++i)
         if (samples[i].lagMs > rules.lagMsMax) return Verdict::Fail;
@@ -417,7 +424,9 @@ void TuneSearch::Report(const TrialResult& input) {
         return;
     case Stage::Capped: {
         const uint32_t probe = r.request.settings.maxVoices;
-        if (r.verdict == Verdict::Pass) lo_ = probe;
+        // The cap decides how many voices sound; a pool the storm does not
+        // fill is not a result (it would report the pool, not the voices).
+        if (r.verdict == Verdict::Pass && PeakVoices(r) >= static_cast<uint32_t>(probe * kFillFraction)) lo_ = probe;
         else hi_ = probe;
         const uint32_t next = lo_ == 0u ? 0u : Bisect(lo_, hi_);
         if (next) {
