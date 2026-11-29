@@ -3,9 +3,12 @@
 
 #include "configurator/tune/KimrashiFetch.h"
 #include "configurator/tune/TuneSearch.h"
+#include "configurator/tune/StressMidi.h"
 
 #include <algorithm>
 #include <functional>
+#include <sstream>
+#include <vector>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -380,6 +383,142 @@ void SearchUsesRerunWhenWorse() {
     CHECK(o.best.maxVoices == o.decentVoices);
 }
 
+// --- stress MIDI ---------------------------------------------------------------
+
+// The writer's bytes, in memory (the tests never write MIDI files).
+std::vector<uint8_t> Generate(Phase phase, uint64_t nps, double seconds, uint32_t seed) {
+    std::ostringstream out(std::ios::binary);
+    CHECK(WriteStressMidi(out, phase, nps, seconds, seed));
+    const std::string s = out.str();
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+// Counts bytes without keeping them.
+class CountingBuf : public std::streambuf {
+public:
+    uint64_t count = 0u;
+
+protected:
+    int_type overflow(int_type ch) override {
+        if (ch != traits_type::eof()) ++count;
+        return traits_type::not_eof(ch);
+    }
+    std::streamsize xsputn(const char*, std::streamsize n) override {
+        count += static_cast<uint64_t>(n);
+        return n;
+    }
+};
+
+struct MidiCounts {
+    bool valid = false;
+    uint32_t tracks = 0u;
+    uint64_t noteOns = 0u;
+    uint64_t noteOffs = 0u;
+    uint32_t cc7Channels = 0u;     // bit per channel
+    uint32_t bendChannels = 0u;    // bit per channel
+};
+
+// A small SMF reader: running status, note on/off, CC, pitch bend, meta, sysex.
+MidiCounts CountMidi(const std::vector<uint8_t>& f) {
+    MidiCounts c;
+    auto be32 = [&](size_t at) {
+        return (uint32_t(f[at]) << 24) | (uint32_t(f[at + 1]) << 16) | (uint32_t(f[at + 2]) << 8) | f[at + 3];
+    };
+    if (f.size() < 14 || std::memcmp(f.data(), "MThd", 4) != 0) return c;
+    const uint32_t declared = (uint32_t(f[10]) << 8) | f[11];
+    size_t at = 8 + be32(4);
+    while (at + 8 <= f.size()) {
+        if (std::memcmp(&f[at], "MTrk", 4) != 0) return c;
+        const size_t end = at + 8 + be32(at + 4);
+        if (end > f.size()) return c;
+        at += 8;
+        uint8_t status = 0;
+        bool eot = false;
+        while (at < end) {
+            while (f[at] & 0x80) ++at;   // delta
+            ++at;
+            if (f[at] & 0x80) status = f[at++];
+            const uint8_t type = status & 0xF0, ch = status & 0x0F;
+            if (status == 0xFF) {
+                const uint8_t meta = f[at++];
+                uint32_t len = 0;
+                while (f[at] & 0x80) len = (len << 7) | (f[at++] & 0x7F);
+                len = (len << 7) | f[at++];
+                at += len;
+                if (meta == 0x2F) eot = true;
+                status = 0;
+            } else if (status == 0xF0 || status == 0xF7) {
+                uint32_t len = 0;
+                while (f[at] & 0x80) len = (len << 7) | (f[at++] & 0x7F);
+                len = (len << 7) | f[at++];
+                at += len;
+                status = 0;
+            } else if (type == 0x90) {
+                (f[at + 1] ? c.noteOns : c.noteOffs) += 1;
+                at += 2;
+            } else if (type == 0x80) {
+                ++c.noteOffs;
+                at += 2;
+            } else if (type == 0xB0) {
+                if (f[at] == 7) c.cc7Channels |= 1u << ch;
+                at += 2;
+            } else if (type == 0xE0) {
+                c.bendChannels |= 1u << ch;
+                at += 2;
+            } else if (type == 0xC0 || type == 0xD0) {
+                at += 1;
+            } else {
+                at += 2;
+            }
+        }
+        if (!eot) return c;
+        ++c.tracks;
+    }
+    c.valid = c.tracks == declared;
+    return c;
+}
+
+void StressMidiDeterministic() {
+    const auto a = Generate(Phase::Chopped, 200000u, 1.0, 7u);
+    CHECK(a == Generate(Phase::Chopped, 200000u, 1.0, 7u));
+    CHECK(a != Generate(Phase::Chopped, 200000u, 1.0, 8u));
+}
+
+void StressMidiNoteCount() {
+    const MidiCounts c = CountMidi(Generate(Phase::Chopped, 1000000u, 2.0, 1u));
+    CHECK(c.valid);
+    CHECK(c.tracks == 16u);
+    CHECK(c.noteOns >= 1980000u && c.noteOns <= 2020000u);
+    CHECK(c.noteOffs == c.noteOns);
+    CHECK(c.cc7Channels == 0u);
+}
+
+void StressMidiStormHasControllers() {
+    const MidiCounts c = CountMidi(Generate(Phase::Storm, 500000u, 1.0, 1u));
+    CHECK(c.valid);
+    CHECK(c.cc7Channels == 0xFFFFu);
+    CHECK(c.bendChannels == 0xFFFFu);
+    CHECK(c.noteOns >= 490000u);
+}
+
+void StressMidiSustainedHolds() {
+    const MidiCounts c = CountMidi(Generate(Phase::Sustained, 0u, 8.0, 1u));
+    CHECK(c.valid);
+    CHECK(c.noteOns == 32768u);
+    CHECK(c.noteOffs == 32768u);
+}
+
+void StressMidiSizeBound() {
+    const double seconds = StressPatternSeconds(Phase::Ramp, 20000000u);
+    CHECK(seconds <= 0.25);
+    CountingBuf counter;
+    std::ostream out(&counter);
+    CHECK(WriteStressMidi(out, Phase::Ramp, 20000000u, seconds, 1u));
+    CHECK(counter.count < 40u * 1024u * 1024u);
+    CHECK(StressPatternSeconds(Phase::Chopped, 64000u) == 2.0);
+    CHECK(StressPatternSeconds(Phase::Sustained, 0u) == 8.0);
+}
+
 } // namespace
 
 int main() {
@@ -409,6 +548,11 @@ int main() {
     SearchFindsVoiceLimit();
     SearchStopsWhenInvalid();
     SearchUsesRerunWhenWorse();
+    StressMidiDeterministic();
+    StressMidiNoteCount();
+    StressMidiStormHasControllers();
+    StressMidiSustainedHolds();
+    StressMidiSizeBound();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

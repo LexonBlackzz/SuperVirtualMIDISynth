@@ -1564,7 +1564,8 @@ if(SVMS_BUILD_TESTS)
         add_executable(svms_v3_autotune_tests
             tests/AutoTuneTests.cpp
             configurator/tune/KimrashiFetch.cpp
-            configurator/tune/TuneSearch.cpp)
+            configurator/tune/TuneSearch.cpp
+            configurator/tune/StressMidi.cpp)
         target_compile_definitions(svms_v3_autotune_tests PRIVATE
             NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
         target_include_directories(svms_v3_autotune_tests PRIVATE
