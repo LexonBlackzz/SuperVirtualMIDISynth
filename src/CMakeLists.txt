@@ -1560,6 +1560,18 @@ if(SVMS_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME svms_v3_limiter COMMAND svms_v3_limiter_tests)
 
+    if(NOT SVMS_XP_COMPAT)
+        add_executable(svms_v3_autotune_tests
+            tests/AutoTuneTests.cpp
+            configurator/tune/KimrashiFetch.cpp)
+        target_compile_definitions(svms_v3_autotune_tests PRIVATE
+            NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+        target_include_directories(svms_v3_autotune_tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+        target_link_libraries(svms_v3_autotune_tests PRIVATE svms_monocypher bcrypt winhttp shell32)
+        add_test(NAME svms_v3_autotune COMMAND svms_v3_autotune_tests)
+    endif()
+
     add_executable(svms_v3_release_convolver_tests
         tests/ReleaseConvolverTests.cpp)
     target_compile_definitions(svms_v3_release_convolver_tests PRIVATE
