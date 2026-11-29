@@ -26,6 +26,7 @@
 #include "configurator/PageDiagnostics.h"
 #ifdef _WIN32
 #include "configurator/PageAutoTune.h"
+#include "configurator/tune/TrialRunner.h"
 #endif
 #include "configurator/PageSettings.h"
 #ifndef _WIN32
@@ -1591,6 +1592,11 @@ bool ConfiguratorApp::TryAutoDiscoverDriver() {
             if (pass == 0u && hosts[i].pid != rlLastKnownPid_) continue;
             if (pass == 1u && hosts[i].pid == rlLastKnownPid_) continue;
             if (!hosts[i].fresh) continue;
+#ifdef _WIN32
+            // An auto-tune trial's engine plays at trial settings: adopting
+            // its live state would pull them into the working copy.
+            if (hosts[i].pid == svms::cfg::tune::RunningTrialPid()) continue;
+#endif
             if (rlClient_.Open(hosts[i].pid)) return true;
         }
     }

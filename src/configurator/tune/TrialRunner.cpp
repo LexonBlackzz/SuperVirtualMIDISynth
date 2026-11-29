@@ -83,6 +83,8 @@ struct LineReader {
     std::optional<TrialSample> latest;
     Clock::time_point lastLine{};
     bool sawLine = false;
+    int lines = 0;
+    std::atomic<bool> done{false};
     std::thread thread;
 
     void Start() {
@@ -101,13 +103,22 @@ struct LineReader {
                         std::lock_guard<std::mutex> lock(mutex);
                         latest = s;
                         lastLine = Clock::now();
-                        // The first line (t = 0) comes before the synth has
-                        // finished starting; playing means time has moved.
-                        if (t > kPlayingAfter) sawLine = true;
+                        if (KimrashiPlaying(++lines, t)) sawLine = true;
                     }
                 }
             }
+            done = true;
         });
+    }
+
+    // The pipe normally closes with the player. If some other process holds
+    // the write end too, cancel the blocked read instead of waiting forever.
+    void Stop() {
+        while (!done.load()) {
+            CancelSynchronousIo(thread.native_handle());
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        thread.join();
     }
 };
 
@@ -118,8 +129,33 @@ void ApplyTrialSettings(ConfigValues& values, const TrialSettings& s) {
     values.masterVolume = kTrialMasterVolume;
 }
 
-void ApplyChosenSettings(ConfigValues& values, const TrialSettings& s) {
+void ApplyChosenSettings(ConfigValues& values, const TrialSettings& s, Accuracy accuracy, bool gpuTested) {
+    const ConfigValues before = values;
     ApplyPerformance(values, s);
+    // Put back what this run did not search.
+    values.bulkAdmissionPercent = before.bulkAdmissionPercent;
+    if (!gpuTested) {
+        values.gpuApi = before.gpuApi;
+        values.gpuDevice = before.gpuDevice;
+    }
+    if (!AllowedAt(accuracy, "renderCap")) values.renderCapPercent = before.renderCapPercent;
+    if (!AllowedAt(accuracy, "dropZeroLife")) values.dropZeroLifeVictims = before.dropZeroLifeVictims;
+    if (!AllowedAt(accuracy, "decim")) values.decimation = before.decimation;
+}
+
+bool KimrashiPlaying(int lineIndex, double t) {
+    // The first line (t = 0) comes before the synth has finished starting;
+    // playing means time has moved, or a second per-second line arrived
+    // (short loops restart song time before it reaches kPlayingAfter).
+    return t > kPlayingAfter || lineIndex >= 2;
+}
+
+namespace {
+std::atomic<uint32_t> g_trialPid{0u};
+}
+
+uint32_t RunningTrialPid() {
+    return g_trialPid.load();
 }
 
 std::optional<TrialSample> ParseKimrashiLine(const std::string& line, double* songSeconds) {
@@ -194,7 +230,10 @@ TrialResult RunTrial(const TrialEnvironment& env, const TrialRequest& request, c
     }
     SECURITY_ATTRIBUTES inherit = {sizeof(inherit), nullptr, TRUE};
     HANDLE readEnd = nullptr, writeEnd = nullptr;
-    CreatePipe(&readEnd, &writeEnd, &inherit, 0);
+    if (!CreatePipe(&readEnd, &writeEnd, &inherit, 0)) {
+        CloseHandle(job);
+        return fail("could not set up the player process");
+    }
     SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
     HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
 
@@ -218,7 +257,17 @@ TrialResult RunTrial(const TrialEnvironment& env, const TrialRequest& request, c
         CloseHandle(job);
         return fail("could not start Kimrashi");
     }
-    AssignProcessToJobObject(job, pi.hProcess);
+    // Outside the job it would outlive us and play beside the next trial.
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(readEnd);
+        CloseHandle(job);
+        return fail("could not contain the player process");
+    }
+    g_trialPid = pi.dwProcessId;
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
 
@@ -232,7 +281,7 @@ TrialResult RunTrial(const TrialEnvironment& env, const TrialRequest& request, c
         static const char* const kCodes[] = {"", "error", "bad arguments", "the synth DLL did not load",
                                              "the MIDI did not load", "the player stopped responding"};
         std::string why = what;
-        if (code != STILL_ACTIVE)
+        if (code != STILL_ACTIVE && code != 0u)
             why += code < 6 ? std::string(" (Kimrashi: ") + kCodes[code] + ")" : " (Kimrashi exit " + std::to_string(code) + ")";
         return why;
     };
@@ -293,9 +342,10 @@ TrialResult RunTrial(const TrialEnvironment& env, const TrialRequest& request, c
     link.Close();
     TerminateJobObject(job, 0);
     WaitForSingleObject(pi.hProcess, 5000);
+    g_trialPid = 0u;
     CloseHandle(pi.hProcess);
     CloseHandle(job);
-    reader.thread.join();   // the pipe closes with the process
+    reader.Stop();
     CloseHandle(readEnd);
 
     if (cancel.load()) return fail("cancelled");

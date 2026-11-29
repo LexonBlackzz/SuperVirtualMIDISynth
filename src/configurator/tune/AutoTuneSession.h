@@ -25,6 +25,7 @@ struct CostLine {
 struct SessionView {
     enum class State { Idle, Downloading, Running, Done, Failed } state = State::Idle;
     std::string status;            // one line: what is happening, or why it failed
+    bool cancelling = false;       // Cancel pressed, the worker is still finishing
     TrialRequest current;
     bool haveCurrent = false;
     TrialSample latest;
@@ -44,7 +45,8 @@ public:
 
     // `synthDll`: the KDMAPI module the trials load.
     void Start(const TunePrefs& prefs, const ConfigDocument& doc, const std::wstring& synthDll);
-    void Cancel();
+    void Cancel();   // returns at once; the run winds down in the background
+    void Stop();     // cancels and waits (window closing)
     bool Busy() const;
     SessionView Snapshot() const;
     void Reset();   // back to Idle once Done/Failed

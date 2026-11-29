@@ -71,9 +71,18 @@ std::vector<Event> TrackEvents(uint32_t channel, Phase phase, uint64_t targetNps
     } else {
         const uint64_t notes = static_cast<uint64_t>(std::llround(double(targetNps) * seconds / kChannels));
         ev.reserve(static_cast<size_t>(notes * 2u));
+        // Chopped plays a mix like real music (40% 1/64 s, 30% 1/16 s, 20%
+        // 1/4 s, 10% 1 s): long notes reach the sustained part of the
+        // envelope. Ramp and storm stay all-short, the worst case for launches.
         for (uint64_t i = 0; i < notes; ++i) {
             const uint32_t start = static_cast<uint32_t>(i * patternTicks / notes);
-            note(start, start + kNoteTicks);
+            uint32_t length = kNoteTicks;
+            if (phase == Phase::Chopped) {
+                const uint32_t pick = rng.Next() % 10u;
+                length = pick < 4u ? kNoteTicks : pick < 7u ? kTicksPerSecond / 16u
+                         : pick < 9u ? kTicksPerSecond / 4u : kTicksPerSecond;
+            }
+            note(start, std::min(start + length, patternTicks));
         }
         if (phase == Phase::Storm) {
             const uint32_t controls = static_cast<uint32_t>(std::lround(kControlRate * seconds));
@@ -101,7 +110,9 @@ std::vector<Event> TrackEvents(uint32_t channel, Phase phase, uint64_t targetNps
 double StressPatternSeconds(Phase phase, uint64_t targetNps) {
     if (phase == Phase::Sustained) return 8.0;
     if (targetNps == 0u) return 2.0;
-    return std::clamp(kMaxPatternNotes / static_cast<double>(targetNps), 0.25, 2.0);
+    // Chopped loops less often (each loop restart drops the notes in flight).
+    const double longest = phase == Phase::Chopped ? 8.0 : 2.0;
+    return std::clamp(kMaxPatternNotes / static_cast<double>(targetNps), 0.25, longest);
 }
 
 bool WriteStressMidi(std::ostream& out, Phase phase, uint64_t targetNps, double seconds, uint32_t seed) {

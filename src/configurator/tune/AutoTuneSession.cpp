@@ -76,7 +76,12 @@ MachineInfo DetectMachine(uint32_t bufferFrames, uint32_t sampleRate, bool listG
 }
 
 AutoTuneSession::~AutoTuneSession() {
-    Cancel();
+    Stop();
+}
+
+void AutoTuneSession::Stop() {
+    cancel_ = true;
+    if (worker_.joinable()) worker_.join();
 }
 
 void AutoTuneSession::Start(const TunePrefs& prefs, const ConfigDocument& doc, const std::wstring& synthDll) {
@@ -92,9 +97,16 @@ void AutoTuneSession::Start(const TunePrefs& prefs, const ConfigDocument& doc, c
     worker_ = std::thread(&AutoTuneSession::Worker, this, prefs, doc.Working(), doc.GetActivePath(), synthDll);
 }
 
+// Only raises the flag: the worker notices within a trial's sampling step (or
+// the download's next read) and finishes on its own; the page stays responsive.
 void AutoTuneSession::Cancel() {
     cancel_ = true;
-    if (worker_.joinable()) worker_.join();
+    Update([](SessionView& v) {
+        if (v.state == SessionView::State::Downloading || v.state == SessionView::State::Running) {
+            v.cancelling = true;
+            v.status = "Stopping...";
+        }
+    });
 }
 
 bool AutoTuneSession::Busy() const {

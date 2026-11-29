@@ -195,7 +195,7 @@ void DrawRunning(const SessionView& v) {
         ui::StatGrid(labels, values, 4);
     }
     ImGui::Spacing();
-    if (ui::Button("Cancel", ui::ButtonKind::Danger)) Session().Cancel();
+    if (ui::Button("Cancel", ui::ButtonKind::Danger, ImVec2(0, 0), !v.cancelling)) Session().Cancel();
     ui::EndCard();
 
     if (!v.history.empty()) {
@@ -244,13 +244,13 @@ void DrawResult(ConfigDocument& doc, const SessionView& v) {
         SettingsGrid(o.best, v.gpuNames);
         ImGui::Spacing();
         if (ui::Button("Apply decent result", ui::ButtonKind::Primary)) {
-            ApplyChosenSettings(doc.Working(), o.best);
+            ApplyChosenSettings(doc.Working(), o.best, accuracy, o.gpuTested);
             doc.MarkDirty();
         }
         if (accuracy != Accuracy::Exact && o.cappedStormVoices > 0u) {
             ImGui::SameLine();
             if (ui::Button("Apply storm result")) {
-                ApplyChosenSettings(doc.Working(), o.storm);
+                ApplyChosenSettings(doc.Working(), o.storm, accuracy, o.gpuTested);
                 doc.MarkDirty();
             }
         }
@@ -288,7 +288,7 @@ void CleanUpAutoTune() {
 }
 
 void ShutdownAutoTune() {
-    Session().Cancel();
+    Session().Stop();
 }
 
 } // namespace svms::cfg

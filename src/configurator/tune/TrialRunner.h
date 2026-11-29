@@ -29,8 +29,16 @@ struct TrialEnvironment {
 // The trial's performance settings on top of `values`, at trial volume. Sound
 // and effects settings are left alone.
 void ApplyTrialSettings(ConfigValues& values, const TrialSettings& s);
-// The same settings for keeps: what Apply writes (the user's volume stays).
-void ApplyChosenSettings(ConfigValues& values, const TrialSettings& s);
+// The same settings for keeps: what Apply writes. Only what the search tried
+// at this accuracy changes; the user's volume and everything else stay.
+void ApplyChosenSettings(ConfigValues& values, const TrialSettings& s, Accuracy accuracy, bool gpuTested);
+
+// Kimrashi is playing: its line `lineIndex` (1 = first) reports song time `t`.
+bool KimrashiPlaying(int lineIndex, double t);
+
+// The process id of the player a trial is running now, 0 between trials. The
+// configurator's own live link must not attach to it.
+uint32_t RunningTrialPid();
 
 // Kimrashi's per-second JSON line: lagMs and nps set, the rest zero. Empty for
 // its final {"done":...} line and for anything that is not such a line.

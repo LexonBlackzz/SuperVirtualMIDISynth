@@ -111,6 +111,7 @@ struct TuneOutcome {
     uint64_t harshNps = 0u;          // highest storm NPS held at decentVoices
     uint32_t cappedStormVoices = 0u;
     bool rerunDrifted = false;
+    bool gpuTested = false;          // GPU options were part of the search (Apply writes the GPU stage)
     bool invalid = false;            // a trial could not run at all (e.g. no soundfont)
     std::vector<std::string> notes;
 };
@@ -126,14 +127,11 @@ public:
 
 private:
     enum class Stage { Baseline, Hardware, Decent, Harsh, Capped, Rerun, Done };
-    struct Probe {
-        TrialSettings settings;
-        int factor = -1;   // hardware stage: which factor this probe changes
-    };
-
     void BuildFactor();
     void NextHardwareProbe();
     void StartDecent();
+    void StartGpuOption();
+    TrialSettings OptionSettings() const;
     void StartHarsh();
     void StartCapped();
     void Finish();
@@ -154,12 +152,20 @@ private:
     std::vector<TrialSettings> candidates_;
     size_t candidate_ = 0;
 
+    // Decent stage: one voice search per GPU option (off first), the most voices wins.
+    struct GpuOption {
+        uint32_t api, device;
+    };
+    std::vector<GpuOption> gpuOptions_;
+    size_t gpuOption_ = 0;
+
     // Voice searches (log-space bisection; lo holds, hi does not).
     uint32_t lo_ = 0u, hi_ = 0u;
-    bool sustainedHalf_ = false;   // decent: Chopped passed, Sustained still to run
     bool decimationPass_ = false;  // capped: second search with decimation on
     uint32_t cappedPlain_ = 0u;
-    float decentP99_ = 0.0f;
+    float choppedP99_ = 0.0f;      // the probe in flight: its Chopped half
+    float optionP99_ = 0.0f;       // the current option at lo_
+    float decentP99_ = 0.0f;       // the winner at decentVoices (drift baseline)
 
     size_t rampStep_ = 0;
 };

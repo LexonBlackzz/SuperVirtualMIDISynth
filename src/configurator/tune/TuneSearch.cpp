@@ -21,7 +21,7 @@ constexpr uint64_t kRampSteps[] = {250000u,  500000u,   1000000u,  2000000u, 400
                                    8000000u, 12000000u, 16000000u, 20000000u};
 constexpr uint64_t kMaxStormNps = 20000000u;
 constexpr uint32_t kCapPercent = 85u;
-constexpr int kFactorCount = 5;   // threads, shards, affinity, gpu, buffer
+constexpr int kFactorCount = 4;   // threads, shards, affinity, buffer (GPU: per option in the decent stage)
 
 const char* const kExactKeys[] = {"voices", "threads", "shards", "affinity", "gpuStage", "gpuDevice",
                                   "buf", "queueCap", "perCb", "largePages", "launchStaging",
@@ -105,7 +105,15 @@ TuneSearch::TuneSearch(const MachineInfo& machine, const TunePrefs& prefs, const
     best_.fastTail = best_.noteMerge = best_.ccCollapse = true;
     best_.renderCapPercent = 0u;
     best_.decimation = best_.bulkAdmission = best_.dropZeroLife = false;
-    if (!prefs_.useGpu) best_.gpuApi = best_.gpuDevice = 0u;
+    // The hardware stage runs on the CPU; each GPU option gets its own voice
+    // search later (the GPU stage costs more than it saves at a small pool).
+    best_.gpuApi = best_.gpuDevice = 0u;
+    gpuOptions_.push_back({0u, 0u});
+    if (prefs_.useGpu) {
+        for (uint32_t d : machine_.vulkanDevices) gpuOptions_.push_back({3u, d});
+        for (uint32_t d : machine_.cudaDevices) gpuOptions_.push_back({5u, d});
+    }
+    outcome_.gpuTested = gpuOptions_.size() > 1u;
     if (best_.renderThreads == 0u) best_.renderThreads = std::max(1u, machine_.physicalCores > 2u ? machine_.physicalCores - 2u : 1u);
     best_.shards = std::clamp(best_.shards, 1u, best_.renderThreads);
     if (machine_.efficiencyCores == 0u && best_.affinityMode == 2u) best_.affinityMode = 0u;
@@ -172,26 +180,7 @@ void TuneSearch::BuildFactor() {
                 add(s);
             }
         break;
-    case 3:
-        if (prefs_.useGpu) {
-            s = best_;
-            s.gpuApi = s.gpuDevice = 0u;
-            add(s);
-            for (uint32_t d : machine_.vulkanDevices) {
-                s = best_;
-                s.gpuApi = 3u;
-                s.gpuDevice = d;
-                add(s);
-            }
-            for (uint32_t d : machine_.cudaDevices) {
-                s = best_;
-                s.gpuApi = 5u;
-                s.gpuDevice = d;
-                add(s);
-            }
-        }
-        break;
-    case 4:   // buffer: the current one and one step up, under the latency cap
+    case 3:   // buffer: the current one and one step up, under the latency cap
         for (uint32_t b : {machine_.currentBufferFrames, NextPow2(machine_.currentBufferFrames + 1u)}) {
             if (b == 0u || b > prefs_.maxBufferFrames) continue;
             s = best_;
@@ -222,18 +211,32 @@ void TuneSearch::NextHardwareProbe() {
     probe = candidates_[candidate_];
     probe.maxVoices = kProbeVoices;
     static const char* const kLabels[kFactorCount] = {"render threads", "engine shards", "core placement",
-                                                       "GPU rendering", "buffer size"};
+                                                       "buffer size"};
     pending_ = Make(probe, Phase::Chopped, kChoppedNps, 10.0, kLabels[factor_]);
 }
 
 void TuneSearch::StartDecent() {
     stage_ = Stage::Decent;
+    gpuOption_ = 0;
+    StartGpuOption();
+}
+
+TrialSettings TuneSearch::OptionSettings() const {
+    TrialSettings s = best_;
+    s.gpuApi = gpuOptions_[gpuOption_].api;
+    s.gpuDevice = gpuOptions_[gpuOption_].device;
+    return s;
+}
+
+// The first option searches up from the smallest pool. Each later one starts
+// at the best count so far: if it cannot hold that, it cannot win.
+void TuneSearch::StartGpuOption() {
     lo_ = 0u;
     hi_ = kAboveMax;
-    sustainedHalf_ = false;
-    TrialSettings s = best_;
-    s.maxVoices = kMinVoices;
-    pending_ = Make(s, Phase::Chopped, kChoppedNps, 10.0, "voice limit");
+    optionP99_ = 0.0f;
+    TrialSettings s = OptionSettings();
+    s.maxVoices = std::max(outcome_.decentVoices, kMinVoices);
+    pending_ = Make(s, Phase::Chopped, kChoppedNps, 10.0, s.gpuApi ? "voice limit with GPU" : "voice limit");
 }
 
 void TuneSearch::StartHarsh() {
@@ -332,29 +335,38 @@ void TuneSearch::Report(const TrialResult& input) {
         return;
     case Stage::Decent: {
         const uint32_t probe = r.request.settings.maxVoices;
-        bool held;
         if (r.request.phase == Phase::Chopped && r.verdict == Verdict::Pass) {
-            sustainedHalf_ = true;
-            TrialSettings s = r.request.settings;
-            decentP99_ = score;
-            pending_ = Make(s, Phase::Sustained, 0u, 10.0, "voice limit (held notes)");
+            choppedP99_ = score;
+            pending_ = Make(r.request.settings, Phase::Sustained, 0u, 10.0, "voice limit (held notes)");
             return;
         }
-        held = r.request.phase == Phase::Sustained && r.verdict == Verdict::Pass;
-        sustainedHalf_ = false;
-        if (held) lo_ = probe;
-        else hi_ = probe;
-        if (lo_ == 0u) {   // not even the smallest pool held
-            outcome_.decentVoices = 0u;
+        if (r.request.phase == Phase::Sustained && r.verdict == Verdict::Pass) {
+            lo_ = probe;
+            optionP99_ = choppedP99_;
+        } else {
+            hi_ = probe;
+        }
+        if (lo_ != 0u)
+            if (const uint32_t next = Bisect(lo_, hi_)) {
+                TrialSettings s = OptionSettings();
+                s.maxVoices = next;
+                pending_ = Make(s, Phase::Chopped, kChoppedNps, 10.0,
+                                s.gpuApi ? "voice limit with GPU" : "voice limit");
+                return;
+            }
+        if (lo_ > outcome_.decentVoices) {   // ties stay with the earlier option (CPU first)
+            outcome_.decentVoices = lo_;
+            decentP99_ = optionP99_;
+            best_.gpuApi = gpuOptions_[gpuOption_].api;
+            best_.gpuDevice = gpuOptions_[gpuOption_].device;
+        }
+        if (++gpuOption_ < gpuOptions_.size()) {
+            StartGpuOption();
+            return;
+        }
+        if (outcome_.decentVoices == 0u) {   // not even the smallest pool held
             outcome_.notes.push_back("No tested setting held 1,024 voices without dropouts.");
             Finish();
-            return;
-        }
-        if (held) outcome_.decentVoices = lo_;
-        if (const uint32_t next = Bisect(lo_, hi_)) {
-            TrialSettings s = best_;
-            s.maxVoices = next;
-            pending_ = Make(s, Phase::Chopped, kChoppedNps, 10.0, "voice limit");
             return;
         }
         StartHarsh();
@@ -407,8 +419,15 @@ void TuneSearch::Report(const TrialResult& input) {
             const double ratio = std::isfinite(score) && score > 0.0f ? decentP99_ / score : 0.9;
             outcome_.rerunDrifted = true;
             outcome_.decentVoices = RoundVoices(outcome_.decentVoices * ratio);
+            if (outcome_.cappedStormVoices)
+                outcome_.cappedStormVoices = RoundVoices(outcome_.cappedStormVoices * ratio);
+            // The ramp has no scale: step back one rung.
+            uint64_t lower = 0u;
+            for (uint64_t step : kRampSteps)
+                if (step < outcome_.harshNps) lower = step;
+            outcome_.harshNps = lower;
             outcome_.notes.push_back("The last check ran slower than the first ones (the computer may be "
-                                     "warming up); the voice limit is lowered to match.");
+                                     "warming up); the results are lowered to match.");
         }
         Finish();
         outcome_.storm.decimation = stormDecimation;
@@ -420,12 +439,16 @@ void TuneSearch::Report(const TrialResult& input) {
 }
 
 int TuneSearch::EstimatedTrialsLeft() const {
-    constexpr int kHardware = 8, kDecent = 14, kHarsh = 7, kCapped = 7, kRerun = 1;
+    constexpr int kHardware = 7, kDecent = 14, kGpuOption = 8, kHarsh = 7, kCapped = 7, kRerun = 1;
     const int capped = prefs_.accuracy == Accuracy::Anything ? 2 * kCapped : kCapped;
+    const int gpu = static_cast<int>(gpuOptions_.size() - 1u) * kGpuOption;
     switch (stage_) {
-    case Stage::Baseline: return 1 + kHardware + kDecent + kHarsh + capped + kRerun;
-    case Stage::Hardware: return kHardware / 2 + kDecent + kHarsh + capped + kRerun;
-    case Stage::Decent: return kDecent / 2 + kHarsh + capped + kRerun;
+    case Stage::Baseline: return 1 + kHardware + kDecent + gpu + kHarsh + capped + kRerun;
+    case Stage::Hardware: return kHardware / 2 + kDecent + gpu + kHarsh + capped + kRerun;
+    case Stage::Decent: {
+        const int left = static_cast<int>(gpuOptions_.size() - 1u - gpuOption_) * kGpuOption;
+        return (gpuOption_ == 0 ? kDecent / 2 : kGpuOption / 2) + left + kHarsh + capped + kRerun;
+    }
     case Stage::Harsh: return static_cast<int>(std::size(kRampSteps) - rampStep_) + capped + kRerun;
     case Stage::Capped: return (decimationPass_ ? kCapped / 2 : capped / 2) + kRerun;
     case Stage::Rerun: return kRerun;

@@ -12,6 +12,8 @@
 #include <vector>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <string>
 
 using namespace svms::cfg::tune;
@@ -412,8 +414,84 @@ void SearchSkipsInvalidCandidate() {
     CHECK(o.decentVoices > 0u);
     CHECK(o.best.gpuApi != 5u);
     bool noted = false;
-    for (const std::string& note : o.notes) noted |= note.find("GPU rendering") != std::string::npos;
+    for (const std::string& note : o.notes) noted |= note.find("could not run") != std::string::npos;
     CHECK(noted);
+}
+
+void SearchPicksGpuByVoiceLimit() {
+    // The GPU stage costs more at small pools and wins at large ones: the
+    // choice follows the voice limit, not a 16k-voice probe.
+    MachineInfo m = EightCore();
+    m.vulkanDevices = {0u};
+    TunePrefs prefs{true, Accuracy::Exact, 4096u};
+    TuneSearch search(m, prefs, Current());
+    std::vector<TrialRequest> seen;
+    Drain(search,
+          [](const TrialRequest& r) {
+              if (r.phase == Phase::Ramp || r.phase == Phase::Storm) return Verdict::Fail;
+              const uint32_t limit = r.settings.gpuApi == 3u ? 130000u : 50000u;
+              return r.settings.maxVoices <= limit ? Verdict::Pass : Verdict::Fail;
+          },
+          [](const TrialRequest& r) { return r.settings.gpuApi == 3u ? 60.0f : 40.0f; }, &seen);
+    const TuneOutcome& o = search.Outcome();
+    CHECK(o.best.gpuApi == 3u);
+    CHECK(o.decentVoices >= 123000u && o.decentVoices <= 130000u);
+    CHECK(o.gpuTested);
+    for (const TrialRequest& r : seen)
+        if (std::string(r.label) == "re-run") CHECK(r.settings.gpuApi == 3u);
+}
+
+void SearchGpuOptionFailsOthersGoOn() {
+    // A GPU option that cannot hold the CPU's best count is dropped after one probe.
+    MachineInfo m = EightCore();
+    m.vulkanDevices = {0u};
+    m.cudaDevices = {0u};
+    TunePrefs prefs{true, Accuracy::Exact, 4096u};
+    TuneSearch search(m, prefs, Current());
+    std::vector<TrialRequest> seen;
+    Drain(search,
+          [](const TrialRequest& r) {
+              if (r.settings.gpuApi == 5u) return Verdict::GpuUnavailable;
+              if (r.phase == Phase::Ramp || r.phase == Phase::Storm) return Verdict::Fail;
+              const uint32_t limit = r.settings.gpuApi == 3u ? 30000u : 50000u;
+              return r.settings.maxVoices <= limit ? Verdict::Pass : Verdict::Fail;
+          },
+          Flat, &seen);
+    const TuneOutcome& o = search.Outcome();
+    CHECK(o.best.gpuApi == 0u);
+    CHECK(o.decentVoices >= 47000u && o.decentVoices <= 50000u);
+    int cudaProbes = 0, vulkanProbes = 0;
+    for (const TrialRequest& r : seen) {
+        if (r.settings.gpuApi == 5u) ++cudaProbes;
+        if (r.settings.gpuApi == 3u) ++vulkanProbes;
+    }
+    CHECK(cudaProbes == 1);
+    CHECK(vulkanProbes == 1);
+}
+
+void SearchDriftUsesHeldBaseline() {
+    // The Chopped half passes at a count whose held-notes half then fails; its
+    // p99 (90) must not become the drift baseline. Held probes read 50, the
+    // re-run 60: that is drift.
+    TunePrefs prefs{false, Accuracy::FewChunks, 4096u};
+    TuneSearch search(EightCore(), prefs, Current());
+    Drain(search,
+          [](const TrialRequest& r) {
+              if (r.phase == Phase::Ramp) return r.targetNps <= 1000000u ? Verdict::Pass : Verdict::Fail;
+              if (r.phase == Phase::Storm) return r.settings.maxVoices <= 20000u ? Verdict::Pass : Verdict::Fail;
+              if (r.phase == Phase::Sustained) return r.settings.maxVoices <= 50000u ? Verdict::Pass : Verdict::Fail;
+              return Verdict::Pass;
+          },
+          [](const TrialRequest& r) {
+              if (std::string(r.label) == "re-run") return 60.0f;
+              return r.settings.maxVoices > 50000u ? 90.0f : 50.0f;
+          });
+    const TuneOutcome& o = search.Outcome();
+    CHECK(o.rerunDrifted);
+    CHECK(o.decentVoices < 47000u);
+    // The other two results come down with it.
+    CHECK(o.cappedStormVoices < 19000u);
+    CHECK(o.harshNps < 1000000u);
 }
 
 void SearchUsesRerunWhenWorse() {
@@ -462,6 +540,7 @@ struct MidiCounts {
     uint64_t noteOffs = 0u;
     uint32_t cc7Channels = 0u;     // bit per channel
     uint32_t bendChannels = 0u;    // bit per channel
+    uint32_t longestNote = 0u;     // ticks, note-ons paired first-in first-out per key
 };
 
 // A small SMF reader: running status, note on/off, CC, pitch bend, meta, sysex.
@@ -480,9 +559,13 @@ MidiCounts CountMidi(const std::vector<uint8_t>& f) {
         at += 8;
         uint8_t status = 0;
         bool eot = false;
+        uint32_t tick = 0u;
+        std::map<int, std::deque<uint32_t>> open;   // channel * 128 + key -> start ticks
         while (at < end) {
-            while (f[at] & 0x80) ++at;   // delta
-            ++at;
+            uint32_t delta = 0u;
+            while (f[at] & 0x80) delta = (delta << 7) | (f[at++] & 0x7F);
+            delta = (delta << 7) | f[at++];
+            tick += delta;
             if (f[at] & 0x80) status = f[at++];
             const uint8_t type = status & 0xF0, ch = status & 0x0F;
             if (status == 0xFF) {
@@ -499,11 +582,19 @@ MidiCounts CountMidi(const std::vector<uint8_t>& f) {
                 len = (len << 7) | f[at++];
                 at += len;
                 status = 0;
-            } else if (type == 0x90) {
-                (f[at + 1] ? c.noteOns : c.noteOffs) += 1;
-                at += 2;
-            } else if (type == 0x80) {
-                ++c.noteOffs;
+            } else if (type == 0x90 || type == 0x80) {
+                const bool isOn = type == 0x90 && f[at + 1] != 0;
+                std::deque<uint32_t>& starts = open[ch * 128 + f[at]];
+                if (isOn) {
+                    ++c.noteOns;
+                    starts.push_back(tick);
+                } else {
+                    ++c.noteOffs;
+                    if (!starts.empty()) {
+                        c.longestNote = std::max(c.longestNote, tick - starts.front());
+                        starts.pop_front();
+                    }
+                }
                 at += 2;
             } else if (type == 0xB0) {
                 if (f[at] == 7) c.cc7Channels |= 1u << ch;
@@ -554,6 +645,17 @@ void StressMidiSustainedHolds() {
     CHECK(c.noteOffs == 32768u);
 }
 
+void StressMidiChoppedHasLongNotes() {
+    // Real music mixes short and long notes; only the long ones reach the
+    // sustained part of the envelope (what a GPU stage renders).
+    const MidiCounts chopped = CountMidi(Generate(Phase::Chopped, 2000u, 8.0, 1u));   // keys rarely overlap
+    CHECK(chopped.valid);
+    CHECK(chopped.longestNote >= 1920u - 1u);   // 1 s at 1920 ticks per second
+    const MidiCounts ramp = CountMidi(Generate(Phase::Ramp, 2000u, 1.0, 1u));
+    CHECK(ramp.valid);
+    CHECK(ramp.longestNote <= 30u);
+}
+
 void StressMidiSizeBound() {
     const double seconds = StressPatternSeconds(Phase::Ramp, 20000000u);
     CHECK(seconds <= 0.25);
@@ -561,7 +663,7 @@ void StressMidiSizeBound() {
     std::ostream out(&counter);
     CHECK(WriteStressMidi(out, Phase::Ramp, 20000000u, seconds, 1u));
     CHECK(counter.count < 40u * 1024u * 1024u);
-    CHECK(StressPatternSeconds(Phase::Chopped, 64000u) == 2.0);
+    CHECK(StressPatternSeconds(Phase::Chopped, 64000u) == 8.0);
     CHECK(StressPatternSeconds(Phase::Sustained, 0u) == 8.0);
 }
 
@@ -607,9 +709,45 @@ void ApplyChosenKeepsVolume() {
     v.masterVolume = 0.7f;
     TrialSettings s;
     s.maxVoices = 32768u;
-    ApplyChosenSettings(v, s);
+    ApplyChosenSettings(v, s, Accuracy::Anything, true);
     CHECK(v.masterVolume == 0.7f);
     CHECK(v.maxVoices == 32768u);
+}
+
+void ApplyChosenLeavesUnsearchedKeys() {
+    // Exact never searches the render cap or decimation, and without the GPU
+    // test the user's GPU stage stays as it was. Bulk admission is never searched.
+    svms::cfg::ConfigValues v;
+    v.renderCapPercent = 90u;
+    v.decimation = true;
+    v.dropZeroLifeVictims = true;
+    v.bulkAdmissionPercent = 800u;
+    v.gpuApi = 3u;
+    v.gpuDevice = 1u;
+    TrialSettings s;
+    s.maxVoices = 32768u;
+    ApplyChosenSettings(v, s, Accuracy::Exact, false);
+    CHECK(v.renderCapPercent == 90u);
+    CHECK(v.decimation);
+    CHECK(v.dropZeroLifeVictims);
+    CHECK(v.bulkAdmissionPercent == 800u);
+    CHECK(v.gpuApi == 3u && v.gpuDevice == 1u);
+    CHECK(v.maxVoices == 32768u);
+    s.renderCapPercent = 85u;
+    s.gpuApi = 3u;
+    s.gpuDevice = 0u;
+    ApplyChosenSettings(v, s, Accuracy::FewChunks, true);
+    CHECK(v.renderCapPercent == 85u);
+    CHECK(v.decimation);   // decimation is only searched at Anything
+    CHECK(v.gpuApi == 3u && v.gpuDevice == 0u);
+}
+
+void KimrashiPlayingSignal() {
+    // Short loops restart song time before it reaches 0.5 s: a second line
+    // also means the player is running.
+    CHECK(!KimrashiPlaying(1, 0.0));
+    CHECK(KimrashiPlaying(1, 0.75));
+    CHECK(KimrashiPlaying(2, 0.1));
 }
 
 void ParseKimrashiLineFields() {
@@ -686,14 +824,20 @@ int main() {
     SearchUsesRerunWhenWorse();
     SearchSkipsInvalidCandidate();
     SearchHarshBelowFirstStep();
+    SearchPicksGpuByVoiceLimit();
+    SearchGpuOptionFailsOthersGoOn();
+    SearchDriftUsesHeldBaseline();
     JudgeIgnoresSoundFontDuringWarmup();
     StressMidiDeterministic();
     StressMidiNoteCount();
     StressMidiStormHasControllers();
     StressMidiSustainedHolds();
     StressMidiSizeBound();
+    StressMidiChoppedHasLongNotes();
     ApplyTrialKeepsSound();
     ApplyChosenKeepsVolume();
+    ApplyChosenLeavesUnsearchedKeys();
+    KimrashiPlayingSignal();
     ParseKimrashiLineFields();
     SampleFromTelemetryFields();
     KimrashiArgsQuoteAndLoop();
