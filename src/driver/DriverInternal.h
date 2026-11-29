@@ -296,13 +296,16 @@ using WakeByAddressAllProc = VOID (WINAPI*)(PVOID);
 inline WaitOnAddressProc g_waitOnAddress = nullptr;
 inline WakeByAddressAllProc g_wakeByAddressAll = nullptr;
 
+// kernel32.dll does not export these; KernelBase.dll (always loaded) does.
+// Without them every wait above is a Sleep(1), which lasts a whole 15.6 ms
+// timer tick unless something on the system raised the timer resolution.
 inline void ResolveAddressWaitApi() noexcept {
-    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-    if (!kernel32) return;
+    HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll");
+    if (!kernelBase) return;
     g_waitOnAddress = reinterpret_cast<WaitOnAddressProc>(
-        GetProcAddress(kernel32, "WaitOnAddress"));
+        GetProcAddress(kernelBase, "WaitOnAddress"));
     g_wakeByAddressAll = reinterpret_cast<WakeByAddressAllProc>(
-        GetProcAddress(kernel32, "WakeByAddressAll"));
+        GetProcAddress(kernelBase, "WakeByAddressAll"));
 }
 
 inline void WaitForAddressChange(std::atomic<uint32_t>& address,
