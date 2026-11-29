@@ -279,10 +279,11 @@ std::array<uint8_t, 32> Sha256(const uint8_t* data, size_t size) {
     return s.Finish();
 }
 
-std::wstring FetchKimrashi(const std::wstring& runDir, const std::atomic<bool>& cancel, std::string* why) {
+std::wstring FetchKimrashi(const std::wstring& runDir, const std::atomic<bool>& cancel, std::string* why,
+                           const Version& minVersion) {
     std::string text;
     if (!HttpGetText(kLatestReleaseUrl, cancel, text, why)) return {};
-    const std::optional<KimrashiAsset> asset = ParseKimrashiRelease(text, why);
+    const std::optional<KimrashiAsset> asset = ParseKimrashiRelease(text, why, minVersion);
     if (!asset) return {};
     std::string sig;
     if (!HttpGetText(asset->sigUrl, cancel, sig, why)) return {};

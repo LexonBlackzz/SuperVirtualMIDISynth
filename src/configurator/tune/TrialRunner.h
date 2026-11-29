@@ -34,7 +34,8 @@ void ApplyChosenSettings(ConfigValues& values, const TrialSettings& s);
 
 // Kimrashi's per-second JSON line: lagMs and nps set, the rest zero. Empty for
 // its final {"done":...} line and for anything that is not such a line.
-std::optional<TrialSample> ParseKimrashiLine(const std::string& line);
+// `songSeconds` (optional) receives the line's playback time.
+std::optional<TrialSample> ParseKimrashiLine(const std::string& line, double* songSeconds = nullptr);
 TrialSample SampleFromTelemetry(const SVMS_TelemetryV3& t);
 std::wstring KimrashiArguments(const std::wstring& midi, const std::wstring& synthDll, double loopSeconds,
                                uint32_t parentPid);

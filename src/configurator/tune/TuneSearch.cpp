@@ -17,7 +17,8 @@ constexpr uint32_t kAboveMax = kMaxVoices * 2u;   // "nothing failed yet" for th
 constexpr double kVoicePrecision = 1.05;          // stop when hi/lo is within 5%
 constexpr float kKeepImprovement = 0.97f;         // a factor change must cut p99 by 3%
 constexpr float kDriftLimit = 1.10f;              // re-run more than 10% worse = drift
-constexpr uint64_t kRampSteps[] = {1000000u, 2000000u, 4000000u, 8000000u, 12000000u, 16000000u, 20000000u};
+constexpr uint64_t kRampSteps[] = {250000u,  500000u,   1000000u,  2000000u, 4000000u,
+                                   8000000u, 12000000u, 16000000u, 20000000u};
 constexpr uint64_t kMaxStormNps = 20000000u;
 constexpr uint32_t kCapPercent = 85u;
 constexpr int kFactorCount = 5;   // threads, shards, affinity, gpu, buffer
@@ -67,8 +68,9 @@ uint32_t Bisect(uint32_t lo, uint32_t hi) {
 
 Verdict Judge(const std::vector<TrialSample>& samples, bool gpuRequested, const PassRules& rules) {
     if (samples.size() <= static_cast<size_t>(kWarmupSamples)) return Verdict::Invalid;
-    for (const TrialSample& s : samples)
-        if (s.soundfontLoaded == 0u) return Verdict::Invalid;
+    // The engine may say "no SoundFont" for a moment while it starts.
+    for (size_t i = kWarmupSamples; i < samples.size(); ++i)
+        if (samples[i].soundfontLoaded == 0u) return Verdict::Invalid;
     const TrialSample& first = samples[kWarmupSamples];
     const TrialSample& last = samples.back();
     for (size_t i = kWarmupSamples; i < samples.size(); ++i)
@@ -282,15 +284,23 @@ std::optional<TrialRequest> TuneSearch::Next() {
     return pending_;
 }
 
-void TuneSearch::Report(const TrialResult& r) {
+void TuneSearch::Report(const TrialResult& input) {
     pending_.reset();
     if (stage_ == Stage::Done) return;
+    TrialResult r = input;
     if (r.verdict == Verdict::Invalid) {
-        outcome_.invalid = true;
-        outcome_.notes.push_back(std::string("A trial (") + r.request.label +
-                                 ") could not run: check that the SoundFont loads and the player starts.");
-        Finish();
-        return;
+        // Before anything has run, it is the setup (SoundFont, player); stop.
+        // Later, only this candidate could not run: it counts as failed.
+        if (stage_ == Stage::Baseline || (stage_ == Stage::Hardware && !haveReference_)) {
+            outcome_.invalid = true;
+            outcome_.notes.push_back(std::string("A trial (") + r.request.label +
+                                     ") could not run: check that the SoundFont loads and the player starts.");
+            Finish();
+            return;
+        }
+        outcome_.notes.push_back(std::string("One trial (") + r.request.label +
+                                 ") could not run; it counts as failed.");
+        r.verdict = Verdict::Fail;
     }
     if (r.verdict == Verdict::GpuUnavailable)
         outcome_.notes.push_back(std::string("The GPU stage did not start (") +

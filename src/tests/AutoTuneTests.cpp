@@ -171,6 +171,12 @@ void JudgeInvalidWhenSoundFontMissing() {
     CHECK(Judge(samples, false, PassRules{}) == Verdict::Invalid);
 }
 
+void JudgeIgnoresSoundFontDuringWarmup() {
+    // The engine may report "no SoundFont" for a moment while it starts.
+    const auto samples = Run(20, [](int i, TrialSample& s) { if (i == 0) s.soundfontLoaded = 0u; });
+    CHECK(Judge(samples, false, PassRules{}) == Verdict::Pass);
+}
+
 void JudgeFlagsGpuUnavailable() {
     const auto samples = Run(20, [](int, TrialSample& s) { s.gpuMode = 1u; });
     CHECK(Judge(samples, true, PassRules{}) == Verdict::GpuUnavailable);
@@ -369,6 +375,45 @@ void SearchStopsWhenInvalid() {
     const int n = Drain(search, [](const TrialRequest&) { return Verdict::Invalid; }, Flat);
     CHECK(n == 1);
     CHECK(search.Outcome().invalid);
+}
+
+void SearchHarshBelowFirstStep() {
+    // Nothing fast holds: the ramp starts low and the storm follows the first step.
+    TunePrefs prefs{false, Accuracy::FewChunks, 4096u};
+    TuneSearch search(EightCore(), prefs, Current());
+    std::vector<TrialRequest> seen;
+    Drain(search,
+          [](const TrialRequest& r) {
+              return r.phase == Phase::Ramp || r.phase == Phase::Storm ? Verdict::Fail : Verdict::Pass;
+          },
+          Flat, &seen);
+    CHECK(search.Outcome().harshNps == 0u);
+    uint64_t firstRamp = 0, firstStorm = 0;
+    for (const TrialRequest& r : seen) {
+        if (r.phase == Phase::Ramp && !firstRamp) firstRamp = r.targetNps;
+        if (r.phase == Phase::Storm && !firstStorm) firstStorm = r.targetNps;
+    }
+    CHECK(firstRamp == 250000u);
+    CHECK(firstStorm == 500000u);
+}
+
+void SearchSkipsInvalidCandidate() {
+    // One candidate cannot run (CUDA here); the rest of the search goes on.
+    MachineInfo m = EightCore();
+    m.cudaDevices = {0u};
+    TunePrefs prefs{true, Accuracy::Exact, 4096u};
+    TuneSearch search(m, prefs, Current());
+    const int n = Drain(search,
+                        [](const TrialRequest& r) { return r.settings.gpuApi == 5u ? Verdict::Invalid : Verdict::Pass; },
+                        Flat);
+    const TuneOutcome& o = search.Outcome();
+    CHECK(n > 10);
+    CHECK(!o.invalid);
+    CHECK(o.decentVoices > 0u);
+    CHECK(o.best.gpuApi != 5u);
+    bool noted = false;
+    for (const std::string& note : o.notes) noted |= note.find("GPU rendering") != std::string::npos;
+    CHECK(noted);
 }
 
 void SearchUsesRerunWhenWorse() {
@@ -575,6 +620,10 @@ void ParseKimrashiLineFields() {
         CHECK(s->lagMs == 12.5);
         CHECK(s->nps == 64000u);
     }
+    double songSeconds = -1.0;
+    CHECK(ParseKimrashiLine(R"({"t":3.250,"nps":1,"skipped_nps":0,"lag_ms":0,"load":1,"voices":1,"late_per_s":0})",
+                            &songSeconds).has_value());
+    CHECK(songSeconds == 3.25);
     CHECK(!ParseKimrashiLine(R"({"done":true,"elapsed_s":6.0})").has_value());
     CHECK(!ParseKimrashiLine("loaded x.mid in 0.00 s").has_value());
     CHECK(!ParseKimrashiLine("").has_value());
@@ -635,6 +684,9 @@ int main() {
     SearchFindsVoiceLimit();
     SearchStopsWhenInvalid();
     SearchUsesRerunWhenWorse();
+    SearchSkipsInvalidCandidate();
+    SearchHarshBelowFirstStep();
+    JudgeIgnoresSoundFontDuringWarmup();
     StressMidiDeterministic();
     StressMidiNoteCount();
     StressMidiStormHasControllers();

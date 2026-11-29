@@ -30,7 +30,8 @@ constexpr bool kAudioRestart = true;
 constexpr NavPage H = NavPage::Home, S = NavPage::Sound, E = NavPage::Effects,
                   O = NavPage::Output, P = NavPage::Performance, M = NavPage::Midi,
                   R = NavPage::Render, RC = NavPage::Record, G = NavPage::Diagnostics,
-                  T = NavPage::Settings, X = NavPage::Experimental, ST = NavPage::Stage;
+                  T = NavPage::Settings, X = NavPage::Experimental, ST = NavPage::Stage,
+                  AT = NavPage::AutoTune;
 
 // Searchable rows are the prototype's IDX table (names, places and keywords
 // verbatim). Rows without a name cover the remaining settings so every
@@ -103,6 +104,9 @@ const SettingDef kSettings[] = {
     {"render", "Render a MIDI to WAV", R, "Tools", "offline renderer render export wav file", nullptr, nullptr, false, nullptr},
     {"record", "Record what you hear", RC, "Tools", "live recording record wav capture", nullptr, nullptr, false, nullptr},
     {"diag", "Diagnostics and system info", G, "Tools", "diagnostics bug report system", nullptr, nullptr, false, nullptr},
+#ifdef _WIN32
+    {"autotune", "Auto-tune performance", AT, "Tools", "auto tune autotune benchmark fastest settings voices find test", nullptr, nullptr, false, nullptr},
+#endif
     {"theme", "Theme (Modern / Rack), accent colour", T, "Settings", "theme colour color custom rack dark", nullptr, nullptr, false, nullptr},
     {"motion", "Motion (animations)", T, "Settings", "animation animations motion calm bouncy springs reduce", nullptr, nullptr, false, nullptr},
     {"uiscale", "UI size (scaling)", T, "Settings", "size scale scaling zoom bigger larger text dpi small", nullptr, nullptr, false, nullptr},

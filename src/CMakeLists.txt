@@ -1250,6 +1250,12 @@ if(NOT SVMS_XP_COMPAT)
         render/StageTracerVulkan.cpp
         render/StageHrtfData.cpp
         configurator/PageDiagnostics.cpp
+        configurator/PageAutoTune.cpp
+        configurator/tune/AutoTuneSession.cpp
+        configurator/tune/KimrashiFetch.cpp
+        configurator/tune/TrialRunner.cpp
+        configurator/tune/TuneSearch.cpp
+        configurator/tune/StressMidi.cpp
         configurator/PageSettings.cpp
         configurator/Tour.cpp
     )

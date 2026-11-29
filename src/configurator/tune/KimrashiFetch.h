@@ -43,7 +43,8 @@ std::array<uint8_t, 32> Sha256(const uint8_t* data, size_t size);
 
 // Downloads the latest release into <runDir>\kimrashi.exe and checks it. Returns
 // the exe path, or empty with `why` set (nothing is left behind on failure).
-std::wstring FetchKimrashi(const std::wstring& runDir, const std::atomic<bool>& cancel, std::string* why);
+std::wstring FetchKimrashi(const std::wstring& runDir, const std::atomic<bool>& cancel, std::string* why,
+                           const Version& minVersion = kKimrashiMinVersion);
 
 // %LOCALAPPDATA%\SuperVirtualMIDISynth\autotune
 std::wstring AutoTuneRoot();

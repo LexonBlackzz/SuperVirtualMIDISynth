@@ -24,7 +24,8 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kSampleEvery = std::chrono::milliseconds(250);
 constexpr auto kFirstLineTimeout = std::chrono::seconds(90);   // SoundFont load + player start
 constexpr auto kLinkTimeout = std::chrono::seconds(20);
-constexpr auto kSilenceTimeout = std::chrono::seconds(5);
+constexpr auto kSilenceTimeout = std::chrono::seconds(10);
+constexpr double kPlayingAfter = 0.5;   // song seconds
 constexpr double kLoopMargin = 60.0;   // Kimrashi plays on past the trial; we stop it
 constexpr wchar_t kConfigVariable[] = L"SVMS_TEST_LOCAL_CONFIG_PATH";
 
@@ -95,11 +96,14 @@ struct LineReader {
                 while ((nl = pending.find('\n')) != std::string::npos) {
                     const std::string line = pending.substr(0, nl);
                     pending.erase(0, nl + 1);
-                    if (auto s = ParseKimrashiLine(line)) {
+                    double t = 0.0;
+                    if (auto s = ParseKimrashiLine(line, &t)) {
                         std::lock_guard<std::mutex> lock(mutex);
                         latest = s;
                         lastLine = Clock::now();
-                        sawLine = true;
+                        // The first line (t = 0) comes before the synth has
+                        // finished starting; playing means time has moved.
+                        if (t > kPlayingAfter) sawLine = true;
                     }
                 }
             }
@@ -118,10 +122,11 @@ void ApplyChosenSettings(ConfigValues& values, const TrialSettings& s) {
     ApplyPerformance(values, s);
 }
 
-std::optional<TrialSample> ParseKimrashiLine(const std::string& line) {
+std::optional<TrialSample> ParseKimrashiLine(const std::string& line, double* songSeconds) {
     if (line.empty() || line[0] != '{') return std::nullopt;
     const nlohmann::json j = nlohmann::json::parse(line, nullptr, false);
     if (j.is_discarded() || !j.is_object() || !j.contains("t") || !j.contains("lag_ms")) return std::nullopt;
+    if (songSeconds) *songSeconds = j.value("t", 0.0);
     TrialSample s;
     s.lagMs = j.value("lag_ms", 0.0);
     s.nps = j.value("nps", uint64_t{0});
