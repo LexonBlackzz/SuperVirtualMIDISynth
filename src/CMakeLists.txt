@@ -22,6 +22,13 @@ target_include_directories(svms_midi_codecs PUBLIC "${SVMS_THIRD_PARTY_DIR}")
 set_target_properties(svms_midi_codecs PROPERTIES POSITION_INDEPENDENT_CODE ON)
 link_libraries(svms_midi_codecs)
 
+# Ed25519 signature checks for the auto-tune player download (configurator and
+# its tests only; third_party/monocypher/VERSION.txt).
+add_library(svms_monocypher STATIC
+    "${SVMS_THIRD_PARTY_DIR}/monocypher/monocypher.c"
+    "${SVMS_THIRD_PARTY_DIR}/monocypher/monocypher-ed25519.c")
+target_include_directories(svms_monocypher PUBLIC "${SVMS_THIRD_PARTY_DIR}/monocypher")
+
 option(SVMS_XP_COMPAT "Build the 32-bit Windows XP DirectSound variant" OFF)
 option(SVMS_CUDA "Embed the CUDA kernels of the GPU render stage (needs nvcc; point CUDA_PATH at the toolkit)" ON)
 option(SVMS_VULKAN "Embed the SPIR-V kernels of the GPU render stage (needs the Vulkan SDK: headers and glslc)" ON)
@@ -1260,7 +1267,7 @@ if(NOT SVMS_XP_COMPAT)
     )
     target_compile_definitions(svms_v3_configurator PRIVATE
         NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
-    target_link_libraries(svms_v3_configurator PRIVATE
+    target_link_libraries(svms_v3_configurator PRIVATE svms_monocypher bcrypt
         d3d11 dxgi d3dcompiler dwmapi user32 gdi32 shell32 ole32 uuid comdlg32 winhttp
         mfplat mfreadwrite mfuuid shlwapi)
     if(SVMS_WITH_ASIO_DEF)
