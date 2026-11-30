@@ -214,6 +214,26 @@ int main() {
                 parity, energy, msPerEvent, msBatched);
     if (energy < 1e-3 || parity > 2e-5) { std::puts("FAIL: batched block diverges from the per-event loop"); ++failures; }
 
+    // 2. A zero op budget cuts the block at every bend/mix CC: the batched
+    //    renderer's events are split (rebased in place) and must render as
+    //    the unsplit block does.
+    {
+        RealtimeBlockRenderer whole, cut;
+        double splitEnergy = 0.0, msWhole = 0.0, msCut = 0.0;
+        const double split = Compare(
+            sf2, false,
+            [&](StandaloneSynth& s, const std::vector<RealtimeEvent>& e, float* l, float* r, uint64_t start) {
+                whole.Render(s, e.data(), e.size(), l, r, kFrames, start);
+            },
+            [&](StandaloneSynth& s, const std::vector<RealtimeEvent>& e, float* l, float* r, uint64_t start) {
+                s.SetRowOpBudgetForTest(0u);
+                cut.Render(s, e.data(), e.size(), l, r, kFrames, start);
+            },
+            splitEnergy, msWhole, msCut);
+        std::printf("unsplit vs op-budget-split blocks: max diff %.3g (energy %.3g)\n", split, splitEnergy);
+        if (splitEnergy < 1e-3 || split > 2e-5) { std::puts("FAIL: split blocks diverge from unsplit ones"); ++failures; }
+    }
+
 
     std::puts(failures ? "FAILED" : "realtime block tests passed");
     return failures ? 1 : 0;

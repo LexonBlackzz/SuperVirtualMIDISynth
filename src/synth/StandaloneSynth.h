@@ -714,16 +714,39 @@ public:
                                  absoluteFrame);
             return;
         }
+        RenderEventsFull(events, nullptr, eventCount, left, right, frameCount, absoluteFrame);
+    }
+    // As RenderWithEvents, for events the caller no longer needs: they are
+    // merged and split in place, so a burst block is not copied again.
+    void RenderWithOwnedEvents(RenderEvent* events, uint32_t eventCount,
+                               float* left, float* right, uint32_t frameCount,
+                               uint64_t absoluteFrame) {
+        if (uniformHalf_) {
+            RenderWithEventsHalf(events, eventCount, left, right, frameCount,
+                                 absoluteFrame);
+            return;
+        }
+        RenderEventsFull(events, events, eventCount, left, right, frameCount, absoluteFrame);
+    }
+
+private:
+    // `writable` is null or `events`, which may then be changed.
+    void RenderEventsFull(const RenderEvent* events, RenderEvent* writable, uint32_t eventCount,
+                          float* left, float* right, uint32_t frameCount,
+                          uint64_t absoluteFrame) {
         std::fill(left, left + frameCount, 0.0f);
         std::fill(right, right + frameCount, 0.0f);
         if (noteMerge_ && eventCount > 1u) {
-            ClearEventBuffer(mergeScratch_);   // a burst block does not keep its size
-            mergeScratch_.assign(events, events + eventCount);
+            if (writable == nullptr) {
+                ClearEventBuffer(mergeScratch_);   // a burst block does not keep its size
+                mergeScratch_.assign(events, events + eventCount);
+                writable = mergeScratch_.data();
+            }
             uint64_t folded = 0u;
             eventCount = noteMerger_.MergeEvents(
-                mergeScratch_.data(), eventCount, noteMergeHoist_, folded);
+                writable, eventCount, noteMergeHoist_, folded);
             mergedNoteOns_ += folded;
-            events = mergeScratch_.data();
+            events = writable;
         }
         if (busOn_) {
             const auto busT0 = std::chrono::steady_clock::now();
@@ -734,11 +757,13 @@ public:
 #if defined(_MSC_VER)
         const uint64_t renderBegin = __rdtsc();
 #endif
+        renderer_.LendEvents(writable);
         renderer_.RenderBlock(
                 voices_, channels_, sampleData_.data(),
                 hilbertData_.empty() ? nullptr : hilbertData_.data(),
                               sampleFrames_, left, right, frameCount, cfg_,
                               events, eventCount, false, absoluteFrame);
+        renderer_.LendEvents(nullptr);
 #if defined(_MSC_VER)
         renderCycles_ += __rdtsc() - renderBegin;
 #endif
@@ -748,6 +773,8 @@ public:
         }
         if (!rawMix_) PostProcess(left, right, frameCount);
     }
+
+public:
 
     // Uniform half-rate: half-rate sample k stands for output frame 2k.  A span
     // of output frames [s, e) renders the half samples with 2k inside it, so
@@ -797,22 +824,21 @@ public:
         if (half != 0u) {
             float* const bodyL = halfBlock_[0].data() + kHist;
             float* const bodyR = halfBlock_[1].data() + kHist;
-            const RenderEvent* run = halfEvents_.data();
+            RenderEvent* run = halfEvents_.data();   // this span's own copy: merged and split in place
             uint32_t runCount = static_cast<uint32_t>(halfEvents_.size());
             if (noteMerge_ && runCount > 1u) {
-                ClearEventBuffer(mergeScratch_);   // a burst block does not keep its size
-                mergeScratch_.assign(run, run + runCount);
                 uint64_t folded = 0u;
                 runCount = noteMerger_.MergeEvents(
-                    mergeScratch_.data(), runCount, noteMergeHoist_, folded);
+                    run, runCount, noteMergeHoist_, folded);
                 mergedNoteOns_ += folded;
-                run = mergeScratch_.data();
             }
+            renderer_.LendEvents(run);
             renderer_.RenderBlock(
                 voices_, channels_, sampleData_.data(),
                 hilbertData_.empty() ? nullptr : hilbertData_.data(),
                 sampleFrames_, bodyL, bodyR, half, cfg_, run, runCount, false,
                 k0);
+            renderer_.LendEvents(nullptr);
             halfrate::UpsampleAdd(halfBlock_[0].data(), halfBlock_[1].data(),
                                   halfOut_[0].data(), halfOut_[1].data(),
                                   half * 2u, halfAcc_[0].data(),

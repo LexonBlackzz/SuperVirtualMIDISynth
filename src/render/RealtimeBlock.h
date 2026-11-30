@@ -31,28 +31,50 @@ public:
     void Render(StandaloneSynth& synth, const RealtimeEvent* events,
                 size_t eventCount, float* left, float* right, uint32_t frames,
                 uint64_t outputFrame) {
-        cursor_ = 0u;
+        Prepare(events, eventCount, outputFrame);
+        Play(synth, left, right, frames, outputFrame);
+    }
+    // Render in two steps: Prepare converts the events, after which the caller
+    // may free them, and Play renders the block.
+    void Prepare(const RealtimeEvent* events, size_t eventCount, uint64_t outputFrame) {
         ClearEventBuffer(batch_);
+        barriers_.clear();
+        batch_.reserve(eventCount);
+        uint32_t cursor = 0u;   // where Play's cursor_ will be: the last barrier's frame
         for (size_t i = 0u; i < eventCount; ++i) {
             const RealtimeEvent& due = events[i];
             // Never place an event before frames already committed.
-            const uint64_t writable = outputFrame + cursor_;
+            const uint64_t writable = outputFrame + cursor;
             const uint64_t target = (std::max)(due.targetFrame, writable);
             const uint32_t at = static_cast<uint32_t>(target - outputFrame);
             RenderEvent ev{};
             if (!due.reset && Convert(due, ev)) {
-                ev.frameOffset = at - cursor_;
+                ev.frameOffset = at - cursor;
                 batch_.push_back(ev);
                 continue;
             }
-            Flush(synth, left, right, at, outputFrame);
-            if (due.reset) synth.ResetAll(target);
-            else synth.Dispatch(due.message, target);
+            barriers_.push_back({batch_.size(), target, at, due.message, due.reset});
+            cursor = at;
         }
-        Flush(synth, left, right, frames, outputFrame);
+    }
+    void Play(StandaloneSynth& synth, float* left, float* right, uint32_t frames,
+              uint64_t outputFrame) {
+        cursor_ = 0u;
+        size_t from = 0u;
+        for (const Barrier& b : barriers_) {
+            Flush(synth, left, right, b.at, outputFrame, from, b.batchEnd);
+            from = b.batchEnd;
+            if (b.reset) synth.ResetAll(b.target);
+            else synth.Dispatch(b.message, b.target);
+        }
+        Flush(synth, left, right, frames, outputFrame, from, batch_.size());
+        ClearEventBuffer(batch_);
     }
 
 private:
+    // An event Play dispatches between two flushes, after the batch events before batchEnd.
+    struct Barrier { size_t batchEnd; uint64_t target; uint32_t at; uint32_t message; bool reset; };
+
     static bool Convert(const RealtimeEvent& due, RenderEvent& ev) {
         const uint32_t message = due.message;
         const uint8_t status = static_cast<uint8_t>(message & 0xffu);
@@ -82,28 +104,29 @@ private:
         return true;
     }
 
-    // Renders [cursor_, upTo) with the collected events. Events landing on the
+    // Renders [cursor_, upTo) with batch_[from, end). Events landing on the
     // sub-block's end belong to the next stretch: they apply right after it.
     void Flush(StandaloneSynth& synth, float* left, float* right,
-               uint32_t upTo, uint64_t outputFrame) {
+               uint32_t upTo, uint64_t outputFrame, size_t from, size_t end) {
         const uint32_t span = upTo - cursor_;
-        size_t inBlock = batch_.size();
-        while (inBlock && batch_[inBlock - 1u].frameOffset >= span) --inBlock;
+        size_t inBlock = end;
+        while (inBlock > from && batch_[inBlock - 1u].frameOffset >= span) --inBlock;
         if (span != 0u) {
-            synth.RenderWithEvents(batch_.data(), static_cast<uint32_t>(inBlock),
-                                   left + cursor_, right + cursor_, span,
-                                   outputFrame + cursor_);
+            // The events are consumed here: merged and split in place.
+            synth.RenderWithOwnedEvents(batch_.data() + from, static_cast<uint32_t>(inBlock - from),
+                                        left + cursor_, right + cursor_, span,
+                                        outputFrame + cursor_);
         }
-        if (inBlock != batch_.size()) {
+        if (inBlock != end) {
             synth.SetCursor(outputFrame + upTo);
-            for (size_t i = inBlock; i < batch_.size(); ++i)
+            for (size_t i = inBlock; i < end; ++i)
                 synth.ApplyRenderEvent(batch_[i]);
         }
-        ClearEventBuffer(batch_);
         cursor_ = upTo;
     }
 
     std::vector<RenderEvent> batch_;
+    std::vector<Barrier> barriers_;
     uint32_t cursor_ = 0u;
 };
 

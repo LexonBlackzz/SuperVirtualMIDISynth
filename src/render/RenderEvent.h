@@ -82,6 +82,12 @@ void ClearEventBuffer(std::vector<T>& v) {
     if (v.capacity() > (size_t(1) << 20) && v.capacity() / 4u > v.size()) std::vector<T>().swap(v);
     else v.clear();
 }
+// For a buffer whose events were just handed on: clears it, and frees storage over a million events.
+template <class T>
+void ReleaseEventBuffer(std::vector<T>& v) {
+    v.clear();
+    ClearEventBuffer(v);
+}
 
 using EventDispatcher = void(*)(const RenderEvent& event, uint32_t blockCursor,
                                  void* userData);

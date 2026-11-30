@@ -803,6 +803,8 @@ public:
     virtual void Stage(const RealtimeEvent* events, size_t count, const RealtimeEvent* ahead, size_t aheadCount) {
         stagedEvents_ = events; stagedCount_ = count; stagedAhead_ = ahead; stagedAheadCount_ = aheadCount;
     }
+    // Whether Stage copies what it is given (the caller may then free it at once).
+    virtual bool StageCopies() const { return false; }
     virtual void Start(float* left, float* right, uint32_t frames, uint64_t frame) {
         if (stagedAhead_ || stagedAheadCount_) SetBusLookahead(stagedAhead_, stagedAheadCount_);
         RenderEvents(stagedEvents_, stagedCount_, left, right, frames, frame);
@@ -886,6 +888,18 @@ public:
         ahead_ = nullptr;
         aheadCount_ = 0;
         return true;
+    }
+    // RenderEvents for events the caller hands over: they are freed once converted, so a burst block is not
+    // held twice while it renders.
+    void RenderOwnedEvents(std::vector<RealtimeEvent>& events, float* left, float* right, uint32_t frames,
+                           uint64_t frame) {
+        synth_.SetBusLookahead(ahead_, aheadCount_);
+        block_.Prepare(events.data(), events.size(), frame);
+        ReleaseEventBuffer(events);
+        block_.Play(synth_, left, right, frames, frame);
+        synth_.SetBusLookahead(nullptr, 0);
+        ahead_ = nullptr;
+        aheadCount_ = 0;
     }
     uint32_t EnableBusLookahead() override { return synth_.EnableBusLookahead(); }
     uint32_t OutputDelay() const override { return synth_.OutputDelay(); }
@@ -1008,17 +1022,27 @@ public:
     void Stage(const RealtimeEvent* events, size_t count, const RealtimeEvent* ahead, size_t aheadCount) override {
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t n = static_cast<uint32_t>(shards_.size());
+        // The shard an event goes to; n means every shard.
+        const auto shardOf = [&](const RealtimeEvent& e) -> uint32_t {
+            const uint8_t status = static_cast<uint8_t>(e.message);
+            const uint8_t type = status & 0xf0u;
+            if (e.reset || (type != 0x80u && type != 0x90u) || IsInternalEngineMessage(e.message)) return n;
+            return ShardFor(status & 0x0fu, (e.message >> 8u) & 0x7fu, n, busKeys_);
+        };
         const auto split = [&](const RealtimeEvent* from, size_t c, std::vector<std::vector<RealtimeEvent>>& to) {
-            for (auto& v : to) ClearEventBuffer(v);
+            // Counted first, so a burst block lands in exact allocations instead of growing in steps.
+            std::vector<size_t>& sizes = shardSizes_;
+            sizes.assign(n + 1u, 0u);
+            for (size_t i = 0; i < c; ++i) ++sizes[shardOf(from[i])];
+            for (uint32_t s = 0; s < n; ++s) {
+                ClearEventBuffer(to[s]);
+                to[s].reserve(sizes[s] + sizes[n]);
+            }
             for (size_t i = 0; i < c; ++i) {
                 const RealtimeEvent& e = from[i];
-                const uint8_t status = static_cast<uint8_t>(e.message);
-                const uint8_t type = status & 0xf0u;
-                if (e.reset || (type != 0x80u && type != 0x90u) || IsInternalEngineMessage(e.message)) {
-                    for (auto& v : to) v.push_back(e);
-                } else {
-                    to[ShardFor(status & 0x0fu, (e.message >> 8u) & 0x7fu, n, busKeys_)].push_back(e);
-                }
+                const uint32_t s = shardOf(e);
+                if (s == n) for (auto& v : to) v.push_back(e);
+                else to[s].push_back(e);
             }
         };
         split(events, count, mine_[staged_]);
@@ -1026,6 +1050,7 @@ public:
         aheadSet_[staged_] = aheadCount != 0;
         stageNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
+    bool StageCopies() const override { return true; }
     void Start(float* left, float* right, uint32_t frames, uint64_t frame) override {
         Wait();
         job_ = {staged_, frames, frame};
@@ -1094,12 +1119,11 @@ private:
         float* l = index == 0 ? outL_ : planeL_[index].data();
         float* r = index == 0 ? outR_ : planeR_[index].data();
         const auto t1 = std::chrono::steady_clock::now();
-        shards_[index]->RenderEvents(mine.data(), mine.size(), l, r,
-                                     job_.frames, job_.frame);
+        keptEvents_[index] += mine.size();
+        shards_[index]->RenderOwnedEvents(mine, l, r, job_.frames, job_.frame);   // frees `mine` once converted
         const auto t2 = std::chrono::steady_clock::now();
         filterNs_[index] += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
         renderNs_[index] += std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
-        keptEvents_[index] += mine.size();
     }
     void WorkerLoop(uint32_t index) {
         uint64_t seen = 0;
@@ -1125,6 +1149,7 @@ private:
     std::vector<std::unique_ptr<LegacyOfflineSession>> shards_;
     // Per buffer (the running block's and the one being staged): each shard's events and part of the bus lookahead.
     std::vector<std::vector<RealtimeEvent>> mine_[2], ahead_s_[2];
+    std::vector<size_t> shardSizes_;
     bool aheadSet_[2] = {false, false};
     int staged_ = 0;
     bool inFlight_ = false;
@@ -2008,6 +2033,7 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
             }
             synth->Stage(block.data(), block.size(), lookahead != 0u ? fresh.data() : nullptr,
                          lookahead != 0u ? fresh.size() : 0u);
+            if (synth->StageCopies()) { ReleaseEventBuffer(block); ReleaseEventBuffer(fresh); }
             if (flight >= 0) finish();
             if (!ioOk || pollCancel()) break;
             dspStart = std::chrono::steady_clock::now();

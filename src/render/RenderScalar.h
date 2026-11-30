@@ -514,6 +514,10 @@ public:
                      float* const* channelBusLeft = nullptr,
                      float* const* channelBusRight = nullptr);
 
+    // The next RenderBlock calls may change these events (nullptr: none): a
+    // block split then rebases them in place, which saves a copy of a burst.
+    void LendEvents(RenderEvent* events) { lentEvents_ = events; }
+
 private:
     // Renders one barrier-free stretch of a block (everything RenderBlock did
     // before barrier splitting). Events are relative to this stretch.
@@ -579,6 +583,9 @@ private:
         }
     }
     std::vector<RenderEvent> splitEvents_;
+    // Events the caller lets RenderBlock change (LendEvents): a split rebases
+    // them in place instead of copying them into splitEvents_.
+    RenderEvent* lentEvents_ = nullptr;
     std::atomic<uint32_t> bulkAdmissionPercent_{0u};
     bool bendFusion_ = true;
     // Lean path: voices with nothing happening this block render in a pass

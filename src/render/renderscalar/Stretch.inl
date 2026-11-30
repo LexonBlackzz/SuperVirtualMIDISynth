@@ -169,12 +169,27 @@ inline void RenderScalar::RenderBlock(VoiceManager& voices, const ChannelCache& 
     uint32_t paths = 0u;
     uint32_t cursor = 0u;       // next unconsumed event
     uint32_t frameBase = 0u;    // first frame not yet rendered
+    // Events this renderer may change: a stretch rebases them in place (they
+    // are consumed, nothing reads them again) instead of copying them.
+    RenderEvent* const writable =
+        events == lentEvents_ ? lentEvents_
+        : !admittedEvents_.empty() && events == admittedEvents_.data() ? admittedEvents_.data()
+        : nullptr;
     const auto renderStretch = [&](uint32_t frameEnd, uint32_t eventEnd) {
         if (frameEnd <= frameBase) return;
-        splitEvents_.clear();
-        for (uint32_t i = cursor; i < eventEnd; ++i) {
-            splitEvents_.push_back(events[i]);
-            splitEvents_.back().frameOffset -= frameBase;
+        const RenderEvent* stretchEvents;
+        if (writable != nullptr) {
+            for (uint32_t i = cursor; i < eventEnd; ++i)
+                writable[i].frameOffset -= frameBase;
+            stretchEvents = writable + cursor;
+        } else {
+            ClearEventBuffer(splitEvents_);   // a burst block does not keep its size
+            splitEvents_.reserve(eventEnd - cursor);
+            for (uint32_t i = cursor; i < eventEnd; ++i) {
+                splitEvents_.push_back(events[i]);
+                splitEvents_.back().frameOffset -= frameBase;
+            }
+            stretchEvents = splitEvents_.data();
         }
         float* const* busL = nullptr;
         float* const* busR = nullptr;
@@ -189,8 +204,7 @@ inline void RenderScalar::RenderBlock(VoiceManager& voices, const ChannelCache& 
         RenderBlockStretch(voices, channels, sampleData, hilbertData,
                            sampleDataFrames, outputLeft + frameBase,
                            outputRight + frameBase, frameEnd - frameBase,
-                           splitEvents_.data(),
-                           static_cast<uint32_t>(splitEvents_.size()),
+                           stretchEvents, eventEnd - cursor,
                            correctnessMode, blockStartFrame + frameBase,
                            busL, busR);
         paths |= lastRenderPaths_;
