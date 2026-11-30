@@ -98,6 +98,7 @@ struct Options {
     uint32_t oversample = 1u;          // --oversample: sample-store oversampling (1 = off)
     uint32_t shards = 1u;              // --shards: key-sharded parallel planning
     uint32_t maxSeconds = 0u;          // --max-seconds: stop the MIDI after N s (0 = all)
+    uint32_t fromSeconds = 0u;         // --from: start at this point of the MIDI (s)
     bool canonicalSynth = false;
     std::wstring cancelEvent;
     std::vector<uint32_t> stemTracks;  // --tracks: keep notes of these tracks only
@@ -366,6 +367,8 @@ void Usage() {
            L"  --oversample N        Experimental: upsample every sample Nx (2/4/8) with a 16-point sinc at load\n"
            L"  --shards N            Key-sharded render: N synth cores plan in parallel (voices split between them)\n"
            L"  --max-seconds N       Render only the first N seconds of the MIDI (then the release tail)\n"
+           L"  --from T              Start at T (seconds or m:ss): earlier notes are skipped, earlier\n"
+           L"                        controllers, programs and bends apply at the start; --max-seconds counts from T\n"
            L"  --scan-only           Validate/count without loading an instrument or rendering\n"
            L"  --quiet               Disable once-per-second telemetry\n"
            L"  --machine-progress    Emit tab-separated progress records\n", stderr);
@@ -401,6 +404,16 @@ bool ParseOptions(int argc, wchar_t** argv, Options& o) {
         else if (arg == L"--oversample") { const auto p=value(); if (!p || !ParseU32(p,1,8,o.oversample)) return false; }
         else if (arg == L"--shards") { const auto p=value(); if (!p || !ParseU32(p,1,64,o.shards)) return false; }
         else if (arg == L"--max-seconds") { const auto p=value(); if (!p || !ParseU32(p,1,86400,o.maxSeconds)) return false; }
+        else if (arg == L"--from") {
+            const auto p=value(); if (!p) return false;
+            const wchar_t* colon = std::wcschr(p, L':');
+            uint32_t minutes = 0u, seconds = 0u;
+            if (colon) {
+                const std::wstring m(p, colon);
+                if (!ParseU32(m.c_str(),0,1440,minutes) || !ParseU32(colon + 1,0,59,seconds)) return false;
+            } else if (!ParseU32(p,0,86400,seconds)) return false;
+            o.fromSeconds = minutes * 60u + seconds;
+        }
         else if (arg == L"--stems") {
             const auto p=value(); if (!p) return false;
             o.stems = p;
@@ -1253,13 +1266,23 @@ struct ProducerContext {
     std::atomic<bool>* done;
     std::atomic<uint64_t>* decoded;
     std::string* error;
+    uint64_t startFrame = 0;   // --from: events move back by this much
 };
 
 // Decoder callback: pushes one event into the ring and counts it.  Returns
-// false when the render was cancelled.
+// false when the render was cancelled.  With --from, notes before the start
+// are dropped and every other earlier event lands on frame 0 in its order.
 bool RingSink(const PackedMidiEvent& e, void* p) {
     auto& c = *static_cast<ProducerContext*>(p);
-    if (!c.ring->Push(e, *c.cancel)) return false;
+    PackedMidiEvent moved = e;
+    if (e.outputFrame < c.startFrame) {
+        const uint32_t type = e.message & 0xf0u;
+        if (type == 0x80u || type == 0x90u) return true;
+        moved.outputFrame = 0;
+    } else {
+        moved.outputFrame -= c.startFrame;
+    }
+    if (!c.ring->Push(moved, *c.cancel)) return false;
     c.decoded->fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -1544,6 +1567,10 @@ int RendererMain(int argc, wchar_t** argv) {
         Usage();
         return 2;
     }
+    if (o.noteTable && o.fromSeconds) {
+        fputws(L"--from does not work with the note-table renderers (--note-table, --bassmidi-mode)\n", stderr);
+        return 2;
+    }
     if (o.noteTable) return o.streamNoteTable ? RunNoteTableStream(o, engineConfig) : RunNoteTable(o, engineConfig);
     if (!o.stems.empty() && !o.scanOnly) return RunStems(o, engineConfig);
     return RenderOne(o, engineConfig);
@@ -1662,8 +1689,11 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
     std::atomic<uint64_t> decoded{0};
     std::atomic<uint64_t> bytesDone{0}, bytesTotal{0};
     std::string producerError;
+    const uint64_t startFrame = uint64_t(o.fromSeconds) * o.sampleRate;
     ProducerContext context{
-        &ring, &midi, o.sampleRate, &cancel, &done, &decoded, &producerError};
+        &ring, &midi, o.sampleRate, &cancel, &done, &decoded, &producerError, startFrame};
+    // The MIDI's length from the start point on (info is exact once `done` is published).
+    const auto midiFrames = [&](uint64_t total) { return total > startFrame ? total - startFrame : 0u; };
     ParallelMidiDecoder parallelDecoder;
     parallelDecoder.keepNoteTracks = o.stemTracks;
     std::thread producer([&] {
@@ -1714,8 +1744,8 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
                                static_cast<double>(bt))
             : 0.0;
         const double totalSeconds = known
-            ? static_cast<double>(info.totalFrames) / o.sampleRate
-            : (expectedFrames ? static_cast<double>(expectedFrames) / o.sampleRate
+            ? static_cast<double>(midiFrames(info.totalFrames)) / o.sampleRate
+            : (expectedFrames ? static_cast<double>(midiFrames(expectedFrames)) / o.sampleRate
                : (byteFraction > 0.01 ? renderedSeconds / byteFraction : 0.0));
         const double speed = elapsed > 0.0 ? renderedSeconds / elapsed : 0.0;
         const double remaining = totalSeconds > renderedSeconds
@@ -1744,7 +1774,8 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
                 ? static_cast<double>(renderNs - lastRenderNs) /
                       1000000.0 / audioDelta
                 : 0.0;
-            fwprintf(stderr,L"\r%s / %s  %6.2f%% | voices %u free %u peak %u steals %u | events %llu/%llu | %.2fx | DSP %.1f ms/audio-s | ETA %s   ",FormatTime(renderedSeconds).c_str(),FormatTime(totalSeconds).c_str(),fraction*100.0,synth->Active(),synth->Free(),peakVoices,synth->Steals(),events,known?info.eventCount:events,recent,dspMsPerAudioSecond,FormatTime(eta).c_str());
+            // Song time (with --from the render starts part-way in).
+            fwprintf(stderr,L"\r%s / %s  %6.2f%% | voices %u free %u peak %u steals %u | events %llu/%llu | %.2fx | DSP %.1f ms/audio-s | ETA %s   ",FormatTime(renderedSeconds + o.fromSeconds).c_str(),FormatTime(totalSeconds + o.fromSeconds).c_str(),fraction*100.0,synth->Active(),synth->Free(),peakVoices,synth->Steals(),events,known?info.eventCount:events,recent,dspMsPerAudioSecond,FormatTime(eta).c_str());
             if (std::getenv("SVMS_OFFLINE_PROFILE")) {
                 uint64_t k[3]; synth->CollapseCounts(k);
                 fwprintf(stderr, L"\n[collapse] coalesced %llu re-excited %llu merged %llu",
@@ -1831,7 +1862,10 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
                          synth->RenderEvents(nullptr, 0, nullptr, nullptr, 0, 0);
     const uint64_t maxFrames = o.maxSeconds
         ? uint64_t(o.maxSeconds) * o.sampleRate : ~0ull;
-    const bool truncated = o.maxSeconds && maxFrames < info.totalFrames;
+    // The decoder is still running here, so info.totalFrames may be 0; the
+    // length measured before decoding is known already.
+    const bool truncated = o.maxSeconds &&
+        maxFrames < midiFrames((std::max)(info.totalFrames, expectedFrames));
     PackedMidiEvent event{};
     if (batched) {
         const uint32_t jitterFrames = [] {
@@ -1933,9 +1967,9 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
             if (exhausted) {
                 // Decoder finished: the total is now exact. Events sitting
                 // exactly on the final frame fall outside the last block.
-                if (readFrame >= info.totalFrames) break;
+                if (readFrame >= midiFrames(info.totalFrames)) break;
                 n = static_cast<uint32_t>(
-                    (std::min<uint64_t>)(n, info.totalFrames - readFrame));
+                    (std::min<uint64_t>)(n, midiFrames(info.totalFrames) - readFrame));
                 while (!block.empty() && block.back().targetFrame >= readFrame + n)
                     block.pop_back();
             }
@@ -1987,7 +2021,7 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
     }
 
     if (ioOk && !pollCancel()) {
-        if (!truncated) renderTo(info.totalFrames);
+        if (!truncated) renderTo(midiFrames(info.totalFrames));
         if (!pollCancel()) {
             activeAtMidiEnd = synth->Active();
             synth->ReleaseAll();
@@ -2002,8 +2036,8 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
                 renderTo((std::min<uint64_t>)(
                     tailEnd, frame + o.blockFrames));
             }
-            tailFrames = frame > info.totalFrames
-                ? frame - info.totalFrames : 0u;
+            tailFrames = frame > midiFrames(info.totalFrames)
+                ? frame - midiFrames(info.totalFrames) : 0u;
             // A delayed output's last frames (OutputDelay).
             if (const uint32_t late = synth->OutputDelay()) renderTo(frame + late);
         }
