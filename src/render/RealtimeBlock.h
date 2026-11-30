@@ -32,7 +32,7 @@ public:
                 size_t eventCount, float* left, float* right, uint32_t frames,
                 uint64_t outputFrame) {
         cursor_ = 0u;
-        batch_.clear();
+        ClearEventBuffer(batch_);
         for (size_t i = 0u; i < eventCount; ++i) {
             const RealtimeEvent& due = events[i];
             // Never place an event before frames already committed.
@@ -78,6 +78,7 @@ private:
             (message >> 8u) & (((status & 0xe0u) == 0x80u) ? 0xffu : 0x7fu));
         ev.data2 = static_cast<uint8_t>((message >> 16u) & 0x7fu);
         ev.ingressSequence = static_cast<uint32_t>(due.sequence);
+        if (type == RenderEventType::NoteOn && due.count > 1u) ev.count = due.count;   // folded by the reader
         return true;
     }
 
@@ -98,7 +99,7 @@ private:
             for (size_t i = inBlock; i < batch_.size(); ++i)
                 synth.ApplyRenderEvent(batch_[i]);
         }
-        batch_.clear();
+        ClearEventBuffer(batch_);
         cursor_ = upTo;
     }
 

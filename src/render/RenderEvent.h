@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace svms {
 
@@ -67,7 +69,19 @@ struct RealtimeEvent {
     uint64_t sequence = 0u;      // ingress order (ties and note/control fences)
     uint32_t message = 0u;       // packed MIDI (ignored for resets)
     bool reset = false;
+    uint8_t count = 1u;          // a note-on standing for this many identical ones (NoteMerger::FoldRealtime)
 };
+static_assert(sizeof(RealtimeEvent) == 24u, "the count rides in the padding");
+
+// A burst block can grow an event buffer to gigabytes, and keeping that
+// capacity holds the memory for the rest of the run. Clears `v`, and frees its
+// storage when it holds over a million events and four times what it held
+// this time, so ordinary block-to-block sizes keep theirs.
+template <class T>
+void ClearEventBuffer(std::vector<T>& v) {
+    if (v.capacity() > (size_t(1) << 20) && v.capacity() / 4u > v.size()) std::vector<T>().swap(v);
+    else v.clear();
+}
 
 using EventDispatcher = void(*)(const RenderEvent& event, uint32_t blockCursor,
                                  void* userData);

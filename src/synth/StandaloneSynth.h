@@ -386,6 +386,7 @@ public:
         right = cp.mixScaleRight;
     }
     bool ReleaseBusOn() const { return busOn_; }
+    bool NoteMergeRule(bool& hoist) const { hoist = noteMergeHoist_; return noteMerge_; }
     uint64_t ReleaseBusNotes() const { return busNotes_; }
     uint64_t ReleaseBusHanded() const { return busHanded_; }
     uint64_t ReleaseBusMoves() const { return bus_.Moves(); }
@@ -716,6 +717,7 @@ public:
         std::fill(left, left + frameCount, 0.0f);
         std::fill(right, right + frameCount, 0.0f);
         if (noteMerge_ && eventCount > 1u) {
+            ClearEventBuffer(mergeScratch_);   // a burst block does not keep its size
             mergeScratch_.assign(events, events + eventCount);
             uint64_t folded = 0u;
             eventCount = noteMerger_.MergeEvents(
@@ -798,6 +800,7 @@ public:
             const RenderEvent* run = halfEvents_.data();
             uint32_t runCount = static_cast<uint32_t>(halfEvents_.size());
             if (noteMerge_ && runCount > 1u) {
+                ClearEventBuffer(mergeScratch_);   // a burst block does not keep its size
                 mergeScratch_.assign(run, run + runCount);
                 uint64_t folded = 0u;
                 runCount = noteMerger_.MergeEvents(
@@ -1570,10 +1573,12 @@ private:
                 const uint32_t note = (e.message >> 8u) & 0xffu;
                 if (note >= kNoteCount) continue;
                 BusKey& k = busKeys_[c * kNoteCount + note];
-                if (type == 0x90u && (e.message & 0x7f0000u)) { k.open.push_back({e.targetFrame, busEpoch_[c]}); continue; }
+                if (type == 0x90u && (e.message & 0x7f0000u)) {
+                    k.open.push_back({e.targetFrame, busEpoch_[c], e.count > 1u ? e.count : 1u});
+                    continue;
+                }
                 if (k.open.empty()) continue;
-                const BusOpen o = nestedNoteOff_ ? k.open.back() : k.open.front();
-                if (nestedNoteOff_) k.open.pop_back(); else k.open.pop_front();
+                const BusOpen o = k.open.TakeOne(nestedNoteOff_);
                 if (o.epoch == busEpoch_[c] && e.targetFrame - o.on < bus_.Direct())
                     k.pairs.push_back({o.on, e.targetFrame});
                 continue;
@@ -2117,7 +2122,7 @@ private:
     size_t busAheadCount_ = 0;
     bool busAheadOn_ = false;     // pairs come from the lookahead (FeedAhead), not the call
     uint64_t busAheadFront_ = 0;  // lookahead events before this frame are fed
-    struct BusOpen { uint64_t on; uint32_t epoch; };
+    struct BusOpen { uint64_t on; uint32_t epoch; uint32_t count; };   // count: identical note-ons folded by the reader
     // A queue taken from either end, in one vector (a deque of 16-byte items allocates each one, on MSVC).
     struct BusOpens {
         std::vector<BusOpen> v;
@@ -2131,6 +2136,15 @@ private:
         }
         void pop_front() noexcept { if (++head == v.size()) clear(); }
         void pop_back() noexcept { v.pop_back(); if (head == v.size()) clear(); }
+        // One note from the oldest (or newest) entry, which goes once its last note is taken.
+        BusOpen TakeOne(bool newest) noexcept {
+            BusOpen& o = newest ? v.back() : v[head];
+            const BusOpen one = o;
+            if (o.count > 1u) --o.count;
+            else if (newest) pop_back();
+            else pop_front();
+            return one;
+        }
         void clear() noexcept { v.clear(); head = 0; }
     };
     static constexpr uint64_t kTaken = UINT64_MAX;   // BusKey::pairs: taken, or its note-on is past

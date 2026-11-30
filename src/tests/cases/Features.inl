@@ -1442,6 +1442,103 @@ void TestNoteMergerSemantics() {
         Check(total == 600u && withinCap && e.size() == 3u && removed == 597u,
               "an oversized run splits into events within the count cap");
     }
+    // The offline reader folds a stream as it reads it (FoldRealtime) and the
+    // synth merges each block again: the result must be what merging the raw
+    // block gives, for both hoist settings.
+    for (const bool hoist : {true, false}) {
+        std::vector<svms::RealtimeEvent> raw;
+        uint32_t rng = 12345u;
+        const auto next = [&] { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
+        for (uint32_t frame = 0; frame < 6u; ++frame) {
+            const uint32_t n = frame == 3u ? 700u : 40u;   // frame 3 overflows one count
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t r = next() % 100u;
+                const uint32_t ch = next() % 3u;
+                uint32_t msg;
+                if (r < 80u) msg = 0x90u | ch | ((60u + next() % 3u) << 8) | ((100u + next() % 2u) << 16);
+                else if (r < 90u) msg = 0x80u | ch | ((60u + next() % 3u) << 8);
+                else if (r < 97u) msg = 0xb0u | ch | (7u << 8) | (90u << 16);
+                else msg = 0xc0u | ch | (5u << 8);
+                raw.push_back({frame * 10u, raw.size(), msg, false});
+            }
+            if (frame == 4u) raw.push_back({frame * 10u, raw.size(), 0u, true});
+        }
+        // 300 copies of one note on shard 0 with a note-off of shard 1's key on
+        // the same channel after the first 100: shard 0 never sees that
+        // note-off, so it folds 241 + 59, and a reader that let the note-off
+        // split its fold (100 + 200) would give shard 0 different voices.
+        for (uint32_t i = 0; i < 300u; ++i) {
+            raw.push_back({60u, raw.size(), 0x90u | (60u << 8) | (100u << 16), false});
+            if (i == 99u) raw.push_back({60u, raw.size(), 0x80u | (61u << 8), false});
+        }
+        const auto toRender = [](const std::vector<svms::RealtimeEvent>& in) {
+            std::vector<svms::RenderEvent> out;
+            for (const auto& e : in) {
+                if (e.reset) continue;   // a barrier the block renderer splits at
+                svms::RenderEvent r{};
+                const uint32_t st = e.message & 0xffu;
+                r.type = (st & 0xf0u) == 0x90u && (e.message & 0xff0000u) ? RenderEventType::NoteOn
+                       : (st & 0xf0u) == 0x80u ? RenderEventType::NoteOff
+                       : (st & 0xf0u) == 0xb0u ? RenderEventType::ControlChange : RenderEventType::ProgramChange;
+                r.channel = uint8_t(st & 15u);
+                r.data1 = uint8_t((e.message >> 8) & 0xffu);
+                r.data2 = uint8_t((e.message >> 16) & 0x7fu);
+                r.frameOffset = uint32_t(e.targetFrame);
+                r.count = e.count;
+                out.push_back(r);
+            }
+            return out;
+        };
+        // Split at the reset, as the block renderer does, then merge each part.
+        const auto mergeBlocks = [&](std::vector<svms::RenderEvent> ev, const std::vector<svms::RealtimeEvent>& src) {
+            size_t cut = 0;
+            for (const auto& e : src) { if (e.reset) break; if (!e.reset) ++cut; }
+            svms::NoteMerger m;
+            uint64_t folded = 0;
+            std::vector<svms::RenderEvent> a(ev.begin(), ev.begin() + std::ptrdiff_t(cut)), b(ev.begin() + std::ptrdiff_t(cut), ev.end());
+            a.resize(m.MergeEvents(a.data(), uint32_t(a.size()), hoist, folded));
+            b.resize(m.MergeEvents(b.data(), uint32_t(b.size()), hoist, folded));
+            a.insert(a.end(), b.begin(), b.end());
+            return a;
+        };
+        std::vector<svms::RealtimeEvent> streamed;
+        svms::ShardedNoteFold reader;
+        reader.Reset(2u, hoist);
+        for (const auto& e : raw)
+            reader.Add(streamed, e, ((e.message >> 8) & 1u));
+
+        // Two key shards, as the sharded renderer splits a block: notes by
+        // key, everything else to both. Each shard merges only what it gets,
+        // so the reader's fold (made with every key present) must not keep a
+        // shard from folding what it folds today.
+        const auto shard = [](const std::vector<svms::RealtimeEvent>& in, uint32_t s) {
+            std::vector<svms::RealtimeEvent> out;
+            for (const auto& e : in) {
+                const uint32_t type = e.message & 0xf0u;
+                const bool note = !e.reset && (type == 0x80u || type == 0x90u);
+                if (!note || ((e.message >> 8) & 1u) == s) out.push_back(e);
+            }
+            return out;
+        };
+        bool same = true;
+        uint32_t units = 0;
+        for (uint32_t s = 0; s < 2u; ++s) {
+            const auto rawPart = shard(raw, s), streamedPart = shard(streamed, s);
+            const std::vector<svms::RenderEvent> direct = mergeBlocks(toRender(rawPart), rawPart);
+            const std::vector<svms::RenderEvent> twice = mergeBlocks(toRender(streamedPart), streamedPart);
+            same &= direct.size() == twice.size();
+            for (size_t i = 0; same && i < direct.size(); ++i) {
+                const auto& x = direct[i];
+                const auto& y = twice[i];
+                same = x.type == y.type && x.channel == y.channel && x.data1 == y.data1 &&
+                       x.data2 == y.data2 && x.frameOffset == y.frameOffset && x.count == y.count;
+                units += x.type == RenderEventType::NoteOn ? x.count : 0u;
+            }
+        }
+        Check(same && streamed.size() < raw.size() && units > 0u,
+              hoist ? "reader folding then block merging equals block merging (hoist)"
+                    : "reader folding then block merging equals block merging (no hoist)");
+    }
 }
 
 // A partial release in a FULL pool must fork its twin by stealing some other

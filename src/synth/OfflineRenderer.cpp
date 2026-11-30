@@ -786,6 +786,12 @@ public:
     // far past a call it wants events (0: none); then those events (the ones not given before), for the next
     // RenderEvents call only.
     virtual uint32_t EnableBusLookahead() { return 0u; }
+    // Whether the synth merges identical note-ons (and with which hoist rule): the reader then folds them as it
+    // reads (NoteMerger::FoldRealtime), so a frame of 100 M duplicates is never copied whole.
+    virtual bool NoteMergeRule(bool& hoist) const { hoist = false; return false; }
+    // Key shards, and the one that plays a note message: the reader folds per shard (ShardedNoteFold).
+    virtual uint32_t NoteShards() const { return 1u; }
+    virtual uint32_t NoteShard(uint32_t) const { return 0u; }
     // Frames the output comes late (StandaloneSynth::OutputDelay): the caller drops that many first and renders as
     // many more at the end.
     virtual uint32_t OutputDelay() const { return 0u; }
@@ -868,6 +874,7 @@ public:
     void ReleaseAll() override { synth_.ReleaseAll(); }
     void SetRawMix(bool raw) { synth_.SetRawMix(raw); }
     bool BusOn() const { return synth_.ReleaseBusOn(); }
+    bool NoteMergeRule(bool& hoist) const override { return synth_.NoteMergeRule(hoist); }
     float StealLevel(uint8_t ch, uint8_t key) const { return synth_.StealLevel(ch, key); }
     uint32_t VoiceCount(uint8_t ch, uint8_t key) const { return synth_.VoiceCount(ch, key); }
     void PostProcess(float* l, float* r, uint32_t n) { synth_.PostProcess(l, r, n); }
@@ -980,6 +987,11 @@ public:
         return frames;
     }
     uint32_t OutputDelay() const override { return shards_[0]->OutputDelay(); }
+    bool NoteMergeRule(bool& hoist) const override { return shards_[0]->NoteMergeRule(hoist); }   // one SoundFont
+    uint32_t NoteShards() const override { return static_cast<uint32_t>(shards_.size()); }
+    uint32_t NoteShard(uint32_t message) const override {   // as Stage splits a note
+        return ShardFor(message & 0x0fu, (message >> 8u) & 0x7fu, static_cast<uint32_t>(shards_.size()), busKeys_);
+    }
     void SetBusLookahead(const RealtimeEvent* events, size_t count) override { ahead_ = events; aheadCount_ = count; }
     bool RenderEvents(const RealtimeEvent* events, size_t count, float* left,
                       float* right, uint32_t frames, uint64_t frame) override {
@@ -997,7 +1009,7 @@ public:
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t n = static_cast<uint32_t>(shards_.size());
         const auto split = [&](const RealtimeEvent* from, size_t c, std::vector<std::vector<RealtimeEvent>>& to) {
-            for (auto& v : to) v.clear();
+            for (auto& v : to) ClearEventBuffer(v);
             for (size_t i = 0; i < c; ++i) {
                 const RealtimeEvent& e = from[i];
                 const uint8_t status = static_cast<uint8_t>(e.message);
@@ -1883,6 +1895,12 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
         // The release bus pairs notes up to this far past a block: events are read that far ahead and handed to
         // it with each block (none with jitter, which reorders them).
         const uint64_t lookahead = jitterFrames ? 0u : synth->EnableBusLookahead();
+        // Identical note-ons fold as they are read (not with jitter, which reorders them).
+        bool mergeHoist = false;
+        const bool readerMerge = jitterFrames == 0u && synth->NoteMergeRule(mergeHoist);
+        ShardedNoteFold readFold, freshFold;
+        readFold.Reset(synth->NoteShards(), mergeHoist);
+        freshFold.Reset(synth->NoteShards(), mergeHoist);
         outputSkip = synth->OutputDelay();
         // ahead: read, at or past the block's end, from aheadAt on; fresh: read for this block (what the bus has not seen)
         std::vector<RealtimeEvent> ahead, freshes[2], blocks[2];
@@ -1912,8 +1930,8 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
             std::vector<RealtimeEvent>& fresh = freshes[cur];
             uint32_t n = o.blockFrames;
             const uint64_t limit = readFrame + n;
-            block.clear();
-            fresh.clear();
+            ClearEventBuffer(block);
+            ClearEventBuffer(fresh);
             bool exhausted = false;
             if (jitterFrames != 0u) {
                 // Diagnostic: delay every event by 0..jitterFrames frames, as a
@@ -1958,9 +1976,17 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
                     countSourceEvent(event);
                     ++events;
                     const RealtimeEvent e{event.outputFrame, event.sequence, event.message, false};
-                    if (lookahead != 0u) fresh.push_back(e);
-                    if (e.targetFrame < limit && aheadAt == ahead.size()) block.push_back(e);
-                    else ahead.push_back(e);
+                    // Every event of one frame goes to the same list, so a fold's head stays in it.
+                    std::vector<RealtimeEvent>& to =
+                        e.targetFrame < limit && aheadAt == ahead.size() ? block : ahead;
+                    if (readerMerge) {
+                        const uint32_t shard = synth->NoteShard(e.message);
+                        if (lookahead != 0u) freshFold.Add(fresh, e, shard);
+                        readFold.Add(to, e, shard);
+                    } else {
+                        if (lookahead != 0u) fresh.push_back(e);
+                        to.push_back(e);
+                    }
                 }
             }
             if (pollCancel()) break;
@@ -1974,7 +2000,7 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
                     block.pop_back();
             }
             if (lookahead != 0u) {
-                if (aheadAt == ahead.size()) { ahead.clear(); aheadAt = 0; }
+                if (aheadAt == ahead.size()) { ClearEventBuffer(ahead); aheadAt = 0; }
                 else if (aheadAt > 4096u && 2u * aheadAt > ahead.size()) {
                     ahead.erase(ahead.begin(), ahead.begin() + static_cast<std::ptrdiff_t>(aheadAt));
                     aheadAt = 0;
