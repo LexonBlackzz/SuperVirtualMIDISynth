@@ -35,6 +35,9 @@ option(SVMS_VULKAN "Embed the SPIR-V kernels of the GPU render stage (needs the 
 # The BASS/BASSMIDI prerender shim (bass.dll, bassmidi.dll, bassenc.dll, bass_vst.dll, basswasapi.dll and
 # the BASS exports of winmm.dll) is parked: off by default and not kept in step with the engine.
 option(SVMS_BASS_SHIM "Build the parked BASS/BASSMIDI prerender shim" OFF)
+# Voices one pool may hold (each shard has its own pool). Raise it for offline experiments with huge pools.
+set(SVMS_MAX_POLYPHONY 524288 CACHE STRING "Most voices one voice pool may hold")
+add_compile_definitions(SVMS_MAX_POLYPHONY=${SVMS_MAX_POLYPHONY})
 
 # CUDA backend of the GPU render stage.  The host half (GpuBackendCUDA.cpp)
 # declares the driver API itself and opens nvcuda at run time, so it builds

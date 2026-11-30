@@ -336,7 +336,7 @@ void Usage() {
            L"svms_v3_render <input.mid> --scan-only\n\n"
            L"Engine-facing defaults are loaded from the active V3 config; CLI options override them.\n\n"
            L"  --sample-rate N       Output rate (default: V3 config)\n"
-           L"  --max-voices N        Voice limit, 1-524288 (default: V3 config)\n"
+           L"  --max-voices N        Voice limit, 1-524288 or the build's SVMS_MAX_POLYPHONY (default: V3 config)\n"
            L"  --render-threads N     Total voice-render threads, 0-64 (default: V3 config)\n"
            L"  --synth legacy|canonical  Temporary offline synthesis selector\n"
            L"  --event-buffer-mb N   Parsed-event ring (default 128 MiB)\n"

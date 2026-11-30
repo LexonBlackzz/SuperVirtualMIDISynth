@@ -15,8 +15,12 @@ namespace svms {
 constexpr uint32_t kChannelCount = 16;
 constexpr uint32_t kNoteCount = 256;
 // Logical hard ceiling. Storage is sized to the configured pool, so this does
-// not impose a 500K allocation on ordinary 1K/4K instances.
-constexpr uint32_t kMaxPolyphony = 524288;
+// not impose a 500K allocation on ordinary 1K/4K instances. A build can raise
+// it (CMake SVMS_MAX_POLYPHONY) for offline renders with huge pools.
+#ifndef SVMS_MAX_POLYPHONY
+#define SVMS_MAX_POLYPHONY 524288
+#endif
+constexpr uint32_t kMaxPolyphony = SVMS_MAX_POLYPHONY;
 constexpr uint32_t kSamplesPerPage = 4096;
 constexpr uint32_t kDefaultSampleRate = 44100;
 constexpr uint32_t kDefaultBufferFrames = 2048;

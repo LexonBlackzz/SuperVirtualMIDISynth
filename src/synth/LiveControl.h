@@ -4,6 +4,8 @@
 #include <atomic>
 #include <cstdint>
 
+#include "synth/Types.h"
+
 namespace svms {
 
 // Process-local bridge between RuntimeLink's control thread and the audio
@@ -11,7 +13,7 @@ namespace svms {
 // RuntimeLink publishes a requested logical cap here, then the audio thread
 // observes it at a render boundary. A request above the current allocation is
 // handled by VoiceManager::GrowCapacity before the logical cap is applied.
-inline constexpr uint32_t kRuntimeVoiceGrowthCeiling = 524288u;
+inline constexpr uint32_t kRuntimeVoiceGrowthCeiling = kMaxPolyphony;
 inline std::atomic<uint32_t> g_runtimeVoicePoolCapacity{0u};
 inline std::atomic<uint32_t> g_runtimeRequestedVoiceLimit{0u};
 // Shard count: the live voice cap is a TOTAL; each core's pool gets 1/N of it.
