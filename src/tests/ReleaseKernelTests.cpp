@@ -19,6 +19,14 @@ using namespace svms;
 
 namespace {
 
+void SetEnv(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
 int g_failures = 0;
 void Check(bool ok, const char* what) {
     std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
@@ -288,9 +296,9 @@ void RunBus(const std::wstring& sf2, int features, const char* name) {
         keep->SetRawMix(true);
         keep->SetReleaseBusSharing(share);
         if (features & 128) keep->SetRowOpBudgetForTest(0);   // 128: every mix CC splits its block into stretches
-        if (features & 256) _putenv("SVMS_BUS_DELAY=0");   // 256: the lookahead without the delayed bus
+        if (features & 256) SetEnv("SVMS_BUS_DELAY", "0");   // 256: the lookahead without the delayed bus
         const uint32_t lookahead = (features & 64) ? keep->EnableBusLookahead() : 0u;
-        _putenv("SVMS_BUS_DELAY=");
+        SetEnv("SVMS_BUS_DELAY", "");
         // A delayed bus's output comes late: render that much more and drop it from the front.
         const uint32_t delay = keep->OutputDelay(), total = frames + delay;
         if ((features & 64) && busOn) {

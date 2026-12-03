@@ -14,7 +14,6 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -878,7 +877,7 @@ void MeshRow(ConfigDocument& doc, ConfigValues& w, const stg::StageMesh* mesh) {
     ImGui::PushStyleColor(ImGuiCol_Text, ui::Tok().muted);
     if (mesh) {
         ImGui::TextWrapped("%s: %zu triangles%s, %.1f x %.1f x %.1f m. The tail is traced through the model; its early reflections are not drawn or modelled.",
-                           std::filesystem::path(w.stageMeshPath).filename().string().c_str(), mesh->tris.size(),
+                           fs::path(w.stageMeshPath).filename().string().c_str(), mesh->tris.size(),
                            mesh->fileTriangles > mesh->tris.size() ? " (the first 12000 of the file are used)" : "",
                            mesh->width, mesh->depth, mesh->height);
     } else if (!w.stageMeshPath.empty()) {
