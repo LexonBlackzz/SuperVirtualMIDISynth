@@ -671,28 +671,46 @@ extern "C" __global__ void svms_reduce(
     mixout[static_cast<size_t>(uMixBase) + i] = acc;
 }
 
+// The upload kernels read the records straight from mapped host memory, one
+// thread per record word, so each warp reads whole lines; each record's
+// handle (its word 0) reaches the other words through shared memory.
+
 // Static row records (16 words) into the handle-indexed row and state buffers.
-extern "C" __global__ void svms_scatter(
+// 16 records per block of 256 threads.
+extern "C" __global__ void __launch_bounds__(256) svms_scatter(
     u32* __restrict__ rows, const u32* __restrict__ upload,
     u32* __restrict__ state, u32 uCount, u32 uBase) {
-    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= uCount) return;
-    const size_t b = (static_cast<size_t>(uBase) + i) * 16u;
-    const u32 h = upload[b];
-    for (u32 w = 0u; w < 12u; ++w) rows[static_cast<size_t>(h) * 12u + w] = upload[b + 1u + w];
-    for (u32 w = 0u; w < 3u; ++w) state[static_cast<size_t>(h) * 9u + w] = upload[b + 13u + w];
-    state[static_cast<size_t>(h) * 9u + 8u] = upload[b + 6u];
+    __shared__ u32 handles[16];
+    const u32 r = threadIdx.x >> 4u, w = threadIdx.x & 15u;
+    const u32 rec = blockIdx.x * 16u + r;
+    const bool live = rec < uCount;
+    u32 x = 0u;
+    if (live) x = upload[(static_cast<size_t>(uBase) + rec) * 16u + w];
+    if (w == 0u) handles[r] = x;
+    __syncthreads();
+    if (!live || w == 0u) return;
+    const size_t h = handles[r];
+    if (w <= 12u) rows[h * 12u + (w - 1u)] = x;
+    else state[h * 9u + (w - 13u)] = x;
+    if (w == 6u) state[h * 9u + 8u] = x;
 }
 
-// Envelope row records (36 words): statics, dynamic state and the block timeline.
-extern "C" __global__ void svms_env_scatter(
+// Envelope row records (36 words): statics, dynamic state and the block
+// timeline (words 30..32, its fourth word zero).  8 records per block of 288.
+extern "C" __global__ void __launch_bounds__(288) svms_env_scatter(
     u32* __restrict__ erows, const u32* __restrict__ eupload,
     u32* __restrict__ state, uint4* __restrict__ tlh, u32 uCount, u32 uBase) {
-    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= uCount) return;
-    const size_t b = (static_cast<size_t>(uBase) + i) * 36u;
-    const u32 h = eupload[b];
-    for (u32 w = 0u; w < 20u; ++w) erows[static_cast<size_t>(h) * 20u + w] = eupload[b + 1u + w];
-    for (u32 w = 0u; w < 9u; ++w) state[static_cast<size_t>(h) * 9u + w] = eupload[b + 21u + w];
-    tlh[h] = make_uint4(eupload[b + 30u], eupload[b + 31u], eupload[b + 32u], 0u);
+    __shared__ u32 handles[8];
+    const u32 r = threadIdx.x / 36u, w = threadIdx.x - r * 36u;
+    const u32 rec = blockIdx.x * 8u + r;
+    const bool live = rec < uCount;
+    u32 x = 0u;
+    if (live) x = eupload[(static_cast<size_t>(uBase) + rec) * 36u + w];
+    if (w == 0u) handles[r] = x;
+    __syncthreads();
+    if (!live || w == 0u || w > 33u) return;
+    const size_t h = handles[r];
+    if (w <= 20u) erows[h * 20u + (w - 1u)] = x;
+    else if (w <= 29u) state[h * 9u + (w - 21u)] = x;
+    else reinterpret_cast<u32*>(tlh)[h * 4u + (w - 30u)] = w == 33u ? 0u : x;
 }
