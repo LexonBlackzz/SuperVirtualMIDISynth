@@ -32,6 +32,8 @@ struct RenderScalar::GpuPassContext {
     uint32_t sustainedCount;
     uint32_t envCount;
     uint32_t storeFrames;
+    uint32_t frames;        // the block's frame count (pass 2's sort keys)
+    float retireFloor;      // VoiceRetireThreshold() (pass 2's sort keys)
     bool stagedPending;
     bool timelineOk;        // the backend honors start/release frames
     uint32_t gpuBase[GpuStage::kMaxJobs];
@@ -46,8 +48,40 @@ struct RenderScalar::GpuPassContext {
     uint64_t* sortA;
     uint64_t* sortB;
     uint32_t* sortHist;     // sort jobs x GpuStage::kSortBuckets counters
-    const VoiceSoA* sortVoices;
+    const uint32_t* sortKeys;
 };
+
+// The frame an envelope row is expected to stop on in a block of `frames`
+// frames, rendered from `start`: the end of its sample (no loop), or its
+// release tail falling to the retire floor (a released row, or one released
+// at `release` inside the block), else the block end.  It only orders rows for
+// the kernel (GpuStage::EnvKey), so it may be off.
+inline uint32_t GpuEnvEndFrame(const VoiceSoA& v, uint32_t h, uint32_t start,
+                               uint32_t release, uint32_t frames, float floor) {
+    const auto tail = [&]() -> float {
+        const float gain = v.currentGain[h];
+        const float decay = v.releaseDecay[h];
+        if (!(gain > floor)) return 0.0f;
+        if (!(decay > 0.0f && decay < 1.0f)) return static_cast<float>(frames);
+        return std::log(floor / gain) / std::log(decay);
+    };
+    float end = static_cast<float>(frames);
+    if (v.state[h] == static_cast<uint8_t>(VoiceState::Releasing)) {
+        float len = tail();
+        const uint32_t remaining = v.releaseSamplesRemaining[h];
+        if (remaining != UINT32_MAX)
+            len = (std::min)(len, static_cast<float>(remaining));
+        end = static_cast<float>(start) + len;
+    } else if (release != UINT32_MAX) {
+        end = static_cast<float>(release) + tail();
+    }
+    if (v.loopEnabled[h] == 0u && v.phaseIncs[h] > 0.0f) {
+        const uint32_t left = v.relEnd[h] > v.phaseIdx[h] ? v.relEnd[h] - v.phaseIdx[h] : 0u;
+        end = (std::min)(end, static_cast<float>(start) +
+                                  static_cast<float>(left) / v.phaseIncs[h]);
+    }
+    return end < static_cast<float>(frames) ? static_cast<uint32_t>(end) : frames;
+}
 
 // Which GPU kernel (if any) renders the row's block exactly like the CPU:
 // GpuStage::kKindSustained for a plain sustained-loop segment (the fast branch
@@ -118,9 +152,7 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
         if (c.pass == 4u) {
             std::memset(hist, 0, GpuStage::kSortBuckets * sizeof(uint32_t));
             for (uint32_t i = begin; i < end; ++i) {
-                const uint32_t h = c.sortSrc[i];
-                const uint64_t e = GpuStage::SortEntry(
-                    i, c.sortVoices->sampleStart[h], c.sortVoices->phaseIdx[h]);
+                const uint64_t e = GpuStage::SortEntry(i, c.sortKeys[i]);
                 c.sortA[i] = e;
                 ++hist[(e >> 32) & kMask];
             }
@@ -312,6 +344,9 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
     gpu::EnvUploadRecord* envScratch = stage.EnvUploadScratch() + begin;
     uint32_t* listOut = stage.Order() + c.gpuBase[job];
     uint32_t* envListOut = stage.EnvOrder() + c.envBase[job];
+    uint32_t* keyOut = stage.OrderKey() + c.gpuBase[job];
+    uint32_t* envKeyOut = stage.EnvOrderKey() + c.envBase[job];
+    const bool sorting = stage.SortByRegion();
     uint32_t uploads = 0u;
     uint32_t envUploads = 0u;
     uint32_t timelineRows = 0u;
@@ -319,6 +354,19 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
         const uint8_t f = flags[h];
         const uint8_t kind = f & 3u;
         if ((f & GpuStage::kMember) == 0u || kind == 0u) continue;
+        if (sorting) {
+            if (kind == GpuStage::kKindSustained) {
+                *keyOut++ = GpuStage::RegionKey(v.sampleStart[h], v.phaseIdx[h]);
+            } else {
+                const uint32_t startFrame = renderer->wvStartFrame_[h];
+                const uint32_t start = startFrame == UINT32_MAX ? 0u : startFrame;
+                *envKeyOut++ = GpuStage::EnvKey(
+                    start,
+                    GpuEnvEndFrame(v, h, start, renderer->wvReleaseFrame_[h],
+                                   c.frames, c.retireFloor),
+                    c.frames, v.sampleStart[h], v.phaseIdx[h]);
+            }
+        }
         if ((f & GpuStage::kNeedsCheck) == 0u) {
             // Resident and still valid: the list is all the GPU needs.
             if (kind == GpuStage::kKindSustained) {
@@ -453,19 +501,18 @@ inline void RenderScalar::RunGpuPass(GpuPassContext& ctx, float* outputLeft,
     }
 }
 
-// Writes the handle-order rows[0, count) to dst in submit order, ordered by the
-// store position each row reads at block start (see GpuStage::SortEntry), and
+// Writes the handle-order rows[0, count) to dst in submit order, ordered by
+// their keys (pass 2 wrote them; see GpuStage::RegionKey and EnvKey), and
 // inv[k] = base + the position row k landed at.  Big lists go through the
 // worker pool: four short dispatches (keys + digit-0 histogram, scatter,
 // digit-1 histogram, scatter) with a serial prefix over jobs x 4096 counters
 // between them.  Small lists, sorting off and a missing pool use
 // GpuStage::SortRows.  Stable, so equal keys keep handle order.
 inline void RenderScalar::SortGpuRows(GpuPassContext& ctx, const uint32_t* rows,
-                                      uint32_t* dst, uint32_t* inv, uint32_t base,
-                                      uint32_t count, float* outputLeft,
-                                      float* outputRight) {
+                                      const uint32_t* keys, uint32_t* dst,
+                                      uint32_t* inv, uint32_t base, uint32_t count,
+                                      float* outputLeft, float* outputRight) {
     GpuStage& stage = *ctx.stage;
-    const VoiceSoA& v = ctx.voices->v;
     uint32_t jobs = 1u;
     if (workerPool_ != nullptr) {
         jobs = (std::min)((std::min)(workerPool_->GetThreadCount(),
@@ -474,7 +521,7 @@ inline void RenderScalar::SortGpuRows(GpuPassContext& ctx, const uint32_t* rows,
         jobs = (std::min)(jobs, count / 8192u);
     }
     if (jobs < 2u || !stage.SortByRegion() || count > stage.SortCapacity()) {
-        stage.SortRows(rows, dst, inv, base, count, v.sampleStart, v.phaseIdx);
+        stage.SortRows(rows, keys, dst, inv, base, count);
         return;
     }
     const uint64_t start = GpuStage::NowMicros();
@@ -488,7 +535,7 @@ inline void RenderScalar::SortGpuRows(GpuPassContext& ctx, const uint32_t* rows,
     ctx.sortA = stage.SortA();
     ctx.sortB = stage.SortB();
     ctx.sortHist = stage.SortHist();
-    ctx.sortVoices = &v;
+    ctx.sortKeys = keys;
     // Turns the per-job counts into start offsets: bucket-major, job-minor, so
     // earlier jobs' elements precede later jobs' within a bucket (stable).
     auto prefix = [&]() {
@@ -572,6 +619,8 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
     ctx.storeFrames = sampleDataFrames;
     ctx.stagedPending = voices.StagedPending();
     ctx.timelineOk = stage.SupportsTimeline();
+    ctx.frames = numFrames;
+    ctx.retireFloor = VoiceRetireThreshold();
     ctx.capacity = voices.v.GetCapacity();
     // Mark the block's rows by handle: the passes walk handles in ascending
     // order and pick these out.
@@ -660,10 +709,12 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
         }
         stage.MutableStats().uploadMicros += GpuStage::NowMicros() - uploadStart;
         if (ok) {
-            SortGpuRows(ctx, stage.Order() + sStart, stage.List() + sStart,
+            SortGpuRows(ctx, stage.Order() + sStart, stage.OrderKey() + sStart,
+                        stage.List() + sStart,
                         stage.Inv() + sStart, sStart, gpuRun - sStart,
                         outputLeft, outputRight);
-            SortGpuRows(ctx, stage.EnvOrder() + eStart, stage.EnvList() + eStart,
+            SortGpuRows(ctx, stage.EnvOrder() + eStart, stage.EnvOrderKey() + eStart,
+                        stage.EnvList() + eStart,
                         stage.EnvInv() + eStart, eStart, envRun - eStart,
                         outputLeft, outputRight);
         }

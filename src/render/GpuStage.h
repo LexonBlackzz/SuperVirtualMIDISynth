@@ -92,18 +92,33 @@ public:
     // Test hook: report the next `blocks` blocks as late.
     void ForceLateForTest(uint32_t blocks) { forceLate_ = blocks; }
     void SetMaxFramesHint(uint32_t frames) { maxFramesHint_ = frames; }
-    // Orders each part's lists by sample region before submitting.  Voices that
-    // read the same sample then share a warp, so their loads land on the same
-    // cache lines instead of one line per lane.  Only the order the GPU sums
-    // the voices in changes (the mix is tolerance-equal either way).
+    // Orders each part's lists by a 24-bit key before submitting.  Sustained
+    // rows are keyed by sample region: voices that read the same sample then
+    // share a warp, so their loads land on the same cache lines instead of one
+    // line per lane.  Envelope rows are keyed by the frames they are alive
+    // for first (see EnvKey), then by region.  Only the order the GPU sums the
+    // voices in changes (the mix is tolerance-equal either way).
     void SetSortByRegion(bool on) { sortByRegion_ = on; }
     bool SortByRegion() const { return sortByRegion_; }
-    // The store position a row reads at block start, in 64-frame steps, with the
-    // row's index in the list being sorted: the sort entry (key in the high
-    // word).
-    static uint64_t SortEntry(uint32_t index, uint32_t sampleStart, uint32_t phaseIdx) {
-        const uint32_t position = sampleStart + phaseIdx;
-        const uint32_t key = (std::min)(position >> 6, 0xFFFFFFu);
+    // The store position a row reads at block start, in 64-frame steps.
+    static uint32_t RegionKey(uint32_t sampleStart, uint32_t phaseIdx) {
+        return (std::min)((sampleStart + phaseIdx) >> 6, 0xFFFFFFu);
+    }
+    // An envelope row's key: its start frame, then the frame it is expected
+    // to retire on (both in 128ths of the block), then 10 bits of its region.
+    // The kernel runs a warp over a tile while any of its rows is alive, so
+    // rows alive for the same frames belong in the same warp: retired rows and
+    // rows that start late otherwise idle half the lanes.
+    static uint32_t EnvKey(uint32_t start, uint32_t end, uint32_t frames,
+                           uint32_t sampleStart, uint32_t phaseIdx) {
+        const uint32_t f = frames != 0u ? frames : 1u;
+        const uint32_t s = (std::min)(start * 128u / f, 127u);
+        const uint32_t e = (std::min)(end * 128u / f, 127u);
+        return (s << 17) | (e << 10) | (((sampleStart + phaseIdx) >> 10) & 1023u);
+    }
+    // A key with the row's index in the list being sorted: the sort entry
+    // (key in the high word).
+    static uint64_t SortEntry(uint32_t index, uint32_t key) {
         return (static_cast<uint64_t>(key) << 32) | index;
     }
     static constexpr uint32_t kSortBuckets = 4096u;
@@ -117,13 +132,10 @@ public:
 
     // Writes rows[0, count) to dst[0, count) in submit order and inv[k] = base +
     // the position row k landed at.  Submit order is a stable counting sort by
-    // the store position each row reads at block start, in 64-frame (one cache
-    // line) steps (two 12-bit passes), or the input order when sorting is off
-    // or the list is short.  `sampleStart` and `phaseIdx` are the voice pool's
-    // per-handle columns (anything indexable by handle).
-    template <class Starts, class Phases>
-    void SortRows(const uint32_t* rows, uint32_t* dst, uint32_t* inv, uint32_t base,
-                  uint32_t count, const Starts& sampleStart, const Phases& phaseIdx) {
+    // keys[k] (two 12-bit passes), or the input order when sorting is off or
+    // the list is short.
+    void SortRows(const uint32_t* rows, const uint32_t* keys, uint32_t* dst,
+                  uint32_t* inv, uint32_t base, uint32_t count) {
         if (!sortByRegion_ || count < 64u || count > sortA_.size()) {
             for (uint32_t k = 0u; k < count; ++k) {
                 dst[k] = rows[k];
@@ -134,10 +146,7 @@ public:
         const uint64_t start = NowMicros();
         uint64_t* a = sortA_.data();
         uint64_t* b = sortB_.data();
-        for (uint32_t i = 0u; i < count; ++i) {
-            const uint32_t h = rows[i];
-            a[i] = SortEntry(i, sampleStart[h], phaseIdx[h]);
-        }
+        for (uint32_t i = 0u; i < count; ++i) a[i] = SortEntry(i, keys[i]);
         uint32_t counts[4096];
         for (uint32_t shift = 32u; shift <= 44u; shift += 12u) {
             std::memset(counts, 0, sizeof(counts));
@@ -201,6 +210,8 @@ public:
                 flags_.assign(handleCapacity, 0u);
                 list_.assign(handleCapacity, 0u);
                 order_.assign(handleCapacity, 0u);
+                orderKey_.assign(handleCapacity, 0u);
+                envOrderKey_.assign(handleCapacity, 0u);
                 inv_.assign(handleCapacity, 0u);
                 upload_.assign(handleCapacity, gpu::UploadRecord{});
                 envList_.assign(handleCapacity, 0u);
@@ -272,6 +283,9 @@ public:
     uint32_t* EnvOrder() { return envOrder_.data(); }
     uint32_t* Inv() { return inv_.data(); }
     uint32_t* EnvInv() { return envInv_.data(); }
+    // The sort keys of Order() / EnvOrder(), position for position.
+    uint32_t* OrderKey() { return orderKey_.data(); }
+    uint32_t* EnvOrderKey() { return envOrderKey_.data(); }
     gpu::UploadRecord* UploadScratch() { return upload_.data(); }
     gpu::EnvUploadRecord* EnvUploadScratch() { return envUpload_.data(); }
     RetireRec* RetireScratch() { return retire_.data(); }
@@ -400,6 +414,8 @@ public:
     std::vector<uint32_t> envOrder_;
     std::vector<uint32_t> inv_;
     std::vector<uint32_t> envInv_;
+    std::vector<uint32_t> orderKey_;
+    std::vector<uint32_t> envOrderKey_;
     std::vector<gpu::UploadRecord> upload_;
     std::vector<gpu::EnvUploadRecord> envUpload_;
     const float* mixOut_ = nullptr;
