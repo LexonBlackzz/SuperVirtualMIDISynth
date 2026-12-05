@@ -58,9 +58,13 @@ bool CreateGpuStageForTest(std::unique_ptr<svms::GpuStage>& stage,
 }
 
 // Steady sustained pool, no events: GPU rows vs the scalar CPU renderer.
+// scrambleActive shuffles the active list (live pools lose handle order to
+// steals and retirements; the stage walks rows by handle and must still list
+// exactly the active rows and keep the CPU rows in active-list order).
 void RunGpuStageSteadyDifferential(svms::GpuStage& stage, uint32_t poolSize,
                                    uint32_t frames, uint32_t blocks,
-                                   uint32_t renderThreads) {
+                                   uint32_t renderThreads,
+                                   bool scrambleActive = false) {
     std::vector<int16_t> samples;
     FillGpuTestSamples(samples);
     svms::RuntimeConfigSnapshot cfg{};
@@ -82,6 +86,21 @@ void RunGpuStageSteadyDifferential(svms::GpuStage& stage, uint32_t poolSize,
             seed->v.renderGainL[i] *= k;
             seed->v.renderGainR[i] *= k;
         }
+    }
+    if (scrambleActive) {
+        // Free handles between the active ones ...
+        for (uint32_t h = 2u; h < poolSize; h += 5u)
+            seed->RetireVoice(static_cast<svms::VoiceHandle>(h));
+        // ... and shuffle the rest: Fisher-Yates with a fixed LCG, the same
+        // order on every run.
+        uint32_t state = 12345u;
+        for (uint32_t i = seed->activeCount_; i > 1u; --i) {
+            state = state * 1664525u + 1013904223u;
+            const uint32_t j = (state >> 8) % i;
+            std::swap(seed->activeList_[i - 1u], seed->activeList_[j]);
+        }
+        for (uint32_t i = 0; i < seed->activeCount_; ++i)
+            seed->activePosition_[seed->activeList_[i]] = i;
     }
     stage.BumpEpoch();   // a new pool reuses handles and play indices
     auto cpuVoices = std::make_unique<svms::VoiceManager>(*seed);
@@ -126,9 +145,10 @@ void RunGpuStageSteadyDifferential(svms::GpuStage& stage, uint32_t poolSize,
     }
     const uint64_t gpuRows = stage.Stats().rows - rowsBefore;
     std::fprintf(stderr,
-        "[GPUDIFF] pool=%u frames=%u blocks=%u threads=%u audio max=%g "
+        "[GPUDIFF] pool=%u frames=%u blocks=%u threads=%u scrambled=%d audio max=%g "
         "phase-mismatch=%u filter-mismatch=%u gpu-rows=%llu\n",
-        poolSize, frames, blocks, renderThreads, maxDiff, phaseMismatch,
+        poolSize, frames, blocks, renderThreads, scrambleActive ? 1 : 0, maxDiff,
+        phaseMismatch,
         filterMismatch, static_cast<unsigned long long>(gpuRows));
     Check(gpuRows > 0u, "gpu steady differential rendered rows on the GPU");
     Check(maxDiff <= g_waveTol, "gpu stage audio matches the scalar renderer");
@@ -691,6 +711,7 @@ void RunGpuStageDifferentialSuite(svms::gpu::Api api) {
     RunGpuStageSteadyDifferential(*stage, 200u, 512u, 12u, 1u);
     RunGpuStageSteadyDifferential(*stage, 6000u, 2048u, 6u, 4u);
     RunGpuStageSteadyDifferential(*stage, 3000u, 480u, 6u, 4u);
+    RunGpuStageSteadyDifferential(*stage, 6000u, 1024u, 6u, 4u, true);
     RunGpuStageEnvelopeDifferential(*stage, 400u, 256u, 16u, 1u);
     RunGpuStageEnvelopeDifferential(*stage, 20000u, 512u, 8u, 4u);
     RunGpuStageWrapSweep(*stage);

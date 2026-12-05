@@ -13,12 +13,16 @@
 
 #if defined(SVMS_GPU_STAGE)
 
+// Prefetch distance of the scatter pass, in rows.
+constexpr uint32_t kGpuScatterAhead = 16u;
+
 struct RenderScalar::GpuPassContext {
     RenderScalar* renderer;
     VoiceManager* voices;
     GpuStage* stage;
     uint32_t pass;          // 1 classify, 2 pack, 3 scatter results
-    uint32_t jobCount;      // jobs the active list is split into
+    uint32_t jobCount;      // jobs the handle range is split into (passes 1, 2)
+    uint32_t capacity;      // handle capacity: passes 1 and 2 walk [0, capacity)
     uint32_t jobFirst;      // pass 2: the jobs [jobFirst, jobEnd) of one part
     uint32_t jobEnd;
     uint32_t partSBase;     // pass 3: the part's slice of the two lists
@@ -30,12 +34,15 @@ struct RenderScalar::GpuPassContext {
     uint32_t storeFrames;
     bool stagedPending;
     bool timelineOk;        // the backend honors start/release frames
-    uint32_t cpuBase[GpuStage::kMaxJobs];
     uint32_t gpuBase[GpuStage::kMaxJobs];
     uint32_t envBase[GpuStage::kMaxJobs];
-    // Sort passes 4..7 (SortGpuRows): the list being sorted and its scratch.
+    // Sort passes 4..7 (SortGpuRows): the handle-order list being sorted, the
+    // submit-order list it is written to, the result positions, and scratch.
     uint32_t sortCount;
-    uint32_t* sortRows;
+    uint32_t sortBase;
+    const uint32_t* sortSrc;
+    uint32_t* sortDst;
+    uint32_t* sortInv;
     uint64_t* sortA;
     uint64_t* sortB;
     uint32_t* sortHist;     // sort jobs x GpuStage::kSortBuckets counters
@@ -94,11 +101,15 @@ inline uint8_t RenderScalar::GpuRowKind(const VoiceSoA& v, uint32_t h,
 inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
                                        uint32_t, void* userData) {
     GpuPassContext& c = *static_cast<GpuPassContext*>(userData);
-    // Passes 1 and 2 split the active list into jobCount ranges (pass 2 runs
-    // them part by part); pass 3 splits one part's list slice.
+    // Passes 1 and 2 split the handle range [0, capacity) into jobCount ranges
+    // and walk the block's active rows in it in ascending handle order, so the
+    // pool's columns are read front to back instead of in the active list's
+    // (scrambled) order (passes 1 and 2 run part by part); pass 3 splits one
+    // part's slice of the handle-order lists.
     if (c.pass >= 4u) {
-        // Parallel radix sort (two 12-bit digits) of c.sortRows[0, c.sortCount):
-        // each job owns one contiguous chunk of the input of every pass.
+        // Parallel radix sort (two 12-bit digits) of c.sortSrc[0, c.sortCount)
+        // into c.sortDst: each job owns one contiguous chunk of the input of
+        // every pass.
         const uint32_t jobs = c.jobEnd - c.jobFirst;
         const uint32_t begin = c.sortCount * localJob / jobs;
         const uint32_t end = c.sortCount * (localJob + 1u) / jobs;
@@ -107,9 +118,9 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
         if (c.pass == 4u) {
             std::memset(hist, 0, GpuStage::kSortBuckets * sizeof(uint32_t));
             for (uint32_t i = begin; i < end; ++i) {
-                const uint32_t h = c.sortRows[i];
+                const uint32_t h = c.sortSrc[i];
                 const uint64_t e = GpuStage::SortEntry(
-                    h, c.sortVoices->sampleStart[h], c.sortVoices->phaseIdx[h]);
+                    i, c.sortVoices->sampleStart[h], c.sortVoices->phaseIdx[h]);
                 c.sortA[i] = e;
                 ++hist[(e >> 32) & kMask];
             }
@@ -122,8 +133,10 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
                 ++hist[(c.sortB[i] >> 44) & kMask];
         } else {
             for (uint32_t i = begin; i < end; ++i) {
-                c.sortRows[hist[(c.sortB[i] >> 44) & kMask]++] =
-                    static_cast<uint32_t>(c.sortB[i]);
+                const uint32_t p = hist[(c.sortB[i] >> 44) & kMask]++;
+                const uint32_t k = static_cast<uint32_t>(c.sortB[i]);
+                c.sortDst[p] = c.sortSrc[k];
+                c.sortInv[k] = c.sortBase + p;
             }
         }
         return;
@@ -133,25 +146,35 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
     VoiceSoA& v = c.voices->v;
     GpuStage& stage = *c.stage;
     if (c.pass == 3u) {
-        // Scatter the read-back dynamic state into the SoA.
+        // Scatter the read-back dynamic state into the SoA, in handle order
+        // (each row's result sits at its submit-order position).
         {
             const uint32_t begin = c.partSBase + c.sustainedCount * job / c.jobCount;
             const uint32_t end = c.partSBase + c.sustainedCount * (job + 1u) / c.jobCount;
-            const uint32_t* list = stage.List();
+            const uint32_t* list = stage.Order();
+            const uint32_t* inv = stage.Inv();
             const gpu::DynOut* dyn = stage.Dyn();
             for (uint32_t k = begin; k < end; ++k) {
                 const uint32_t h = list[k];
-                v.phaseIdx[h] = dyn[k].phaseIdx;
-                v.phaseFrac[h] = dyn[k].phaseFrac;
+                if (k + kGpuScatterAhead < end) {
+                    _mm_prefetch(reinterpret_cast<const char*>(
+                                     &dyn[inv[k + kGpuScatterAhead]]), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(
+                                     &v.state[list[k + kGpuScatterAhead]]), _MM_HINT_T0);
+                }
+                const gpu::DynOut& d = dyn[inv[k]];
+                v.phaseIdx[h] = d.phaseIdx;
+                v.phaseFrac[h] = d.phaseFrac;
                 if (v.filterEnabled[h] != 0u) {
-                    v.filterZ1[h] = dyn[k].z1;
-                    v.filterZ2[h] = dyn[k].z2;
+                    v.filterZ1[h] = d.z1;
+                    v.filterZ2[h] = d.z2;
                 }
             }
         }
         const uint32_t begin = c.partEBase + c.envCount * job / c.jobCount;
         const uint32_t end = c.partEBase + c.envCount * (job + 1u) / c.jobCount;
-        const uint32_t* list = stage.EnvList();
+        const uint32_t* list = stage.EnvOrder();
+        const uint32_t* inv = stage.EnvInv();
         const gpu::EnvDynOut* dyn = stage.EnvDyn();
         GpuStage::RetireRec* retire = stage.RetireScratch() + begin;
         uint32_t* cross = stage.CrossScratch() + begin;
@@ -159,12 +182,22 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
         uint32_t crossed = 0u;
         for (uint32_t k = begin; k < end; ++k) {
             const uint32_t h = list[k];
+            if (k + kGpuScatterAhead < end) {
+                // The read-back record was written by the GPU (no CPU cache
+                // holds it) and sits at a random submit-order position; the
+                // row's hot line was last written on another core.
+                const gpu::EnvDynOut* ahead = &dyn[inv[k + kGpuScatterAhead]];
+                _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(ahead) + 47, _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(
+                                 &v.state[list[k + kGpuScatterAhead]]), _MM_HINT_T0);
+            }
             // The SoA still holds the pre-block lifecycle (it is rewritten
             // below), so the stage the kernel started from is read here.
             const uint32_t stageBefore =
                 v.state[h] == static_cast<uint8_t>(VoiceState::Releasing)
                     ? 0u : v.envelopeStage[h];
-            const gpu::EnvDynOut& d = dyn[k];
+            const gpu::EnvDynOut& d = dyn[inv[k]];
             // Only the fields the kernel can change for this lifecycle stage.
             v.phaseIdx[h] = d.phaseIdx;
             v.phaseFrac[h] = d.phaseFrac;
@@ -221,17 +254,20 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
         stage.JobCrossCount()[job] = crossed;
         return;
     }
-    const uint32_t begin = c.activeCount * job / c.jobCount;
-    const uint32_t end = c.activeCount * (job + 1u) / c.jobCount;
-    const uint32_t* active = c.voices->activeList_;
+    const uint32_t begin = static_cast<uint32_t>(
+        static_cast<uint64_t>(c.capacity) * job / c.jobCount);
+    const uint32_t end = static_cast<uint32_t>(
+        static_cast<uint64_t>(c.capacity) * (job + 1u) / c.jobCount);
     uint8_t* flags = stage.Flags();
     if (c.pass == 1u) {
+        uint32_t members = 0u;
         uint32_t sustained = 0u;
         uint32_t envelope = 0u;
         uint32_t* resident = stage.Resident();
         const uint8_t* residentKind = stage.ResidentKind();
-        for (uint32_t i = begin; i < end; ++i) {
-            const uint32_t h = active[i];
+        for (uint32_t h = begin; h < end; ++h) {
+            if ((flags[h] & GpuStage::kMember) == 0u) continue;
+            ++members;
             const uint32_t stamp = v.playIndex[h];
             uint8_t kind;
             uint8_t mark = 0u;
@@ -259,35 +295,31 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
                 mark = GpuStage::kNeedsCheck;
             }
             if (kind == 0u && resident[h] != UINT32_MAX) resident[h] = UINT32_MAX;
-            flags[i] = static_cast<uint8_t>(kind | mark);
+            flags[h] = static_cast<uint8_t>(GpuStage::kMember | kind | mark);
             sustained += kind == GpuStage::kKindSustained ? 1u : 0u;
             envelope += kind == GpuStage::kKindEnvelope ? 1u : 0u;
         }
+        stage.JobMemberCount()[job] = members;
         stage.JobGpuCount()[job] = sustained;
         stage.JobEnvCount()[job] = envelope;
         return;
     }
-    // Pass 2: compact the three lists and pack what the GPU is missing.
+    // Pass 2: compact the two GPU lists (handle order) and pack what the GPU
+    // is missing.  The CPU rows are listed afterwards, in active-list order.
     uint32_t* resident = stage.Resident();
     uint8_t* residentKind = stage.ResidentKind();
-    uint32_t* list = stage.List();
-    uint32_t* envList = stage.EnvList();
     gpu::UploadRecord* scratch = stage.UploadScratch() + begin;
     gpu::EnvUploadRecord* envScratch = stage.EnvUploadScratch() + begin;
-    uint32_t* cpuOut = stage.CpuRows() + c.cpuBase[job];
-    uint32_t* listOut = list + c.gpuBase[job];
-    uint32_t* envListOut = envList + c.envBase[job];
+    uint32_t* listOut = stage.Order() + c.gpuBase[job];
+    uint32_t* envListOut = stage.EnvOrder() + c.envBase[job];
     uint32_t uploads = 0u;
     uint32_t envUploads = 0u;
     uint32_t timelineRows = 0u;
-    for (uint32_t i = begin; i < end; ++i) {
-        const uint32_t h = active[i];
-        const uint8_t kind = flags[i] & 3u;
-        if (kind == 0u) {
-            *cpuOut++ = h;
-            continue;
-        }
-        if ((flags[i] & GpuStage::kNeedsCheck) == 0u) {
+    for (uint32_t h = begin; h < end; ++h) {
+        const uint8_t f = flags[h];
+        const uint8_t kind = f & 3u;
+        if ((f & GpuStage::kMember) == 0u || kind == 0u) continue;
+        if ((f & GpuStage::kNeedsCheck) == 0u) {
             // Resident and still valid: the list is all the GPU needs.
             if (kind == GpuStage::kKindSustained) {
                 *listOut++ = h;
@@ -421,17 +453,18 @@ inline void RenderScalar::RunGpuPass(GpuPassContext& ctx, float* outputLeft,
     }
 }
 
-// Orders rows[0, count) by the store position each row reads at block start
-// (see GpuStage::SortEntry).  Big lists go through the worker pool: four short
-// dispatches (keys + digit-0 histogram, scatter, digit-1 histogram, scatter)
-// with a serial prefix over jobs x 4096 counters between them.  Small lists and
-// a missing pool use the serial sort.  Stable, so equal keys keep list order.
-inline void RenderScalar::SortGpuRows(GpuPassContext& ctx, uint32_t* rows,
+// Writes the handle-order rows[0, count) to dst in submit order, ordered by the
+// store position each row reads at block start (see GpuStage::SortEntry), and
+// inv[k] = base + the position row k landed at.  Big lists go through the
+// worker pool: four short dispatches (keys + digit-0 histogram, scatter,
+// digit-1 histogram, scatter) with a serial prefix over jobs x 4096 counters
+// between them.  Small lists, sorting off and a missing pool use
+// GpuStage::SortRows.  Stable, so equal keys keep handle order.
+inline void RenderScalar::SortGpuRows(GpuPassContext& ctx, const uint32_t* rows,
+                                      uint32_t* dst, uint32_t* inv, uint32_t base,
                                       uint32_t count, float* outputLeft,
                                       float* outputRight) {
     GpuStage& stage = *ctx.stage;
-    if (!stage.SortByRegion() || count < 64u || count > stage.SortCapacity())
-        return;
     const VoiceSoA& v = ctx.voices->v;
     uint32_t jobs = 1u;
     if (workerPool_ != nullptr) {
@@ -440,15 +473,18 @@ inline void RenderScalar::SortGpuRows(GpuPassContext& ctx, uint32_t* rows,
                           GpuStage::kMaxJobs);
         jobs = (std::min)(jobs, count / 8192u);
     }
-    if (jobs < 2u) {
-        stage.SortRows(rows, count, v.sampleStart, v.phaseIdx);
+    if (jobs < 2u || !stage.SortByRegion() || count > stage.SortCapacity()) {
+        stage.SortRows(rows, dst, inv, base, count, v.sampleStart, v.phaseIdx);
         return;
     }
     const uint64_t start = GpuStage::NowMicros();
     ctx.jobFirst = 0u;
     ctx.jobEnd = jobs;
     ctx.sortCount = count;
-    ctx.sortRows = rows;
+    ctx.sortBase = base;
+    ctx.sortSrc = rows;
+    ctx.sortDst = dst;
+    ctx.sortInv = inv;
     ctx.sortA = stage.SortA();
     ctx.sortB = stage.SortB();
     ctx.sortHist = stage.SortHist();
@@ -536,11 +572,21 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
     ctx.storeFrames = sampleDataFrames;
     ctx.stagedPending = voices.StagedPending();
     ctx.timelineOk = stage.SupportsTimeline();
+    ctx.capacity = voices.v.GetCapacity();
+    // Mark the block's rows by handle: the passes walk handles in ascending
+    // order and pick these out.
+    {
+        uint8_t* flags = stage.Flags();
+        std::memset(flags, 0, ctx.capacity);
+        const uint32_t* active = voices.activeList_;
+        for (uint32_t i = 0u; i < activeCount; ++i)
+            flags[active[i]] = GpuStage::kMember;
+    }
     // A big block is classified, packed and submitted part by part: the GPU
     // starts on part 0 after a fraction of the CPU passes and the CPU keeps
     // packing the next part (and scattering the previous one) while it runs.
     // Part p owns the jobs [p * jobsPerPart, (p + 1) * jobsPerPart) of the
-    // active list; the jobs' outputs are contiguous in every list, so a part
+    // handle range; the jobs' outputs are contiguous in every list, so a part
     // is a slice of each.
     const uint32_t parts = activeCount >= stage.SplitMinRows() ? stage.Parts() : 1u;
     uint32_t jobsPerPart = 1u;
@@ -570,20 +616,17 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
         stage.MutableStats().classifyMicros += GpuStage::NowMicros() - classifyStart;
         const uint32_t sStart = gpuRun;
         const uint32_t eStart = envRun;
+        uint32_t partRows = 0u;
         for (uint32_t job = j0; job < j1; ++job) {
-            const uint32_t begin = activeCount * job / ctx.jobCount;
-            const uint32_t end = activeCount * (job + 1u) / ctx.jobCount;
-            ctx.cpuBase[job] = cpuRun;
             ctx.gpuBase[job] = gpuRun;
             ctx.envBase[job] = envRun;
-            cpuRun += (end - begin) - stage.JobGpuCount()[job] -
+            partRows += stage.JobMemberCount()[job];
+            cpuRun += stage.JobMemberCount()[job] - stage.JobGpuCount()[job] -
                       stage.JobEnvCount()[job];
             gpuRun += stage.JobGpuCount()[job];
             envRun += stage.JobEnvCount()[job];
         }
         // The first part stands for the block: extrapolate its GPU share.
-        const uint32_t partRows = activeCount * j1 / ctx.jobCount -
-                                  activeCount * j0 / ctx.jobCount;
         if (part == 0u && partRows != 0u &&
             static_cast<uint64_t>(gpuRun + envRun) * activeCount / partRows <
                 stage.MinimumVoices()) {
@@ -605,7 +648,8 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
         uint32_t envUploads = 0u;
         bool ok = true;
         for (uint32_t job = j0; job < j1 && ok; ++job) {
-            const uint32_t begin = activeCount * job / ctx.jobCount;
+            const uint32_t begin = static_cast<uint32_t>(
+                static_cast<uint64_t>(ctx.capacity) * job / ctx.jobCount);
             const uint32_t count = stage.JobUploadCount()[job];
             const uint32_t envCount = stage.JobEnvUploadCount()[job];
             uploads += count;
@@ -616,9 +660,11 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
         }
         stage.MutableStats().uploadMicros += GpuStage::NowMicros() - uploadStart;
         if (ok) {
-            SortGpuRows(ctx, stage.List() + sStart, gpuRun - sStart,
+            SortGpuRows(ctx, stage.Order() + sStart, stage.List() + sStart,
+                        stage.Inv() + sStart, sStart, gpuRun - sStart,
                         outputLeft, outputRight);
-            SortGpuRows(ctx, stage.EnvList() + eStart, envRun - eStart,
+            SortGpuRows(ctx, stage.EnvOrder() + eStart, stage.EnvList() + eStart,
+                        stage.EnvInv() + eStart, eStart, envRun - eStart,
                         outputLeft, outputRight);
         }
         ok = ok && stage.SubmitPart(sStart, gpuRun - sStart, eStart,
@@ -636,6 +682,17 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
         }
         ++gpuPartCount_;
         ++gpuSubmittedParts_;
+    }
+    // The CPU rows, in active-list order (the order they render and mix in
+    // without the stage).
+    {
+        const uint8_t* flags = stage.Flags();
+        const uint32_t* active = voices.activeList_;
+        uint32_t* cpuOut = stage.CpuRows();
+        for (uint32_t i = 0u; i < activeCount; ++i) {
+            const uint32_t h = active[i];
+            if ((flags[h] & 3u) == 0u) *cpuOut++ = h;
+        }
     }
     submitted = true;
     counters.cpuRows += cpuRun;

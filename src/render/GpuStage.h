@@ -99,11 +99,12 @@ public:
     void SetSortByRegion(bool on) { sortByRegion_ = on; }
     bool SortByRegion() const { return sortByRegion_; }
     // The store position a row reads at block start, in 64-frame steps, with the
-    // handle: the sort entry (key in the high word).
-    static uint64_t SortEntry(uint32_t handle, uint32_t sampleStart, uint32_t phaseIdx) {
+    // row's index in the list being sorted: the sort entry (key in the high
+    // word).
+    static uint64_t SortEntry(uint32_t index, uint32_t sampleStart, uint32_t phaseIdx) {
         const uint32_t position = sampleStart + phaseIdx;
         const uint32_t key = (std::min)(position >> 6, 0xFFFFFFu);
-        return (static_cast<uint64_t>(key) << 32) | handle;
+        return (static_cast<uint64_t>(key) << 32) | index;
     }
     static constexpr uint32_t kSortBuckets = 4096u;
     // Scratch of the parallel sort: two entry arrays and one histogram of
@@ -114,20 +115,28 @@ public:
     uint32_t SortCapacity() const { return static_cast<uint32_t>(sortA_.size()); }
     void AddSortMicros(uint64_t micros) { stats_.sortMicros += micros; }
 
-    // Stable counting sort of rows[0, count) by the store position each row
-    // reads at block start, in 64-frame (one cache line) steps: two 12-bit
-    // passes.  `sampleStart` and `phaseIdx` are the voice pool's per-handle
-    // columns (anything indexable by handle).
+    // Writes rows[0, count) to dst[0, count) in submit order and inv[k] = base +
+    // the position row k landed at.  Submit order is a stable counting sort by
+    // the store position each row reads at block start, in 64-frame (one cache
+    // line) steps (two 12-bit passes), or the input order when sorting is off
+    // or the list is short.  `sampleStart` and `phaseIdx` are the voice pool's
+    // per-handle columns (anything indexable by handle).
     template <class Starts, class Phases>
-    void SortRows(uint32_t* rows, uint32_t count, const Starts& sampleStart,
-                  const Phases& phaseIdx) {
-        if (!sortByRegion_ || count < 64u || count > sortA_.size()) return;
+    void SortRows(const uint32_t* rows, uint32_t* dst, uint32_t* inv, uint32_t base,
+                  uint32_t count, const Starts& sampleStart, const Phases& phaseIdx) {
+        if (!sortByRegion_ || count < 64u || count > sortA_.size()) {
+            for (uint32_t k = 0u; k < count; ++k) {
+                dst[k] = rows[k];
+                inv[k] = base + k;
+            }
+            return;
+        }
         const uint64_t start = NowMicros();
         uint64_t* a = sortA_.data();
         uint64_t* b = sortB_.data();
         for (uint32_t i = 0u; i < count; ++i) {
             const uint32_t h = rows[i];
-            a[i] = SortEntry(h, sampleStart[h], phaseIdx[h]);
+            a[i] = SortEntry(i, sampleStart[h], phaseIdx[h]);
         }
         uint32_t counts[4096];
         for (uint32_t shift = 32u; shift <= 44u; shift += 12u) {
@@ -143,7 +152,11 @@ public:
                 b[counts[(a[i] >> shift) & 4095u]++] = a[i];
             std::swap(a, b);
         }
-        for (uint32_t i = 0u; i < count; ++i) rows[i] = static_cast<uint32_t>(a[i]);
+        for (uint32_t p = 0u; p < count; ++p) {
+            const uint32_t k = static_cast<uint32_t>(a[p]);
+            dst[p] = rows[k];
+            inv[k] = base + p;
+        }
         stats_.sortMicros += NowMicros() - start;
     }
 
@@ -187,8 +200,12 @@ public:
                 residentKind_.assign(handleCapacity, 0u);
                 flags_.assign(handleCapacity, 0u);
                 list_.assign(handleCapacity, 0u);
+                order_.assign(handleCapacity, 0u);
+                inv_.assign(handleCapacity, 0u);
                 upload_.assign(handleCapacity, gpu::UploadRecord{});
                 envList_.assign(handleCapacity, 0u);
+                envOrder_.assign(handleCapacity, 0u);
+                envInv_.assign(handleCapacity, 0u);
                 envUpload_.assign(handleCapacity, gpu::EnvUploadRecord{});
                 retire_.assign(handleCapacity, RetireRec{});
                 cross_.assign(handleCapacity, 0u);
@@ -228,10 +245,13 @@ public:
     }
 
     // Per-block scratch (valid after a successful Prepare).
-    // Row kinds in Flags(): 0 = CPU, kKindSustained, kKindEnvelope.  A row's
-    // residency is valid only for the kind it was uploaded as.
+    // Flags() is indexed by handle.  Row kinds in the low bits: 0 = CPU,
+    // kKindSustained, kKindEnvelope.  A row's residency is valid only for the
+    // kind it was uploaded as.
     static constexpr uint8_t kKindSustained = 1u;
     static constexpr uint8_t kKindEnvelope = 2u;
+    // Flag bit: the handle is in this block's active list.
+    static constexpr uint8_t kMember = 0x40u;
     // Flag bit: the row was classified from scratch, so pass 2 must compare it
     // with its resident copy (a quick-classified resident row needs nothing).
     static constexpr uint8_t kNeedsCheck = 0x80u;
@@ -242,8 +262,16 @@ public:
     uint32_t* Resident() { return resident_.data(); }
     uint8_t* ResidentKind() { return residentKind_.data(); }
     uint8_t* Flags() { return flags_.data(); }
+    // The two lists in submit order (what the GPU renders and reads back by
+    // position) ...
     uint32_t* List() { return list_.data(); }
     uint32_t* EnvList() { return envList_.data(); }
+    // ... the same rows in ascending handle order, and for each of those the
+    // position of its result in the submit-order list.
+    uint32_t* Order() { return order_.data(); }
+    uint32_t* EnvOrder() { return envOrder_.data(); }
+    uint32_t* Inv() { return inv_.data(); }
+    uint32_t* EnvInv() { return envInv_.data(); }
     gpu::UploadRecord* UploadScratch() { return upload_.data(); }
     gpu::EnvUploadRecord* EnvUploadScratch() { return envUpload_.data(); }
     RetireRec* RetireScratch() { return retire_.data(); }
@@ -251,6 +279,7 @@ public:
     // The CPU rows of a block that has GPU rows (the CPU job stage reads them).
     uint32_t* CpuRows() { return cpuRows_.data(); }
     uint32_t* JobCrossCount() { return jobCross_; }
+    uint32_t* JobMemberCount() { return jobMember_; }
     uint32_t* JobGpuCount() { return jobGpu_; }
     uint32_t* JobEnvCount() { return jobEnv_; }
     uint32_t* JobUploadCount() { return jobUpload_; }
@@ -367,6 +396,10 @@ public:
     std::vector<uint8_t> flags_;
     std::vector<uint32_t> list_;
     std::vector<uint32_t> envList_;
+    std::vector<uint32_t> order_;
+    std::vector<uint32_t> envOrder_;
+    std::vector<uint32_t> inv_;
+    std::vector<uint32_t> envInv_;
     std::vector<gpu::UploadRecord> upload_;
     std::vector<gpu::EnvUploadRecord> envUpload_;
     const float* mixOut_ = nullptr;
@@ -386,6 +419,7 @@ public:
     uint32_t jobTimeline_[kMaxJobs] = {};
     uint32_t jobRetire_[kMaxJobs] = {};
     uint32_t jobCross_[kMaxJobs] = {};
+    uint32_t jobMember_[kMaxJobs] = {};
 public:
     GpuStageStats& MutableStats() { return stats_; }
 private:
