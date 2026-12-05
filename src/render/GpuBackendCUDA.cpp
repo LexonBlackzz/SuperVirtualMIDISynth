@@ -11,6 +11,7 @@
 #include "render/GpuBackend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -103,6 +104,37 @@ struct CuFns {
     CUresult (SVMS_CUAPI* GetErrorName)(CUresult, const char**) = nullptr;
 };
 
+// Shared issuer.  Every shard's backend shares the device's primary context,
+// and the driver takes one lock per call on it: with many shards most of a
+// launch was spent waiting for that lock (77 us on average, single launches up
+// to 6 ms at 16 shards).  So a shard only stages its part and queues a job;
+// whichever thread holds the issue lock makes the CUDA calls of every queued
+// job, its own and the other shards', in queue order.  The driver lock is never
+// contended, and no shard waits for another's calls: a shard that finds the
+// issue lock taken leaves its job to the holder.
+class CudaBackend;
+
+enum IssueKind : uint32_t { kIssuePart, kIssueWake, kIssueDrained };
+
+struct IssueJob {
+    CudaBackend* backend;
+    IssueKind kind;
+    uint32_t part;
+};
+
+struct Issuer {
+    static constexpr uint32_t kRing = 4096u;   // a power of two
+    std::mutex queueLock;
+    IssueJob ring[kRing];
+    uint32_t head = 0u, tail = 0u;            // guarded by queueLock
+    std::mutex issueLock;
+};
+
+Issuer& TheIssuer() {
+    static Issuer issuer;
+    return issuer;
+}
+
 class CudaBackend final : public Backend {
 public:
     ~CudaBackend() override { Shutdown(); }
@@ -150,6 +182,11 @@ private:
         bool submitted = false;
         uint32_t count = 0u, envCount = 0u, frames = 0u;
         uint32_t listBase = 0u, envBase = 0u;
+        // What the issuer launches, written before the part's job is queued.
+        uint32_t scatterBase = 0u, scatterCount = 0u;
+        uint32_t envScatterBase = 0u, envScatterCount = 0u;
+        uint32_t groupBase = 0u, groups = 0u, envGroups = 0u, retireBits = 0u;
+        uint64_t seq = 0u;       // the part's job number (issued_ counts them)
     };
 
     bool Ok(CUresult r, const char* what);
@@ -158,9 +195,16 @@ private:
     bool AllocHost(Host which, size_t bytes);
     void FreeAll();
     void Shutdown();
-    bool Launch(CUfunction f, uint32_t blocks, uint32_t threads, void** args);
+    CUresult Kernel(CUfunction f, uint32_t blocks, uint32_t threads, void** args);
     bool Drained();
     static void SVMS_CUAPI Wake(void* self);
+    // Issuer side.  Queue returns false when the ring is full.
+    bool Queue(IssueKind kind, uint32_t part);
+    static void Pump(CudaBackend* self);
+    void Issue(IssueKind kind, uint32_t part);
+    CUresult IssuePart(uint32_t part, const char*& what);
+    void Flush();
+    bool IssueFailed();
 
     CuFns cu_;
 #if defined(_WIN32)
@@ -179,6 +223,15 @@ private:
     // (draining_) the staging and lists are still being read.
     CUevent drained_ = nullptr;
     bool draining_ = false;
+    uint64_t drainedSeq_ = 0u;
+    // Jobs queued by this backend (on its own thread) and issued (by any).
+    uint64_t queued_ = 0u;
+    std::atomic<uint64_t> issued_{0u};
+    // The first error an issued call returned; the backend's own thread folds
+    // it into name_.
+    std::atomic<CUresult> issueError_{CUDA_SUCCESS};
+    const char* issueWhat_ = "";
+    bool issueReported_ = false;
     std::mutex wakeMutex_;
     std::condition_variable wakeCv_;
     uint64_t wakesDone_ = 0u;    // guarded by wakeMutex_
@@ -388,6 +441,7 @@ bool CudaBackend::AllocHost(Host which, size_t bytes) {
 
 bool CudaBackend::UploadStore(const int16_t* data, uint32_t frames) {
     if (!Bind()) return false;
+    Flush();   // queued kernels read the store
     cu_.StreamSynchronize(stream_);
     // frames + 8 elements are readable (the sample-store padding contract);
     // whole 32-bit words only.
@@ -402,6 +456,7 @@ bool CudaBackend::Reserve(uint32_t handleCapacity, uint32_t maxFrames) {
     if (!Bind()) return false;
     if (handleCapacity == handleCapacity_ && maxFrames == maxFrames_) return true;
     Abandon();
+    Flush();
     cu_.StreamSynchronize(stream_);
     const size_t cap = handleCapacity;
     // Sustained and envelope rows each round their last group up (each part
@@ -428,10 +483,10 @@ bool CudaBackend::Reserve(uint32_t handleCapacity, uint32_t maxFrames) {
     return true;
 }
 
-bool CudaBackend::Launch(CUfunction f, uint32_t blocks, uint32_t threads,
-                         void** args) {
-    return Ok(cu_.LaunchKernel(f, blocks, 1u, 1u, threads, 1u, 1u, 0u, stream_,
-                               args, nullptr), "launch");
+CUresult CudaBackend::Kernel(CUfunction f, uint32_t blocks, uint32_t threads,
+                             void** args) {
+    return cu_.LaunchKernel(f, blocks, 1u, 1u, threads, 1u, 1u, 0u, stream_, args,
+                            nullptr);
 }
 
 // The kernels read the staged records and the lists in place, and both are
@@ -441,6 +496,11 @@ bool CudaBackend::Launch(CUfunction f, uint32_t blocks, uint32_t threads,
 // it rows mixed from two voices, which can index outside the sample store.
 bool CudaBackend::Drained() {
     if (!draining_) return true;
+    if (issued_.load(std::memory_order_acquire) < drainedSeq_) {
+        Pump(this);
+        if (issued_.load(std::memory_order_acquire) < drainedSeq_) return false;
+    }
+    if (IssueFailed()) return false;
     const CUresult r = cu_.EventQuery(drained_);
     if (r == CUDA_ERROR_NOT_READY) return false;
     draining_ = false;
@@ -482,73 +542,35 @@ bool CudaBackend::Submit(const uint32_t* list, uint32_t count,
         frames > maxFrames_ || partsSubmitted_ >= kMaxParts) {
         return false;
     }
+    if (IssueFailed()) return false;
     const uint32_t part = partsSubmitted_;
     Part& p = parts_[part];
     const uint32_t groups = (count + kGroup - 1u) / kGroup;
     const uint32_t envGroups = (envCount + kGroup - 1u) / kGroup;
-    if (uploadCursor_ != uploadSent_) {
-        const uint32_t n = uploadCursor_ - uploadSent_;
-        CUdeviceptr rows = buf_[kRows], up = hostDev_[kUploadSend], state = buf_[kState];
-        uint32_t cnt = n, base = uploadSent_;
-        void* args[] = {&rows, &up, &state, &cnt, &base};
-        if (!Launch(fnScatter_, (n + 15u) / 16u, 256u, args)) return false;
-        uploadSent_ = uploadCursor_;
-    }
-    if (envUploadCursor_ != envUploadSent_) {
-        const uint32_t n = envUploadCursor_ - envUploadSent_;
-        CUdeviceptr rows = buf_[kEnvRows], up = hostDev_[kEnvUploadSend], state = buf_[kState],
-                    timeline = buf_[kTimeline];
-        uint32_t cnt = n, base = envUploadSent_;
-        void* args[] = {&rows, &up, &state, &timeline, &cnt, &base};
-        if (!Launch(fnEnvScatter_, (n + 7u) / 8u, 288u, args)) return false;
-        envUploadSent_ = envUploadCursor_;
-    }
     std::memcpy(static_cast<uint32_t*>(host_[kListHost]) + listBase_, list,
                 static_cast<size_t>(count) * 4u);
     std::memcpy(static_cast<uint32_t*>(host_[kEnvListHost]) + envBase_, envList,
                 static_cast<size_t>(envCount) * 4u);
+    p.scatterBase = uploadSent_;
+    p.scatterCount = uploadCursor_ - uploadSent_;
+    p.envScatterBase = envUploadSent_;
+    p.envScatterCount = envUploadCursor_ - envUploadSent_;
     p.voiceTimed = profile_ && count != 0u;
     p.envTimed = profile_ && envCount != 0u;
-    if (count != 0u) {
-        CUdeviceptr store = buf_[kStore], rows = buf_[kRows], listv = hostDev_[kListHost],
-                    dyn = hostDev_[kDynRead], state = buf_[kState], partial = buf_[kPartial];
-        uint32_t n = count, f = frames, lb = listBase_, gb = groupBase_;
-        void* args[] = {&store, &rows, &listv, &dyn, &state, &partial, &n, &f, &lb, &gb};
-        if (p.voiceTimed) cu_.EventRecord(p.timed[0], stream_);
-        if (!Launch(fnVoice_, groups, kGroup, args)) return false;
-        if (p.voiceTimed) cu_.EventRecord(p.timed[1], stream_);
-    }
-    if (envCount != 0u) {
-        CUdeviceptr store = buf_[kStore], erows = buf_[kEnvRows],
-                    elist = hostDev_[kEnvListHost], edyn = hostDev_[kEnvDynRead],
-                    state = buf_[kState], partial = buf_[kPartial], timeline = buf_[kTimeline];
-        uint32_t retireBits = 0u;
-        std::memcpy(&retireBits, &retireThreshold, sizeof(retireBits));
-        uint32_t n = envCount, f = frames, eb = envBase_, gb = groupBase_ + groups;
-        void* args[] = {&store, &erows, &elist, &edyn, &state, &partial, &n, &f,
-                        &eb, &gb, &retireBits, &timeline};
-        if (p.envTimed) cu_.EventRecord(p.timed[4], stream_);
-        if (!Launch(fnEnv_, envGroups, kGroup, args)) return false;
-        if (p.envTimed) cu_.EventRecord(p.timed[5], stream_);
-    }
-    {
-        CUdeviceptr partial = buf_[kPartial], mix = hostDev_[kMixRead];
-        uint32_t f = frames, g = groups + envGroups, gf = groupBase_,
-                 mb = part * frames * 2u;
-        void* args[] = {&partial, &mix, &f, &g, &gf, &mb};
-        if (profile_) cu_.EventRecord(p.timed[2], stream_);
-        if (!Launch(fnReduce_, (frames * 2u + 63u) / 64u, 64u, args)) return false;
-        if (profile_) cu_.EventRecord(p.timed[3], stream_);
-    }
-    // The kernels wrote mix and dynamic state into mapped host memory; they
-    // are visible once the event has passed.
-    if (!Ok(cu_.EventRecord(p.done, stream_), "event record")) return false;
-    p.submitted = true;
     p.count = count;
     p.envCount = envCount;
     p.frames = frames;
     p.listBase = listBase_;
     p.envBase = envBase_;
+    p.groupBase = groupBase_;
+    p.groups = groups;
+    p.envGroups = envGroups;
+    std::memcpy(&p.retireBits, &retireThreshold, sizeof(p.retireBits));
+    if (!Queue(kIssuePart, part)) return false;
+    p.seq = queued_;
+    p.submitted = true;
+    uploadSent_ = uploadCursor_;
+    envUploadSent_ = envUploadCursor_;
     listBase_ += count;
     envBase_ += envCount;
     groupBase_ += groups + envGroups;
@@ -556,20 +578,161 @@ bool CudaBackend::Submit(const uint32_t* list, uint32_t count,
     if (last) {
         uploadCursor_ = envUploadCursor_ = uploadSent_ = envUploadSent_ = 0u;
     }
+    Pump(this);
+    return true;
+}
+
+// The part's calls: the record scatters, both render kernels and the
+// reduction, then the done event.  The kernels write mix and dynamic state into
+// mapped host memory, visible once that event has passed.
+CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
+    const Part& p = parts_[part];
+    CUresult r = CUDA_SUCCESS;
+    what = "launch";
+    if (p.scatterCount != 0u) {
+        CUdeviceptr rows = buf_[kRows], up = hostDev_[kUploadSend], state = buf_[kState];
+        uint32_t cnt = p.scatterCount, base = p.scatterBase;
+        void* args[] = {&rows, &up, &state, &cnt, &base};
+        if ((r = Kernel(fnScatter_, (cnt + 15u) / 16u, 256u, args)) != CUDA_SUCCESS) return r;
+    }
+    if (p.envScatterCount != 0u) {
+        CUdeviceptr rows = buf_[kEnvRows], up = hostDev_[kEnvUploadSend], state = buf_[kState],
+                    timeline = buf_[kTimeline];
+        uint32_t cnt = p.envScatterCount, base = p.envScatterBase;
+        void* args[] = {&rows, &up, &state, &timeline, &cnt, &base};
+        if ((r = Kernel(fnEnvScatter_, (cnt + 7u) / 8u, 288u, args)) != CUDA_SUCCESS) return r;
+    }
+    if (p.count != 0u) {
+        CUdeviceptr store = buf_[kStore], rows = buf_[kRows], listv = hostDev_[kListHost],
+                    dyn = hostDev_[kDynRead], state = buf_[kState], partial = buf_[kPartial];
+        uint32_t n = p.count, f = p.frames, lb = p.listBase, gb = p.groupBase;
+        void* args[] = {&store, &rows, &listv, &dyn, &state, &partial, &n, &f, &lb, &gb};
+        if (p.voiceTimed) cu_.EventRecord(p.timed[0], stream_);
+        if ((r = Kernel(fnVoice_, p.groups, kGroup, args)) != CUDA_SUCCESS) return r;
+        if (p.voiceTimed) cu_.EventRecord(p.timed[1], stream_);
+    }
+    if (p.envCount != 0u) {
+        CUdeviceptr store = buf_[kStore], erows = buf_[kEnvRows],
+                    elist = hostDev_[kEnvListHost], edyn = hostDev_[kEnvDynRead],
+                    state = buf_[kState], partial = buf_[kPartial], timeline = buf_[kTimeline];
+        uint32_t n = p.envCount, f = p.frames, eb = p.envBase, gb = p.groupBase + p.groups,
+                 retireBits = p.retireBits;
+        void* args[] = {&store, &erows, &elist, &edyn, &state, &partial, &n, &f,
+                        &eb, &gb, &retireBits, &timeline};
+        if (p.envTimed) cu_.EventRecord(p.timed[4], stream_);
+        if ((r = Kernel(fnEnv_, p.envGroups, kGroup, args)) != CUDA_SUCCESS) return r;
+        if (p.envTimed) cu_.EventRecord(p.timed[5], stream_);
+    }
+    {
+        CUdeviceptr partial = buf_[kPartial], mix = hostDev_[kMixRead];
+        uint32_t f = p.frames, g = p.groups + p.envGroups, gf = p.groupBase,
+                 mb = part * p.frames * 2u;
+        void* args[] = {&partial, &mix, &f, &g, &gf, &mb};
+        if (profile_) cu_.EventRecord(p.timed[2], stream_);
+        if ((r = Kernel(fnReduce_, (f * 2u + 63u) / 64u, 64u, args)) != CUDA_SUCCESS) return r;
+        if (profile_) cu_.EventRecord(p.timed[3], stream_);
+    }
+    what = "event record";
+    return cu_.EventRecord(p.done, stream_);
+}
+
+bool CudaBackend::Queue(IssueKind kind, uint32_t part) {
+    Issuer& q = TheIssuer();
+    std::lock_guard<std::mutex> lock(q.queueLock);
+    if (q.tail - q.head >= Issuer::kRing) return false;
+    q.ring[q.tail++ & (Issuer::kRing - 1u)] = IssueJob{this, kind, part};
+    ++queued_;
+    return true;
+}
+
+// Issues queued jobs while this thread holds the issue lock.  A job queued
+// after the holder's last look is caught by its look after unlocking.
+void CudaBackend::Pump(CudaBackend* self) {
+    Issuer& q = TheIssuer();
+    if (!self->Bind()) return;
+    for (;;) {
+        if (!q.issueLock.try_lock()) return;
+        CUcontext current = self->ctx_;
+        for (;;) {
+            IssueJob job;
+            {
+                std::lock_guard<std::mutex> lock(q.queueLock);
+                if (q.head == q.tail) break;
+                job = q.ring[q.head++ & (Issuer::kRing - 1u)];
+            }
+            if (job.backend->ctx_ != current) {
+                current = job.backend->ctx_;
+                job.backend->cu_.CtxSetCurrent(current);
+            }
+            job.backend->Issue(job.kind, job.part);
+        }
+        if (current != self->ctx_) self->cu_.CtxSetCurrent(self->ctx_);
+        q.issueLock.unlock();
+        std::lock_guard<std::mutex> lock(q.queueLock);
+        if (q.head == q.tail) return;
+    }
+}
+
+void CudaBackend::Issue(IssueKind kind, uint32_t part) {
+    if (issueError_.load(std::memory_order_relaxed) == CUDA_SUCCESS) {
+        const char* what = "";
+        CUresult r = CUDA_SUCCESS;
+        if (kind == kIssuePart) {
+            r = IssuePart(part, what);
+        } else if (kind == kIssueWake) {
+            what = "notify";
+            r = cu_.StreamWaitEvent(notify_, parts_[part].done, 0u);
+            if (r == CUDA_SUCCESS) r = cu_.LaunchHostFunc(notify_, &CudaBackend::Wake, this);
+        } else {
+            what = "abandon";
+            r = cu_.EventRecord(drained_, stream_);
+        }
+        if (r != CUDA_SUCCESS) {
+            issueWhat_ = what;
+            issueError_.store(r, std::memory_order_release);
+            // Through the mutex, so a Collect between its check and its wait
+            // still gets the notification.
+            { std::lock_guard<std::mutex> lock(wakeMutex_); }
+            wakeCv_.notify_all();
+        }
+    }
+    // The last touch: once issued_ covers every queued job, Shutdown may run.
+    issued_.fetch_add(1u, std::memory_order_release);
+}
+
+void CudaBackend::Flush() {
+    while (issued_.load(std::memory_order_acquire) < queued_) {
+        Pump(this);
+        std::this_thread::yield();
+    }
+}
+
+bool CudaBackend::IssueFailed() {
+    const CUresult r = issueError_.load(std::memory_order_acquire);
+    if (r == CUDA_SUCCESS) return false;
+    if (!issueReported_) {
+        issueReported_ = true;
+        Ok(r, issueWhat_);
+    }
     return true;
 }
 
 void CudaBackend::Abandon() {
     // The GPU may still finish the parts in flight; nothing reads the results,
     // and the next block's work queues behind them on the same stream.
-    if (partsSubmitted_ > partsCollected_ && Bind()) {
-        draining_ = true;
-        Ok(cu_.EventRecord(drained_, stream_), "abandon");
+    if (partsSubmitted_ > partsCollected_) {
+        if (Queue(kIssueDrained, 0u)) {
+            draining_ = true;
+            drainedSeq_ = queued_;
+            Pump(this);
+        } else if (Bind()) {
+            Flush();
+            cu_.StreamSynchronize(stream_);
+        }
     }
-    for (Part& p : parts_) {
-        p.submitted = false;
-        p.count = p.envCount = p.frames = 0u;
-    }
+    // A part's launch parameters stay: its job may not be issued yet (the next
+    // block reuses a part only once Drained says everything has run).
+    for (Part& p : parts_) p.submitted = false;
     partsSubmitted_ = partsCollected_ = 0u;
     listBase_ = envBase_ = groupBase_ = 0u;
     uploadCursor_ = envUploadCursor_ = uploadSent_ = envUploadSent_ = 0u;
@@ -587,6 +750,17 @@ Result CudaBackend::Collect(uint64_t timeoutMicros, const float** mixLR,
     const bool forever = timeoutMicros >= 3600ull * 1000000ull;
     const Clock::time_point deadline =
         forever ? Clock::time_point::max() : start + std::chrono::microseconds(timeoutMicros);
+    // The part's calls may still be queued (another shard is issuing): its
+    // event means nothing until they have been made.
+    while (issued_.load(std::memory_order_acquire) < p.seq) {
+        if (Clock::now() >= deadline) return Result::Late;   // caller abandons
+        Pump(this);
+        _mm_pause();
+    }
+    if (IssueFailed()) {
+        std::fprintf(stderr, "[SVMS] CUDA stage lost: %s\n", name_.c_str());
+        return Result::Lost;
+    }
     // Small blocks finish within tens of microseconds: a short spin catches
     // them without a callback round trip.  Every query takes the driver's
     // context lock, which the other shards need, so the queries back off to
@@ -604,14 +778,16 @@ Result CudaBackend::Collect(uint64_t timeoutMicros, const float** mixLR,
         // it ran) wakes us.  Callbacks run in queue order, so a count of the
         // ones that ran tells whether ours has.
         if (Clock::now() >= deadline) return Result::Late;   // caller abandons
-        if (!Ok(cu_.StreamWaitEvent(notify_, p.done, 0u), "notify wait") ||
-            !Ok(cu_.LaunchHostFunc(notify_, &CudaBackend::Wake, this), "notify")) {
+        if (!Queue(kIssueWake, part)) {
+            Ok(CUDA_ERROR_NOT_READY, "issue queue full");
             std::fprintf(stderr, "[SVMS] CUDA stage lost: %s\n", name_.c_str());
             return Result::Lost;
         }
         const uint64_t ticket = ++wakesSent_;
+        Pump(this);
         std::unique_lock<std::mutex> lock(wakeMutex_);
         while (wakesDone_ < ticket) {
+            if (issueError_.load(std::memory_order_acquire) != CUDA_SUCCESS) break;
             // A failed stream never runs its callback: the event is checked
             // every 100 ms so a lost device ends the wait instead of hanging it.
             const Clock::time_point poll = Clock::now() + std::chrono::milliseconds(100);
@@ -622,6 +798,11 @@ Result CudaBackend::Collect(uint64_t timeoutMicros, const float** mixLR,
             r = cu_.EventQuery(p.done);
             lock.lock();
             if (r != CUDA_ERROR_NOT_READY) break;
+        }
+        lock.unlock();
+        if (IssueFailed()) {
+            std::fprintf(stderr, "[SVMS] CUDA stage lost: %s\n", name_.c_str());
+            return Result::Lost;
         }
         if (r == CUDA_ERROR_NOT_READY) r = CUDA_SUCCESS;   // the callback ran
     }
@@ -671,6 +852,8 @@ void CudaBackend::FreeAll() {
 void CudaBackend::Shutdown() {
     if (!created_) return;
     if (ctx_ && cu_.CtxSetCurrent(ctx_) == CUDA_SUCCESS) {
+        bound_ = false;   // this thread may not be the audio thread
+        Flush();          // no queued job may outlive us
         if (stream_) cu_.StreamSynchronize(stream_);
         // Every pending callback has run once this returns (they point at us).
         if (notify_) cu_.StreamSynchronize(notify_);
