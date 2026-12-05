@@ -32,26 +32,29 @@ static __device__ __forceinline__ float ShflXor(float v, int mask) {
 
 // Reduce-scatter one tile (TILE frames x left/right = eight values per voice)
 // over the warp, then over the warps of the block once per BATCH tiles.
+// `idle` (warp-uniform) says the warp has nothing to add: its sums are zero.
 static __device__ __forceinline__ void ReduceTile(
     const float* ov, u32 tile, u32 tiles, u32 t, u32 outGroup, u32 frames,
-    float* partial, float* shw) {
+    float* partial, float* shw, bool idle = false) {
     const u32 lane32 = t & 31u;
     const u32 warp = t >> 5u;
-    const bool up = (lane32 & 16u) != 0u;
-    float a0, a1, a2, a3;
-    BUTTERFLY(ov[0], ov[4], 16, up, a0)
-    BUTTERFLY(ov[1], ov[5], 16, up, a1)
-    BUTTERFLY(ov[2], ov[6], 16, up, a2)
-    BUTTERFLY(ov[3], ov[7], 16, up, a3)
-    const bool up8 = (lane32 & 8u) != 0u;
-    float c0, c1;
-    BUTTERFLY(a0, a2, 8, up8, c0)
-    BUTTERFLY(a1, a3, 8, up8, c1)
-    const bool up4 = (lane32 & 4u) != 0u;
-    float d;
-    BUTTERFLY(c0, c1, 4, up4, d)
-    d += ShflXor(d, 2);
-    d += ShflXor(d, 1);
+    float d = 0.0f;
+    if (!idle) {
+        const bool up = (lane32 & 16u) != 0u;
+        float a0, a1, a2, a3;
+        BUTTERFLY(ov[0], ov[4], 16, up, a0)
+        BUTTERFLY(ov[1], ov[5], 16, up, a1)
+        BUTTERFLY(ov[2], ov[6], 16, up, a2)
+        BUTTERFLY(ov[3], ov[7], 16, up, a3)
+        const bool up8 = (lane32 & 8u) != 0u;
+        float c0, c1;
+        BUTTERFLY(a0, a2, 8, up8, c0)
+        BUTTERFLY(a1, a3, 8, up8, c1)
+        const bool up4 = (lane32 & 4u) != 0u;
+        BUTTERFLY(c0, c1, 4, up4, d)
+        d += ShflXor(d, 2);
+        d += ShflXor(d, 1);
+    }
     // Lanes 0, 4, ..., 28 now hold the warp sums of values 0..7 of this tile.
     const u32 inBatch = tile & (BATCH - 1u);
     const u32 buf = (tile / BATCH) & 1u;
@@ -275,15 +278,16 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_voice(
 // fully mixed, non-faded, unrotated voice -- release tails, attack and decay
 // stages and one-shots.  One frame at a time, same operation order.
 
-// One interior frame of a released or held-sustained row: the generic machine
-// with the sample pair already loaded.  `pf` is the fraction word of the cursor
-// the frame reads (the caller advances the cursor).
+// One interior frame of an envelope row: the generic machine with the sample
+// pair already loaded.  `pf` is the fraction word of the cursor the frame
+// reads (the caller advances the cursor).
 static __device__ __forceinline__ void EnvFastFrame(
     u32 wa, u32 wb, u32 b, u32 sampleStart, u32 pf, u32 n,
-    u32 stage, bool filt, float a0, float b1, float b2, float twoA0, float mixL,
+    u32& stage, bool filt, float a0, float b1, float b2, float twoA0, float mixL,
     float mixR, float releaseDecay, float retireThreshold,
     float& gain, u32& relRem, float& z1, float& z2, bool& alive, u32& retire,
-    float& oL, float& oR) {
+    float& oL, float& oR, u32& atkRem, u32& decRem, float attackStep,
+    float decaySlope, float targetGain, float sustainLevel) {
     oL = 0.0f;
     oR = 0.0f;
     if (!alive) return;
@@ -312,6 +316,27 @@ static __device__ __forceinline__ void EnvFastFrame(
                 --rr;
                 relFin = rr == 0u;
             }
+        }
+    } else if (stage != 3u) {
+        if (stage == 1u) {
+            if (atkRem > 0u) {
+                g += attackStep;
+                --atkRem;
+                if (g > targetGain) g = targetGain;
+            } else {
+                g = targetGain;
+            }
+            if (atkRem == 0u) stage = decRem > 0u ? 2u : 3u;
+        }
+        if (stage == 2u) {
+            if (decRem > 0u) {
+                g *= decaySlope;
+                --decRem;
+                if (g < sustainLevel) g = sustainLevel;
+            } else {
+                g = sustainLevel;
+            }
+            if (decRem == 0u) stage = 3u;
         }
     }
     gain = g;
@@ -414,7 +439,6 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
     const float kScale = 1.0f / 32768.0f;
     const float retireThreshold = Bf(uRetireBits);
     const u32 kForever = 0xFFFFFFFFu;
-    const bool tlRow = (tlFlags & TL_ACTIVE) != 0u;
     const bool clearLoop = (tlFlags & TL_CLEAR_LOOP) != 0u;
     bool preSustained = (tlFlags & TL_PRE_SUSTAINED) != 0u;
     bool flipped = false;
@@ -426,16 +450,25 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
     bool alive = live;
     u32 retire = 0xFFFFFFu;
     const u32 tiles = (uFrames + TILE - 1u) / TILE;
-    // Four-frame fast path (released and held-sustained rows): the four frames
-    // of the tile are all interior (same sample pair, no wrap, no end of
-    // sample), so the loads can be issued up front.  The envelope, filter and
-    // retirement still run frame by frame in the generic machine's order.  Rows
-    // with a timeline take the frame-by-frame path below.
-    const u32 interiorLimit = loop ? relLoopE : relEnd;
+    // Four-frame fast path: the four frames of the tile are all interior (same
+    // sample pair, no wrap, no end of sample), so the loads can be issued up
+    // front.  The envelope (any stage), filter and retirement still run frame
+    // by frame in the generic machine's order.  A timeline row takes it on
+    // tiles past its start frame that do not hold its release frame (the flip,
+    // the only change of its loop flag, happens between tiles), unless it is
+    // still held as a sustained loop.
     for (u32 tile = 0u; tile < tiles; ++tile) {
+        const u32 n0 = tile * TILE;
+        // A warp none of whose rows is alive and started by the tile's end
+        // (retired rows, rows that start later) only adds its zeros.
+        if (!__any_sync(0xFFFFFFFFu, alive && tlStart < n0 + TILE)) {
+            ReduceTile(nullptr, tile, tiles, t, uGroupBase + g, uFrames, partial, shw, true);
+            continue;
+        }
         float ov[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        bool fast = !tlRow && alive && (stage == 0u || stage == 3u) &&
-                    (tile + 1u) * TILE <= uFrames;
+        bool fast = alive && !preSustained && n0 + TILE <= uFrames && n0 >= tlStart &&
+                    (tlRelease < n0 || tlRelease - n0 >= TILE);
+        const u32 interiorLimit = loop ? relLoopE : relEnd;
         // Cursor positions of frames 1..3 and the one after the tile (exact).
         u32 a1i = pIdx, a1f = pFrac, a2i = 0u, a2f = 0u, a3i = 0u, a3f = 0u;
         u32 a4i = 0u, a4f = 0u;
@@ -460,7 +493,6 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
             const u32 wa2 = store[i2], wb2 = store[i2 + 1u];
             const u32 wa3 = store[i3], wb3 = store[i3 + 1u];
             float oL, oR;
-            const u32 n0 = tile * TILE;
             // The cursor advances with every frame the row was alive for, the
             // retiring frame included (as in the scalar machine).
             const u32 q0f = pFrac;
@@ -468,28 +500,32 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
             EnvFastFrame(wa0, wb0, q0, sampleStart, q0f, n0, stage, filt,
                          a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
                          retireThreshold, gain, relRem, z1, z2, alive,
-                         retire, oL, oR);
+                         retire, oL, oR, atkRem, decRem, attackStep,
+                         decaySlope, targetGain, sustainLevel);
             ov[0] = oL; ov[1] = oR;
             if (live0) { pIdx = a1i; pFrac = a1f; }
             const bool live1 = alive;
             EnvFastFrame(wa1, wb1, q1, sampleStart, a1f, n0 + 1u, stage, filt,
                          a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
                          retireThreshold, gain, relRem, z1, z2, alive,
-                         retire, oL, oR);
+                         retire, oL, oR, atkRem, decRem, attackStep,
+                         decaySlope, targetGain, sustainLevel);
             ov[2] = oL; ov[3] = oR;
             if (live1) { pIdx = a2i; pFrac = a2f; }
             const bool live2 = alive;
             EnvFastFrame(wa2, wb2, q2, sampleStart, a2f, n0 + 2u, stage, filt,
                          a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
                          retireThreshold, gain, relRem, z1, z2, alive,
-                         retire, oL, oR);
+                         retire, oL, oR, atkRem, decRem, attackStep,
+                         decaySlope, targetGain, sustainLevel);
             ov[4] = oL; ov[5] = oR;
             if (live2) { pIdx = a3i; pFrac = a3f; }
             const bool live3 = alive;
             EnvFastFrame(wa3, wb3, q3, sampleStart, a3f, n0 + 3u, stage, filt,
                          a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
                          retireThreshold, gain, relRem, z1, z2, alive,
-                         retire, oL, oR);
+                         retire, oL, oR, atkRem, decRem, attackStep,
+                         decaySlope, targetGain, sustainLevel);
             ov[6] = oL; ov[7] = oR;
             if (live3) { pIdx = a4i; pFrac = a4f; }
         } else {
