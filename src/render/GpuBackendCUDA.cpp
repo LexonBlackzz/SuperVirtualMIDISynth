@@ -163,6 +163,7 @@ private:
     void FreeAll();
     void Shutdown();
     bool Launch(CUfunction f, uint32_t blocks, uint32_t threads, void** args);
+    bool Drained();
     // Queues a copy of host_[src] to buf_[dst], same byte range on both sides.
     bool Send(Buf dst, Host src, size_t offset, size_t bytes, const char* what);
     static void SVMS_CUAPI Wake(void* self);
@@ -180,6 +181,10 @@ private:
     // A long Collect sleeps on wakeCv_ until a callback queued on notify_
     // counts itself into wakesDone_.
     CUstream notify_ = nullptr;
+    // Recorded behind an abandoned block's queued work; while it is pending
+    // (draining_) the staging and lists are still being read.
+    CUevent drained_ = nullptr;
+    bool draining_ = false;
     std::mutex wakeMutex_;
     std::condition_variable wakeCv_;
     uint64_t wakesDone_ = 0u;    // guarded by wakeMutex_
@@ -333,6 +338,10 @@ bool CudaBackend::Init(uint32_t adapterIndex, std::string& error) {
         error = name_;
         return false;
     }
+    if (!Ok(cu_.EventCreate(&drained_, CU_EVENT_DISABLE_TIMING), "event")) {
+        error = name_;
+        return false;
+    }
     profile_ = std::getenv("SVMS_GPU_PROFILE") != nullptr;
     for (Part& p : parts_) {
         if (!Ok(cu_.EventCreate(&p.done, CU_EVENT_DISABLE_TIMING), "event")) {
@@ -434,14 +443,24 @@ bool CudaBackend::Launch(CUfunction f, uint32_t blocks, uint32_t threads,
                                args, nullptr), "launch");
 }
 
+// Queued copies and kernels read the staged records and the lists in place,
+// and both are reused every block, so after an abandoned block they stay
+// untouched until its queued work has run: until then the GPU sits blocks out
+// (the stage renders them on the CPU).  Rewriting them under a queued kernel
+// would hand it rows mixed from two voices, which can index outside the
+// sample store.
+bool CudaBackend::Drained() {
+    if (!draining_) return true;
+    const CUresult r = cu_.EventQuery(drained_);
+    if (r == CUDA_ERROR_NOT_READY) return false;
+    draining_ = false;
+    return Ok(r, "abandoned parts");
+}
+
 // The records are only staged here (the caller uploads per job); Submit sends
-// the part's records in one copy and one scatter per kind.  Staging and the
-// lists are reused every block.  A queued copy or kernel of an abandoned block
-// may read the next block's records or list: harmless, because abandoning
-// clears residency, so every row the next block renders is uploaded again
-// after it in stream order, and any mix of the two blocks' words still names
-// valid handles.
+// the part's records in one copy and one scatter per kind.
 bool CudaBackend::UploadRows(const UploadRecord* records, uint32_t count) {
+    if (!Drained()) return false;
     if (count == 0u) return true;
     if (uploadCursor_ + count > handleCapacity_) return false;
     std::memcpy(static_cast<UploadRecord*>(host_[kUploadSend]) + uploadCursor_, records,
@@ -451,6 +470,7 @@ bool CudaBackend::UploadRows(const UploadRecord* records, uint32_t count) {
 }
 
 bool CudaBackend::UploadEnvRows(const EnvUploadRecord* records, uint32_t count) {
+    if (!Drained()) return false;
     if (count == 0u) return true;
     if (envUploadCursor_ + count > handleCapacity_) return false;
     std::memcpy(static_cast<EnvUploadRecord*>(host_[kEnvUploadSend]) + envUploadCursor_,
@@ -472,7 +492,7 @@ bool CudaBackend::Submit(const uint32_t* list, uint32_t count,
         partsSubmitted_ = partsCollected_ = 0u;
         listBase_ = envBase_ = groupBase_ = 0u;
     }
-    if (!Bind() || listBase_ + count > handleCapacity_ ||
+    if (!Bind() || !Drained() || listBase_ + count > handleCapacity_ ||
         envBase_ + envCount > handleCapacity_ || frames == 0u ||
         frames > maxFrames_ || partsSubmitted_ >= kMaxParts) {
         return false;
@@ -566,6 +586,10 @@ bool CudaBackend::Submit(const uint32_t* list, uint32_t count,
 void CudaBackend::Abandon() {
     // The GPU may still finish the parts in flight; nothing reads the results,
     // and the next block's work queues behind them on the same stream.
+    if (partsSubmitted_ > partsCollected_ && Bind()) {
+        draining_ = true;
+        Ok(cu_.EventRecord(drained_, stream_), "abandon");
+    }
     for (Part& p : parts_) {
         p.submitted = false;
         p.count = p.envCount = p.frames = 0u;
@@ -680,6 +704,9 @@ void CudaBackend::Shutdown() {
                 if (e) cu_.EventDestroy(e);
             p = Part{};
         }
+        if (drained_) cu_.EventDestroy(drained_);
+        drained_ = nullptr;
+        draining_ = false;
         FreeAll();
         if (stream_) cu_.StreamDestroy(stream_);
         if (notify_) cu_.StreamDestroy(notify_);
