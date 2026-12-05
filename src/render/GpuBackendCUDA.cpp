@@ -87,7 +87,6 @@ struct CuFns {
     CUresult (SVMS_CUAPI* MemFreeHost)(void*) = nullptr;
     CUresult (SVMS_CUAPI* MemHostGetDevicePointer)(CUdeviceptr*, void*, unsigned) = nullptr;
     CUresult (SVMS_CUAPI* MemcpyHtoD)(CUdeviceptr, const void*, size_t) = nullptr;
-    CUresult (SVMS_CUAPI* MemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream) = nullptr;
     CUresult (SVMS_CUAPI* LaunchKernel)(CUfunction, unsigned, unsigned, unsigned,
                                         unsigned, unsigned, unsigned, unsigned,
                                         CUstream, void**, void**) = nullptr;
@@ -129,15 +128,12 @@ public:
 
 private:
     enum Buf {
-        kStore, kRows, kPartial, kUpload, kEnvRows, kEnvUpload, kState, kTimeline,
-        kDevBufCount
+        kStore, kRows, kPartial, kEnvRows, kState, kTimeline, kDevBufCount
     };
     // Pinned host memory, mapped into the device.  The kernels read the lists
-    // and write their results (mix, dynamic state) here directly: no copies,
-    // so no copy-engine hand-offs in the part's critical path.  The row
-    // records are copied (each is read once per upload, by a scatter that
-    // reads them strided), from pinned memory: a copy from pageable memory
-    // makes the driver stage it synchronously under its lock.
+    // and the row records, and write their results (mix, dynamic state) here
+    // directly: no copies, so no copy-engine hand-offs in the part's critical
+    // path.
     enum Host {
         kMixRead, kDynRead, kEnvDynRead, kListHost, kEnvListHost,
         kUploadSend, kEnvUploadSend, kHostBufCount
@@ -164,8 +160,6 @@ private:
     void Shutdown();
     bool Launch(CUfunction f, uint32_t blocks, uint32_t threads, void** args);
     bool Drained();
-    // Queues a copy of host_[src] to buf_[dst], same byte range on both sides.
-    bool Send(Buf dst, Host src, size_t offset, size_t bytes, const char* what);
     static void SVMS_CUAPI Wake(void* self);
 
     CuFns cu_;
@@ -265,7 +259,6 @@ bool CudaBackend::Init(uint32_t adapterIndex, std::string& error) {
     SVMS_FETCH(MemFreeHost, "cuMemFreeHost");
     SVMS_FETCH(MemHostGetDevicePointer, "cuMemHostGetDevicePointer_v2");
     SVMS_FETCH(MemcpyHtoD, "cuMemcpyHtoD_v2");
-    SVMS_FETCH(MemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2");
     SVMS_FETCH(LaunchKernel, "cuLaunchKernel");
     SVMS_FETCH(StreamCreate, "cuStreamCreate");
     SVMS_FETCH(StreamDestroy, "cuStreamDestroy_v2");
@@ -419,10 +412,8 @@ bool CudaBackend::Reserve(uint32_t handleCapacity, uint32_t maxFrames) {
         Alloc(kEnvRows, cap * kEnvRowWords * 4u) &&
         Alloc(kState, cap * kDynWords * 4u) &&
         Alloc(kTimeline, cap * 16u) &&
-        Alloc(kEnvUpload, cap * sizeof(EnvUploadRecord)) &&
         Alloc(kRows, cap * kRowWords * 4u) &&
         Alloc(kPartial, groups * maxFrames * 2u * 4u) &&
-        Alloc(kUpload, cap * sizeof(UploadRecord)) &&
         AllocHost(kMixRead, mixBytes) &&
         AllocHost(kDynRead, cap * sizeof(DynOut)) &&
         AllocHost(kEnvDynRead, cap * sizeof(EnvDynOut)) &&
@@ -443,12 +434,11 @@ bool CudaBackend::Launch(CUfunction f, uint32_t blocks, uint32_t threads,
                                args, nullptr), "launch");
 }
 
-// Queued copies and kernels read the staged records and the lists in place,
-// and both are reused every block, so after an abandoned block they stay
-// untouched until its queued work has run: until then the GPU sits blocks out
-// (the stage renders them on the CPU).  Rewriting them under a queued kernel
-// would hand it rows mixed from two voices, which can index outside the
-// sample store.
+// The kernels read the staged records and the lists in place, and both are
+// reused every block, so after an abandoned block they stay untouched until
+// its queued work has run: until then the GPU sits blocks out (the stage
+// renders them on the CPU).  Rewriting them under a queued kernel would hand
+// it rows mixed from two voices, which can index outside the sample store.
 bool CudaBackend::Drained() {
     if (!draining_) return true;
     const CUresult r = cu_.EventQuery(drained_);
@@ -457,8 +447,8 @@ bool CudaBackend::Drained() {
     return Ok(r, "abandoned parts");
 }
 
-// The records are only staged here (the caller uploads per job); Submit sends
-// the part's records in one copy and one scatter per kind.
+// The records are only staged here (the caller uploads per job); Submit
+// scatters the part's records straight from the staging, one kernel per kind.
 bool CudaBackend::UploadRows(const UploadRecord* records, uint32_t count) {
     if (!Drained()) return false;
     if (count == 0u) return true;
@@ -477,11 +467,6 @@ bool CudaBackend::UploadEnvRows(const EnvUploadRecord* records, uint32_t count) 
                 records, static_cast<size_t>(count) * sizeof(EnvUploadRecord));
     envUploadCursor_ += count;
     return true;
-}
-
-bool CudaBackend::Send(Buf dst, Host src, size_t offset, size_t bytes, const char* what) {
-    return Ok(cu_.MemcpyHtoDAsync(buf_[dst] + offset, static_cast<char*>(host_[src]) + offset,
-                                  bytes, stream_), what);
 }
 
 bool CudaBackend::Submit(const uint32_t* list, uint32_t count,
@@ -503,28 +488,19 @@ bool CudaBackend::Submit(const uint32_t* list, uint32_t count,
     const uint32_t envGroups = (envCount + kGroup - 1u) / kGroup;
     if (uploadCursor_ != uploadSent_) {
         const uint32_t n = uploadCursor_ - uploadSent_;
-        if (!Send(kUpload, kUploadSend, static_cast<size_t>(uploadSent_) * sizeof(UploadRecord),
-                  static_cast<size_t>(n) * sizeof(UploadRecord), "row upload")) {
-            return false;
-        }
-        CUdeviceptr rows = buf_[kRows], up = buf_[kUpload], state = buf_[kState];
+        CUdeviceptr rows = buf_[kRows], up = hostDev_[kUploadSend], state = buf_[kState];
         uint32_t cnt = n, base = uploadSent_;
         void* args[] = {&rows, &up, &state, &cnt, &base};
-        if (!Launch(fnScatter_, (n + 63u) / 64u, 64u, args)) return false;
+        if (!Launch(fnScatter_, (n + 15u) / 16u, 256u, args)) return false;
         uploadSent_ = uploadCursor_;
     }
     if (envUploadCursor_ != envUploadSent_) {
         const uint32_t n = envUploadCursor_ - envUploadSent_;
-        if (!Send(kEnvUpload, kEnvUploadSend,
-                  static_cast<size_t>(envUploadSent_) * sizeof(EnvUploadRecord),
-                  static_cast<size_t>(n) * sizeof(EnvUploadRecord), "env row upload")) {
-            return false;
-        }
-        CUdeviceptr rows = buf_[kEnvRows], up = buf_[kEnvUpload], state = buf_[kState],
+        CUdeviceptr rows = buf_[kEnvRows], up = hostDev_[kEnvUploadSend], state = buf_[kState],
                     timeline = buf_[kTimeline];
         uint32_t cnt = n, base = envUploadSent_;
         void* args[] = {&rows, &up, &state, &timeline, &cnt, &base};
-        if (!Launch(fnEnvScatter_, (n + 63u) / 64u, 64u, args)) return false;
+        if (!Launch(fnEnvScatter_, (n + 7u) / 8u, 288u, args)) return false;
         envUploadSent_ = envUploadCursor_;
     }
     std::memcpy(static_cast<uint32_t*>(host_[kListHost]) + listBase_, list,
