@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): the CUDA sort skips a radix pass whose digit is the same for every key of the part
+  Pack records which key bits differ across each job's keys; a 12-bit digit with none of them would leave the order unchanged, so its histogram, scan and scatter are not launched (same permutation, byte-identical audio). Sustained keys almost never need the high pass, and neither do envelope parts whose rows all start at the block start and live through it. 524k, 441 frames: release 72.5 -> 68.4 %, envelope 75.5 -> 71.4 %, sustained 49.6 -> 45.5 % callback p50.
 - 2026-12-06 perf(v3): the GPU scatter pass leaves each resident row its next sort key, so pack no longer reads the row
   Pack read every resident row's 64-byte record only to build its sort key; scatter has the fresh state in cache anyway. A stale key only changes the order the GPU sums voices in (DYHTM nulls at 126 dB against the previous order). 524k, 441 frames: release 75.1 -> 72.5 %, envelope 77.1 -> 75.5 %, sustained 51.8 -> 49.6 % callback p50.
 - 2026-12-06 perf(v3): CUDA envelope tiles whose gains cannot change course run without per-frame bookkeeping.

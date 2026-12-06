@@ -371,6 +371,8 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
     uint32_t uploads = 0u;
     uint32_t envUploads = 0u;
     uint32_t timelineRows = 0u;
+    uint32_t* const keyFirst = keyOut;
+    uint32_t* const envKeyFirst = envKeyOut;
     for (uint32_t h = begin; h < end; ++h) {
         const uint8_t f = flags[h];
         const uint8_t kind = f & 3u;
@@ -507,6 +509,17 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
             if (v.loopMode[h] == 3u) tlFlags |= gpu::kTlClearLoop;
             r.timeline[2] = tlFlags;
         }
+    }
+    uint32_t* bits = stage.JobKeyBits(job);
+    bits[0] = bits[2] = 0xFFFFFFFFu;
+    bits[1] = bits[3] = 0u;
+    for (const uint32_t* k = keyFirst; k < keyOut; ++k) {
+        bits[0] &= *k;
+        bits[1] |= *k;
+    }
+    for (const uint32_t* k = envKeyFirst; k < envKeyOut; ++k) {
+        bits[2] &= *k;
+        bits[3] |= *k;
     }
     stage.JobUploadCount()[job] = uploads;
     stage.JobEnvUploadCount()[job] = envUploads;
@@ -751,10 +764,19 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
                         stage.EnvInv() + eStart, eStart, envRun - eStart,
                         outputLeft, outputRight);
         }
+        uint32_t keyBits[4] = {0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0u};
+        for (uint32_t job = j0; job < j1; ++job) {
+            const uint32_t* bits = stage.JobKeyBits(job);
+            keyBits[0] &= bits[0];
+            keyBits[1] |= bits[1];
+            keyBits[2] &= bits[2];
+            keyBits[3] |= bits[3];
+        }
         ok = ok && stage.SubmitPart(sStart, gpuRun - sStart, eStart,
                                     envRun - eStart, numFrames, uploads,
                                     envUploads, VoiceRetireThreshold(),
-                                    part == 0u, last);
+                                    part == 0u, last, keyBits[1] & ~keyBits[0],
+                                    keyBits[3] & ~keyBits[2]);
         if (!ok) {
             // Nothing has been folded into the SoA yet, so the whole block
             // simply stays on the CPU.

@@ -167,9 +167,12 @@ public:
     }
     bool SupportsTimeline() const override { return true; }
     bool SortsOnDevice() const override { return true; }
-    void SetPartKeys(const uint32_t* keys, const uint32_t* envKeys) override {
+    void SetPartKeys(const uint32_t* keys, const uint32_t* envKeys, uint32_t varying,
+                     uint32_t envVarying) override {
         pendingKeys_ = keys;
         pendingEnvKeys_ = envKeys;
+        pendingVarying_ = varying;
+        pendingEnvVarying_ = envVarying;
     }
 
 private:
@@ -209,6 +212,7 @@ private:
         bool voiceTimed = false;
         bool envTimed = false;
         bool sorted = false, envSorted = false;   // keys came with the part
+        uint32_t varying = 0u, envVarying = 0u;   // key bits that differ
         bool submitted = false;
         uint32_t count = 0u, envCount = 0u, frames = 0u;
         uint32_t listBase = 0u, envBase = 0u;
@@ -235,7 +239,7 @@ private:
     CUresult IssuePart(uint32_t part, const char*& what);
     CUresult IssueSort(CUdeviceptr keysHost, CUdeviceptr keysDev, CUdeviceptr order,
                        CUdeviceptr listHost, CUdeviceptr listDev, uint32_t count,
-                       uint32_t base);
+                       uint32_t base, uint32_t varying);
     void Flush();
     bool IssueFailed();
 
@@ -275,6 +279,8 @@ private:
                fnSortScan_ = nullptr, fnSortScatter_ = nullptr, fnSortDigits_ = nullptr;
     const uint32_t* pendingKeys_ = nullptr;
     const uint32_t* pendingEnvKeys_ = nullptr;
+    uint32_t pendingVarying_ = 0xFFFFFFu;
+    uint32_t pendingEnvVarying_ = 0xFFFFFFu;
     CUdeviceptr buf_[kDevBufCount] = {};
     size_t bufBytes_[kDevBufCount] = {};
     void* host_[kHostBufCount] = {};
@@ -610,6 +616,8 @@ bool CudaBackend::Submit(const uint32_t* list, uint32_t count,
                 static_cast<size_t>(envCount) * 4u);
     p.sorted = pendingKeys_ != nullptr && count != 0u;
     p.envSorted = pendingEnvKeys_ != nullptr && envCount != 0u;
+    p.varying = pendingVarying_;
+    p.envVarying = pendingEnvVarying_;
     if (p.sorted) {
         std::memcpy(static_cast<uint32_t*>(host_[kKeyHost]) + listBase_, pendingKeys_,
                     static_cast<size_t>(count) * 4u);
@@ -678,7 +686,7 @@ CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
         uint32_t sorted = p.sorted ? 1u : 0u;
         if (p.sorted) {
             if ((r = IssueSort(hostDev_[kKeyHost], buf_[kKeys], order, listv, buf_[kListDev],
-                               n, lb)) != CUDA_SUCCESS) {
+                               n, lb, p.varying)) != CUDA_SUCCESS) {
                 what = "sort";
                 return r;
             }
@@ -702,7 +710,7 @@ CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
         uint32_t sorted = p.envSorted ? 1u : 0u;
         if (p.envSorted) {
             if ((r = IssueSort(hostDev_[kEnvKeyHost], buf_[kEnvKeys], order, elist,
-                               buf_[kEnvListDev], n, eb)) != CUDA_SUCCESS) {
+                               buf_[kEnvListDev], n, eb, p.envVarying)) != CUDA_SUCCESS) {
                 what = "sort";
                 return r;
             }
@@ -754,27 +762,35 @@ CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
 }
 
 // Orders list positions [base, base + count) by their keys into
-// order[base, +count): two digit passes of hist, scan, digits and scatter.
-// Pass 0 also copies the list to listDev.
+// order[base, +count): two digit passes of hist, scan, digits and scatter.  A
+// digit that is the same for every key (no `varying` bit in it) would leave
+// the order as it is, so its pass is skipped; one pass always runs, as the
+// first pass also copies the keys and the list to the device.
 CUresult CudaBackend::IssueSort(CUdeviceptr keysHost, CUdeviceptr keysDev, CUdeviceptr order,
                                 CUdeviceptr listHost, CUdeviceptr listDev, uint32_t count,
-                                uint32_t base) {
+                                uint32_t base, uint32_t varying) {
     CUresult r = CUDA_SUCCESS;
     uint32_t tiles = (count + kSortTile - 1u) / kSortTile;
     CUdeviceptr tmp = buf_[kSortTmp], hist = buf_[kTileHist];
     CUdeviceptr totals = hist + size_t(tiles) * kSortDigits * 4u;
+    const bool high = (varying >> 12) != 0u;
+    const bool low = (varying & (kSortDigits - 1u)) != 0u || !high;
+    uint32_t first = 1u;
     for (uint32_t shift = 0u; shift <= 12u; shift += 12u) {
-        CUdeviceptr in = tmp, out = shift == 0u ? tmp : order;
+        if (!(shift == 0u ? low : high)) continue;
+        CUdeviceptr in = tmp, out = shift == 0u && high ? tmp : order;
         uint32_t s = shift;
         void* h[] = {&keysHost, &keysDev, &in, &hist, &count, &base, &s, &tiles,
-                     &listHost, &listDev};
+                     &listHost, &listDev, &first};
         if ((r = Kernel(fnSortHist_, tiles, 256u, h)) != CUDA_SUCCESS) return r;
         void* sc[] = {&hist, &totals, &tiles};
         if ((r = Kernel(fnSortScan_, kSortDigits / 8u, 256u, sc)) != CUDA_SUCCESS) return r;
         void* dg[] = {&totals};
         if ((r = Kernel(fnSortDigits_, 1u, 1024u, dg)) != CUDA_SUCCESS) return r;
-        void* x[] = {&keysDev, &in, &out, &hist, &count, &base, &s, &tiles, &totals};
+        void* x[] = {&keysDev, &in, &out, &hist, &count, &base, &s, &tiles, &totals,
+                     &first};
         if ((r = Kernel(fnSortScatter_, tiles, 256u, x)) != CUDA_SUCCESS) return r;
+        first = 0u;
     }
     return r;
 }

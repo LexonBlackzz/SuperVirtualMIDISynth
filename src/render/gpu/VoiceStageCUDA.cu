@@ -947,13 +947,14 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
 #define SORT_TILE 1024u
 #define SORT_DIGITS 4096u
 
-// Pass 0 (uShift 0) reads the keys from the host and keeps a device copy,
-// indexed by list position, for pass 1.
+// The first pass (uFirst; the low digit's unless only the high digit
+// varies) reads the keys from the host and keeps a device copy, indexed by
+// list position, for the second.
 extern "C" __global__ void __launch_bounds__(256) svms_sort_hist(
     const u32* __restrict__ keysHost, u32* __restrict__ keysDev,
     const u32* __restrict__ valsIn, u32* __restrict__ tileHist,
     u32 uCount, u32 uBase, u32 uShift, u32 uTiles,
-    const u32* __restrict__ listHost, u32* __restrict__ listDev) {
+    const u32* __restrict__ listHost, u32* __restrict__ listDev, u32 uFirst) {
     __shared__ u32 hist[SORT_DIGITS];
     const u32 t = threadIdx.x;
     for (u32 d = t; d < SORT_DIGITS; d += 256u) hist[d] = 0u;
@@ -965,10 +966,10 @@ extern "C" __global__ void __launch_bounds__(256) svms_sort_hist(
         u32 d = 0xFFFFFFFFu;
         if (j < uCount) {
             u32 key;
-            if (uShift == 0u) {
-                // Pass 0 also brings the list into device memory: the render
-                // kernel reads it in key order, which over the bus would be
-                // one transaction per row.
+            if (uFirst != 0u) {
+                // The first pass also brings the list into device memory: the
+                // render kernel reads it in key order, which over the bus
+                // would be one transaction per row.
                 key = keysHost[uBase + j];
                 keysDev[uBase + j] = key;
                 listDev[uBase + j] = listHost[uBase + j];
@@ -1037,7 +1038,8 @@ extern "C" __global__ void __launch_bounds__(1024) svms_sort_digits(u32* __restr
 extern "C" __global__ void __launch_bounds__(256) svms_sort_scatter(
     const u32* __restrict__ keysDev, const u32* __restrict__ valsIn,
     u32* __restrict__ valsOut, const u32* __restrict__ tileHist,
-    u32 uCount, u32 uBase, u32 uShift, u32 uTiles, const u32* __restrict__ starts) {
+    u32 uCount, u32 uBase, u32 uShift, u32 uTiles, const u32* __restrict__ starts,
+    u32 uFirst) {
     __shared__ u32 running[SORT_DIGITS];
     __shared__ u32 digits[256];
     const u32 t = threadIdx.x;
@@ -1050,7 +1052,7 @@ extern "C" __global__ void __launch_bounds__(256) svms_sort_scatter(
         const bool in = j < uCount;
         u32 val = 0u, d = 0xFFFFFFFFu;
         if (in) {
-            val = uShift == 0u ? uBase + j : valsIn[uBase + j];
+            val = uFirst != 0u ? uBase + j : valsIn[uBase + j];
             d = (keysDev[val] >> uShift) & (SORT_DIGITS - 1u);
         }
         digits[t] = d;

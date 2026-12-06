@@ -314,6 +314,9 @@ public:
     uint32_t* JobGpuCount() { return jobGpu_; }
     uint32_t* JobEnvCount() { return jobEnv_; }
     uint32_t* JobUploadCount() { return jobUpload_; }
+    // Per job of pass 2: AND and OR of the sustained and envelope keys it
+    // wrote (sAnd, sOr, eAnd, eOr), for SubmitPart's varying bits.
+    uint32_t* JobKeyBits(uint32_t job) { return jobKeyBits_[job]; }
     uint32_t* JobEnvUploadCount() { return jobEnvUpload_; }
     uint32_t* JobTimelineCount() { return jobTimeline_; }
     uint32_t* JobRetireCount() { return jobRetire_; }
@@ -335,7 +338,7 @@ public:
     bool SubmitPart(uint32_t listOffset, uint32_t listCount, uint32_t envOffset,
                     uint32_t envCount, uint32_t frames, uint32_t uploads,
                     uint32_t envUploads, float retireThreshold, bool first,
-                    bool last) {
+                    bool last, uint32_t keyVarying, uint32_t envKeyVarying) {
         const uint64_t start = NowMicros();
         if (first) submitStart_ = start;
         const bool device = DeviceSorts();
@@ -343,7 +346,8 @@ public:
             // The CPU sort's rule: lists under 64 rows keep their order.
             backend_->SetPartKeys(
                 listCount >= 64u ? orderKey_.data() + listOffset : nullptr,
-                envCount >= 64u ? envOrderKey_.data() + envOffset : nullptr);
+                envCount >= 64u ? envOrderKey_.data() + envOffset : nullptr,
+                keyVarying, envKeyVarying);
         }
         if (!backend_->Submit((device ? order_ : list_).data() + listOffset, listCount,
                               (device ? envOrder_ : envList_).data() + envOffset, envCount,
@@ -457,6 +461,7 @@ public:
     uint32_t jobGpu_[kMaxJobs] = {};
     uint32_t jobEnv_[kMaxJobs] = {};
     uint32_t jobUpload_[kMaxJobs] = {};
+    uint32_t jobKeyBits_[kMaxJobs][4] = {};
     uint32_t jobEnvUpload_[kMaxJobs] = {};
     uint32_t jobTimeline_[kMaxJobs] = {};
     uint32_t jobRetire_[kMaxJobs] = {};

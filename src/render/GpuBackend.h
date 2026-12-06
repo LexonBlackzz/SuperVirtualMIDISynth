@@ -210,7 +210,11 @@ public:
     // render in list order).  The GPU then renders the rows in key order
     // (stable: equal keys keep list order), which only changes the order the
     // voices are summed in; read-back records stay at their list positions.
-    virtual void SetPartKeys(const uint32_t* /*keys*/, const uint32_t* /*envKeys*/) {}
+    // `varying` / `envVarying`: the key bits that differ between the list's
+    // keys (OR ^ AND of them); a sort digit with none of them set is the same
+    // for every row and its pass changes nothing.
+    virtual void SetPartKeys(const uint32_t* /*keys*/, const uint32_t* /*envKeys*/,
+                             uint32_t /*varying*/, uint32_t /*envVarying*/) {}
 
     // Drops every part still in flight (late or failed block); the GPU may
     // finish them but nothing reads the results.
