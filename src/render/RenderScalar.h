@@ -860,6 +860,9 @@ private:
     // LFO check in the item loop, keeping non-vibrato blocks at their
     // pre-vibrato cost.
     bool wvChanVibratoActive_[kChannelCount] = {};
+    // Some channel has ops or vibrato this block (GpuRowBlockOk reads rows'
+    // channels only then).
+    bool gpuChanCheck_ = true;
     // Bit c: channel c has channel ops or a vibrato window this block, so
     // none of its voices is quiet.
     bool wvLeanBlock_ = true;   // leanVoices_ as read at this block's start

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <vector>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -804,6 +805,18 @@ public:
     // renderer that keeps a copy of those fields elsewhere (the GPU stage)
     // refreshes it when this changes.
     uint32_t StaticEpoch() const { return staticEpoch_; }
+    // A compact copy of v.playIndex (UINT32_MAX = none) for the GPU stage's
+    // per-block residency check, which would otherwise read every row's
+    // 64-byte launch record for one word.  Empty until EnablePlayStamps;
+    // from then on every playIndex write keeps it current.
+    void EnablePlayStamps() {
+        if (!playStamps_.empty()) return;
+        playStamps_.resize(v.GetCapacity());
+        for (uint32_t h = 0u; h < v.GetCapacity(); ++h) playStamps_[h] = v.playIndex[h];
+    }
+    const uint32_t* PlayStamps() const {
+        return playStamps_.empty() ? nullptr : playStamps_.data();
+    }
     // Full fold at vintage-exact boundaries (block top, exact-frame dispatch
     // boundaries): mixGain, stealOutputGain, renderGain, steal candidates.
     void FoldStaleChannelMixGains();
@@ -1697,6 +1710,10 @@ private:
                            bool writeRenderGain);
     void FoldMask(uint64_t mask, bool writeRenderGain);
     uint32_t staticEpoch_ = 0u;
+    std::vector<uint32_t> playStamps_;   // see EnablePlayStamps
+    void StampPlay(uint32_t handle, uint32_t playIndex) {
+        if (handle < playStamps_.size()) playStamps_[handle] = playIndex;
+    }
     float ComputeTailLevel(uint32_t tailSlot) const;
     uint32_t SelectStealTailSlot(float outgoingLevel,
                                  bool& replacingHeapRoot);

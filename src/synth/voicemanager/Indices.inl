@@ -282,6 +282,7 @@ inline void VoiceManager::InitializeVoice(VoiceHandle handle, uint8_t channel, u
     v.regionIndex[handle] = UINT16_MAX;
     v.halfBand[handle] = 0u;
     v.playIndex[handle] = UINT32_MAX;
+    StampPlay(handle, UINT32_MAX);
     v.mult[handle] = 1u;
     exclusiveClass_[handle] = 0u;
     exclusiveClassNext_[handle] = -1;
@@ -353,6 +354,7 @@ inline void VoiceManager::InitializePreparedVoice(
     v.nextChannelKeyVoice[handle] = -1;
     v.prevChannelKeyVoice[handle] = -1;
     v.playIndex[handle] = UINT32_MAX;
+    StampPlay(handle, UINT32_MAX);
     v.mult[handle] = 1u;
     playGroupNext_[handle] = -1;
     playGroupPrev_[handle] = -1;

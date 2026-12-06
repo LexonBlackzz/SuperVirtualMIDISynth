@@ -381,6 +381,7 @@ inline bool VoiceManager::Initialize(uint32_t maxVoices, uint32_t sampleRate) {
 
 inline void VoiceManager::Reset() {
     ++stealPeekEpoch_;
+    if (!playStamps_.empty()) playStamps_.assign(v.GetCapacity(), UINT32_MAX);
     const bool wipe = poolDirty_;
     poolDirty_ = false;
     if (wipe) {
@@ -688,6 +689,7 @@ inline bool VoiceManager::GrowCapacity(uint32_t capacity) {
     void* oldMetadataStorage = metadataStorage_;
     VoiceSoA oldVoices = std::move(v);
     v = std::move(grown.v);
+    if (!playStamps_.empty()) playStamps_.resize(v.GetCapacity(), UINT32_MAX);
 
     activeList_ = grown.activeList_;
     activePosition_ = grown.activePosition_;

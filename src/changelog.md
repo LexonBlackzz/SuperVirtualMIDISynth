@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): the GPU stage checks residency against a compact copy of the play indices
+  Classifying a block read every row's 64-byte launch record for its play index and channel. VoiceManager now keeps a 4-byte-per-handle copy of playIndex once the GPU stage asks for it (updated at every playIndex write, the release fork and pool growth), and the channel byte is read only when the block has channel ops or vibrato. Same residency decisions, bit-identical audio. 524k, 441 frames: classify 1.9 -> 1.1 ms per block; sustained 59% -> 55%, release 90% -> 87%, envelope 96% -> 92%.
 - 2026-12-06 perf(v3): sorted CUDA parts copy their results back on the copy engine
   The read-back copy ran as a kernel behind each part's render kernels (1.4 ms per block of PCIe-bound GPU time at 524k release rows); a second stream with cuMemcpyDtoHAsync now overlaps it with the next part. Bit-identical. 524k, 441 frames: release 96% -> 90%, envelope 105% -> 96%, sustained 61.5% -> 59.4%.
 - 2026-12-06 perf(v3): the CUDA stage sorts its rows on the GPU

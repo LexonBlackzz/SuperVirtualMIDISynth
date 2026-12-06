@@ -96,12 +96,15 @@ inline bool RenderScalar::GpuRowBlockOk(const VoiceSoA& v, uint32_t h,
                                         bool timelineOk) const {
     if (!timelineOk && GpuRowHasTimeline(h)) return false;
     if (stagedPending && v.staged[h] != 0u) return false;
-    const uint8_t channelRaw = v.channel[h];
-    const uint32_t channel = channelRaw < kChannelCount ? channelRaw
-                                                        : kChannelCount;
-    if (wvChanOpStart_[channel] != wvChanOpStart_[channel + 1u] ||
-        wvChanVibratoActive_[channel]) {
-        return false;
+    if (gpuChanCheck_) {
+        // Only blocks with channel ops or vibrato read the row's channel.
+        const uint8_t channelRaw = v.channel[h];
+        const uint32_t channel = channelRaw < kChannelCount ? channelRaw
+                                                            : kChannelCount;
+        if (wvChanOpStart_[channel] != wvChanOpStart_[channel + 1u] ||
+            (channel < kChannelCount && wvChanVibratoActive_[channel])) {
+            return false;
+        }
     }
     if (wvExciteHead_ != nullptr && h < wvExciteCapacity_ &&
         wvExciteHead_[h] != UINT32_MAX) {
@@ -301,10 +304,11 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
         uint32_t envelope = 0u;
         uint32_t* resident = stage.Resident();
         const uint8_t* residentKind = stage.ResidentKind();
+        const uint32_t* stamps = c.voices->PlayStamps();
         for (uint32_t h = begin; h < end; ++h) {
             if ((flags[h] & GpuStage::kMember) == 0u) continue;
             ++members;
-            const uint32_t stamp = v.playIndex[h];
+            const uint32_t stamp = stamps != nullptr ? stamps[h] : v.playIndex[h];
             uint8_t kind;
             uint8_t mark = 0u;
             // A resident row whose lifecycle still matches the kind it was
@@ -615,6 +619,11 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
         if (activeCount != 0u) stage.BumpEpoch();
         return 0u;
     }
+    // The residency check reads play indices from the compact copy.
+    voices.EnablePlayStamps();
+    gpuChanCheck_ = wvChanOpStart_[0] != wvChanOpStart_[kChannelCount + 1u];
+    for (uint32_t ch = 0u; ch < kChannelCount; ++ch)
+        gpuChanCheck_ = gpuChanCheck_ || wvChanVibratoActive_[ch];
     GpuPassContext ctx{};
     ctx.renderer = this;
     ctx.voices = &voices;

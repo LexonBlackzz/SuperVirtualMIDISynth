@@ -57,6 +57,7 @@ inline void VoiceManager::SetVoicePlayIndex(VoiceHandle handle,
     if (handle >= maxVoices_) return;
     UnlinkPlayGroup(handle);
     v.playIndex[handle] = playIndex;
+    StampPlay(handle, playIndex);
     if (playIndex == UINT32_MAX) return;
     if (lastLinkedPlayIndex_ == playIndex &&
         lastLinkedPlayVoice_ < maxVoices_ &&
@@ -633,6 +634,7 @@ inline bool VoiceManager::ForkReleasedUnits(
         const int32_t keyNext = v.nextChannelKeyVoice[t];
         const int32_t keyPrev = v.prevChannelKeyVoice[t];
         VoiceSoA::CopyVoice(v, t, v, s);
+        StampPlay(t, v.playIndex[t]);
         v.nextChannelKeyVoice[t] = keyNext;
         v.prevChannelKeyVoice[t] = keyPrev;
         v.state[t] = static_cast<uint8_t>(VoiceState::Active);

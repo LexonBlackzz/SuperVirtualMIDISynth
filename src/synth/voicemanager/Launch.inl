@@ -819,6 +819,7 @@ SVMS_VM_FORCEINLINE bool VoiceManager::TryLaunchSingleVoiceInPlace(
     // A playIndex is unique to this MIDI note-on. The old group has already
     // been unlinked, so SetVoicePlayIndex's second unlink is unnecessary.
     v.playIndex[handle] = playIndex;
+    StampPlay(handle, playIndex);
     lastLinkedPlayIndex_ = playIndex;
     lastLinkedPlayVoice_ = handle;
 
