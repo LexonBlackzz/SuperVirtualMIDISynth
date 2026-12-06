@@ -868,13 +868,6 @@ extern "C" __global__ void __launch_bounds__(1024) svms_sort_digits(u32* __restr
     for (u32 k = 0u; k < 4u; ++k) { totals[t * 4u + k] = run; run += v[k]; }
 }
 
-// Copies uCount 16-byte records (a sorted part's results to the host).
-extern "C" __global__ void __launch_bounds__(256) svms_copy16(
-    const uint4* __restrict__ src, uint4* __restrict__ dst, u32 uCount) {
-    const u32 i = blockIdx.x * 256u + threadIdx.x;
-    if (i < uCount) dst[i] = src[i];
-}
-
 extern "C" __global__ void __launch_bounds__(256) svms_sort_scatter(
     const u32* __restrict__ keysDev, const u32* __restrict__ valsIn,
     u32* __restrict__ valsOut, const u32* __restrict__ tileHist,

@@ -88,6 +88,7 @@ struct CuFns {
     CUresult (SVMS_CUAPI* MemFreeHost)(void*) = nullptr;
     CUresult (SVMS_CUAPI* MemHostGetDevicePointer)(CUdeviceptr*, void*, unsigned) = nullptr;
     CUresult (SVMS_CUAPI* MemcpyHtoD)(CUdeviceptr, const void*, size_t) = nullptr;
+    CUresult (SVMS_CUAPI* MemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream) = nullptr;
     CUresult (SVMS_CUAPI* LaunchKernel)(CUfunction, unsigned, unsigned, unsigned,
                                         unsigned, unsigned, unsigned, unsigned,
                                         CUstream, void**, void**) = nullptr;
@@ -201,6 +202,9 @@ private:
 
     struct Part {
         CUevent done = nullptr;
+        // A sorted part's results are copied to the host on copy_ (the copy
+        // engine) once its kernels have run, overlapping the next part's.
+        CUevent rendered = nullptr, reduced = nullptr;
         CUevent timed[6] = {};   // voice, reduce, env start/stop pairs
         bool voiceTimed = false;
         bool envTimed = false;
@@ -232,7 +236,6 @@ private:
     CUresult IssueSort(CUdeviceptr keysHost, CUdeviceptr keysDev, CUdeviceptr order,
                        CUdeviceptr listHost, CUdeviceptr listDev, uint32_t count,
                        uint32_t base);
-    CUresult Copy16(CUdeviceptr src, CUdeviceptr dst, uint32_t count);
     void Flush();
     bool IssueFailed();
 
@@ -249,6 +252,7 @@ private:
     // A long Collect sleeps on wakeCv_ until a callback queued on notify_
     // counts itself into wakesDone_.
     CUstream notify_ = nullptr;
+    CUstream copy_ = nullptr;
     // Recorded behind an abandoned block's queued work; while it is pending
     // (draining_) the staging and lists are still being read.
     CUevent drained_ = nullptr;
@@ -268,8 +272,7 @@ private:
     uint64_t wakesSent_ = 0u;
     CUfunction fnVoice_ = nullptr, fnEnv_ = nullptr, fnReduce_ = nullptr,
                fnScatter_ = nullptr, fnEnvScatter_ = nullptr, fnSortHist_ = nullptr,
-               fnSortScan_ = nullptr, fnSortScatter_ = nullptr, fnSortDigits_ = nullptr,
-               fnCopy16_ = nullptr;
+               fnSortScan_ = nullptr, fnSortScatter_ = nullptr, fnSortDigits_ = nullptr;
     const uint32_t* pendingKeys_ = nullptr;
     const uint32_t* pendingEnvKeys_ = nullptr;
     CUdeviceptr buf_[kDevBufCount] = {};
@@ -346,6 +349,7 @@ bool CudaBackend::Init(uint32_t adapterIndex, std::string& error) {
     SVMS_FETCH(MemFreeHost, "cuMemFreeHost");
     SVMS_FETCH(MemHostGetDevicePointer, "cuMemHostGetDevicePointer_v2");
     SVMS_FETCH(MemcpyHtoD, "cuMemcpyHtoD_v2");
+    SVMS_FETCH(MemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
     SVMS_FETCH(LaunchKernel, "cuLaunchKernel");
     SVMS_FETCH(StreamCreate, "cuStreamCreate");
     SVMS_FETCH(StreamDestroy, "cuStreamDestroy_v2");
@@ -414,14 +418,14 @@ bool CudaBackend::Init(uint32_t adapterIndex, std::string& error) {
          Ok(cu_.ModuleGetFunction(&fnSortScatter_, module_, "svms_sort_scatter"),
             "svms_sort_scatter") &&
          Ok(cu_.ModuleGetFunction(&fnSortDigits_, module_, "svms_sort_digits"),
-            "svms_sort_digits") &&
-         Ok(cu_.ModuleGetFunction(&fnCopy16_, module_, "svms_copy16"), "svms_copy16");
+            "svms_sort_digits");
     if (!ok) {
         error = name_;
         return false;
     }
     if (!Ok(cu_.StreamCreate(&stream_, CU_STREAM_NON_BLOCKING), "stream") ||
-        !Ok(cu_.StreamCreate(&notify_, CU_STREAM_NON_BLOCKING), "notify stream")) {
+        !Ok(cu_.StreamCreate(&notify_, CU_STREAM_NON_BLOCKING), "notify stream") ||
+        !Ok(cu_.StreamCreate(&copy_, CU_STREAM_NON_BLOCKING), "copy stream")) {
         error = name_;
         return false;
     }
@@ -431,7 +435,9 @@ bool CudaBackend::Init(uint32_t adapterIndex, std::string& error) {
     }
     profile_ = std::getenv("SVMS_GPU_PROFILE") != nullptr;
     for (Part& p : parts_) {
-        if (!Ok(cu_.EventCreate(&p.done, CU_EVENT_DISABLE_TIMING), "event")) {
+        if (!Ok(cu_.EventCreate(&p.done, CU_EVENT_DISABLE_TIMING), "event") ||
+            !Ok(cu_.EventCreate(&p.rendered, CU_EVENT_DISABLE_TIMING), "event") ||
+            !Ok(cu_.EventCreate(&p.reduced, CU_EVENT_DISABLE_TIMING), "event")) {
             error = name_;
             return false;
         }
@@ -499,6 +505,7 @@ bool CudaBackend::Reserve(uint32_t handleCapacity, uint32_t maxFrames) {
     Abandon();
     Flush();
     cu_.StreamSynchronize(stream_);
+    cu_.StreamSynchronize(copy_);
     const size_t cap = handleCapacity;
     // Sustained and envelope rows each round their last group up (each part
     // rounds two kernels' last groups up).
@@ -683,10 +690,6 @@ CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
         if (p.voiceTimed) cu_.EventRecord(p.timed[0], stream_);
         if ((r = Kernel(fnVoice_, p.groups, kGroup, args)) != CUDA_SUCCESS) return r;
         if (p.voiceTimed) cu_.EventRecord(p.timed[1], stream_);
-        if (p.sorted &&
-            (r = Copy16(buf_[kDynDev] + size_t(lb) * sizeof(DynOut),
-                        hostDev_[kDynRead] + size_t(lb) * sizeof(DynOut), n)) != CUDA_SUCCESS)
-            return r;
     }
     if (p.envCount != 0u) {
         CUdeviceptr store = buf_[kStore], erows = buf_[kEnvRows],
@@ -711,11 +714,26 @@ CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
         if (p.envTimed) cu_.EventRecord(p.timed[4], stream_);
         if ((r = Kernel(fnEnv_, p.envGroups, kGroup, args)) != CUDA_SUCCESS) return r;
         if (p.envTimed) cu_.EventRecord(p.timed[5], stream_);
-        if (p.envSorted &&
-            (r = Copy16(buf_[kEnvDynDev] + size_t(eb) * sizeof(EnvDynOut),
-                        hostDev_[kEnvDynRead] + size_t(eb) * sizeof(EnvDynOut),
-                        n * 3u)) != CUDA_SUCCESS)
+    }
+    const bool copies = (p.sorted && p.count != 0u) || (p.envSorted && p.envCount != 0u);
+    if (copies) {
+        what = "result copy";
+        if ((r = cu_.EventRecord(p.rendered, stream_)) != CUDA_SUCCESS ||
+            (r = cu_.StreamWaitEvent(copy_, p.rendered, 0u)) != CUDA_SUCCESS)
             return r;
+        if (p.sorted && p.count != 0u &&
+            (r = cu_.MemcpyDtoHAsync(
+                 static_cast<char*>(host_[kDynRead]) + size_t(p.listBase) * sizeof(DynOut),
+                 buf_[kDynDev] + size_t(p.listBase) * sizeof(DynOut),
+                 size_t(p.count) * sizeof(DynOut), copy_)) != CUDA_SUCCESS)
+            return r;
+        if (p.envSorted && p.envCount != 0u &&
+            (r = cu_.MemcpyDtoHAsync(
+                 static_cast<char*>(host_[kEnvDynRead]) + size_t(p.envBase) * sizeof(EnvDynOut),
+                 buf_[kEnvDynDev] + size_t(p.envBase) * sizeof(EnvDynOut),
+                 size_t(p.envCount) * sizeof(EnvDynOut), copy_)) != CUDA_SUCCESS)
+            return r;
+        what = "launch";
     }
     {
         CUdeviceptr partial = buf_[kPartial], mix = hostDev_[kMixRead];
@@ -727,7 +745,12 @@ CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
         if (profile_) cu_.EventRecord(p.timed[3], stream_);
     }
     what = "event record";
-    return cu_.EventRecord(p.done, stream_);
+    if (!copies) return cu_.EventRecord(p.done, stream_);
+    // Done once both the reduction and the copies have run.
+    if ((r = cu_.EventRecord(p.reduced, stream_)) != CUDA_SUCCESS ||
+        (r = cu_.StreamWaitEvent(copy_, p.reduced, 0u)) != CUDA_SUCCESS)
+        return r;
+    return cu_.EventRecord(p.done, copy_);
 }
 
 // Orders list positions [base, base + count) by their keys into
@@ -754,11 +777,6 @@ CUresult CudaBackend::IssueSort(CUdeviceptr keysHost, CUdeviceptr keysDev, CUdev
         if ((r = Kernel(fnSortScatter_, tiles, 256u, x)) != CUDA_SUCCESS) return r;
     }
     return r;
-}
-
-CUresult CudaBackend::Copy16(CUdeviceptr src, CUdeviceptr dst, uint32_t count) {
-    void* args[] = {&src, &dst, &count};
-    return Kernel(fnCopy16_, (count + 255u) / 256u, 256u, args);
 }
 
 bool CudaBackend::Queue(IssueKind kind, uint32_t part) {
@@ -810,7 +828,10 @@ void CudaBackend::Issue(IssueKind kind, uint32_t part) {
             if (r == CUDA_SUCCESS) r = cu_.LaunchHostFunc(notify_, &CudaBackend::Wake, this);
         } else {
             what = "abandon";
+            // Both streams: abandoned parts may still be copying.
             r = cu_.EventRecord(drained_, stream_);
+            if (r == CUDA_SUCCESS) r = cu_.StreamWaitEvent(copy_, drained_, 0u);
+            if (r == CUDA_SUCCESS) r = cu_.EventRecord(drained_, copy_);
         }
         if (r != CUDA_SUCCESS) {
             issueWhat_ = what;
@@ -980,10 +1001,13 @@ void CudaBackend::Shutdown() {
         bound_ = false;   // this thread may not be the audio thread
         Flush();          // no queued job may outlive us
         if (stream_) cu_.StreamSynchronize(stream_);
+        if (copy_) cu_.StreamSynchronize(copy_);
         // Every pending callback has run once this returns (they point at us).
         if (notify_) cu_.StreamSynchronize(notify_);
         for (Part& p : parts_) {
             if (p.done) cu_.EventDestroy(p.done);
+            if (p.rendered) cu_.EventDestroy(p.rendered);
+            if (p.reduced) cu_.EventDestroy(p.reduced);
             for (CUevent e : p.timed)
                 if (e) cu_.EventDestroy(e);
             p = Part{};
@@ -994,12 +1018,14 @@ void CudaBackend::Shutdown() {
         FreeAll();
         if (stream_) cu_.StreamDestroy(stream_);
         if (notify_) cu_.StreamDestroy(notify_);
+        if (copy_) cu_.StreamDestroy(copy_);
         if (module_) cu_.ModuleUnload(module_);
         cu_.PrimaryCtxRelease(device_);
         cu_.CtxSetCurrent(nullptr);
     }
     stream_ = nullptr;
     notify_ = nullptr;
+    copy_ = nullptr;
     module_ = nullptr;
     ctx_ = nullptr;
     created_ = false;
