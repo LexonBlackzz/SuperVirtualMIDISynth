@@ -408,7 +408,25 @@ inline bool AudioOutput::OpenEndpoint(bool preserveEngineRate,
         return false;
     }
     bufferFrames_ = actualFrames;
-    minBlockFrames_ = largeBlocks_ ? bufferFrames_ / 2u : 0u;
+    // Large blocks: render exactly N = (buffer - period) / 2 frames once N
+    // are free.  A wake comes every device period P, so at most N + P frames
+    // are free when a block starts and at least buffer - N - P = N stay
+    // queued: the block's deadline equals its length and 100 % load is the
+    // real limit.  (Rendering everything free at half the buffer left only
+    // ~buffer/2 - P queued and underran near 60 % load.)
+    minBlockFrames_ = 0u;
+    if (largeBlocks_) {
+        REFERENCE_TIME defaultPeriod = 0, minPeriod = 0;
+        uint32_t periodFrames = sampleRate_ / 100u;   // 10 ms fallback
+        if (SUCCEEDED(audioClient_->GetDevicePeriod(&defaultPeriod, &minPeriod)) &&
+            defaultPeriod > 0)
+            periodFrames = static_cast<uint32_t>(
+                (static_cast<uint64_t>(defaultPeriod) * sampleRate_ + 9999999ULL) /
+                10000000ULL);
+        const uint32_t block = bufferFrames_ > periodFrames
+                                   ? (bufferFrames_ - periodFrames) / 2u : 0u;
+        if (block > periodFrames) minBlockFrames_ = block;   // else no gain
+    }
     hr = audioClient_->GetService(__uuidof(IAudioRenderClient), (void**)&renderClient_);
     if (FAILED(hr)) {
         lastHResult_.store(hr, std::memory_order_release);
@@ -664,6 +682,8 @@ inline void AudioOutput::AudioThreadLoop() {
         if (padding >= bufferFrames_) continue;
         UINT32 availFrames = bufferFrames_ - padding;
         if (availFrames == 0 || availFrames < minBlockFrames_) continue;
+        if (minBlockFrames_)   // whole blocks only; catch up after a late one
+            availFrames -= availFrames % minBlockFrames_;
 
         BYTE* destBuffer = nullptr;
         hr = renderClient_->GetBuffer(availFrames, &destBuffer);

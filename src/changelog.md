@@ -10,6 +10,9 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 fix(v3): large render blocks no longer underrun below 100 % load
+  The output rendered everything free once half the buffer was, so only ~buffer/2 - 10 ms stayed queued for a block about that long and it underran near 60 % reported load. Blocks are now exactly (buffer - device period) / 2 frames, so the queued audio always covers one block. Live DYHTM 4:40-5:05 at 262k, 2048-frame buffer: deadline misses on blocks under 100 % load 49 -> 0; blocks ~1320 -> 803 frames, so the meter reads higher (and true).
+
 - 2026-12-06 feat(v3): opt-in large render blocks for WASAPI shared output
   WASAPI shared rendered whatever was free at each ~10 ms device event, so the buffer size never changed the block size. With audio.large_blocks (Output page, off by default) the output waits until half the buffer is free. Live DYHTM 4:40-5:05 at 262k, 2048-frame buffer: ~520 -> ~1300-frame blocks, time-weighted load 95.6 -> 86.1 %.
 - 2026-12-06 perf(v3): the CUDA envelope kernel flushes its batch sums every 32 tiles
