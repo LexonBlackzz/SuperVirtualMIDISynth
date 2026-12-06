@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): CUDA steady envelope tiles skip the filter code in warps without a filtered row
+  The filter was predicated per lane, so its instructions were issued for every row; a warp-uniform branch now takes a copy of the tile compiled without it. svms_env at 524k: release 1045 -> 982 us, envelope 1100 -> 1034 us per launch (callback p50 68 -> 65 %, 69.5 -> 67.6 %); byte-identical audio.
 - 2026-12-06 perf(v3): the CUDA envelope kernel asks for six blocks per SM
   The steady tiles raised it to 90 registers (42 % occupancy); six blocks per SM caps it without spills (seven spill). svms_env at 524k: release 1073 -> 1045 us, envelope 1139 -> 1100 us per launch; byte-identical audio.
 - 2026-12-06 perf(v3): the CUDA sort skips a radix pass whose digit is the same for every key of the part

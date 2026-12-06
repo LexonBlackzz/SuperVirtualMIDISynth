@@ -574,6 +574,8 @@ extern "C" __global__ void __launch_bounds__(GROUP, 6) svms_env(
     const float heldRs = heldR * kScale;
     bool alive = live;
     u32 retire = 0xFFFFFFu;
+    // Some row of the warp filters (filt never changes inside the block).
+    const bool warpFilt = __any_sync(0xFFFFFFFFu, filt);
     const u32 tiles = (uFrames + TILE - 1u) / TILE;
     // Four-frame fast path: the four frames of the tile are all interior (same
     // sample pair, no wrap, no end of sample), so the loads can be issued up
@@ -662,14 +664,16 @@ extern "C" __global__ void __launch_bounds__(GROUP, 6) svms_env(
             // The cursor advances with every frame the row was alive for, the
             // retiring frame included (as in the scalar machine).
             if (steady) {
-                SteadyFrame(wa0, wb0, sampleStart + q0, pFrac, filt, a0, b1, b2, twoA0,
-                            mixL, mixR, g1, z1, z2, ov[0], ov[1]);
-                SteadyFrame(wa1, wb1, sampleStart + q1, a1f, filt, a0, b1, b2, twoA0,
-                            mixL, mixR, g2, z1, z2, ov[2], ov[3]);
-                SteadyFrame(wa2, wb2, sampleStart + q2, a2f, filt, a0, b1, b2, twoA0,
-                            mixL, mixR, g3, z1, z2, ov[4], ov[5]);
-                SteadyFrame(wa3, wb3, sampleStart + q3, a3f, filt, a0, b1, b2, twoA0,
-                            mixL, mixR, g4, z1, z2, ov[6], ov[7]);
+                // A warp without a filtered row runs the frames compiled
+                // without the filter (predicated off, it still costs issue
+                // slots).
+#define STEADY_TILE(FILT)                                                                              SteadyFrame(wa0, wb0, sampleStart + q0, pFrac, FILT, a0, b1, b2, twoA0,                             mixL, mixR, g1, z1, z2, ov[0], ov[1]);                                     SteadyFrame(wa1, wb1, sampleStart + q1, a1f, FILT, a0, b1, b2, twoA0,                               mixL, mixR, g2, z1, z2, ov[2], ov[3]);                                     SteadyFrame(wa2, wb2, sampleStart + q2, a2f, FILT, a0, b1, b2, twoA0,                               mixL, mixR, g3, z1, z2, ov[4], ov[5]);                                     SteadyFrame(wa3, wb3, sampleStart + q3, a3f, FILT, a0, b1, b2, twoA0,                               mixL, mixR, g4, z1, z2, ov[6], ov[7]);
+                if (warpFilt) {
+                    STEADY_TILE(filt)
+                } else {
+                    STEADY_TILE(false)
+                }
+#undef STEADY_TILE
                 gain = g4;
                 if (stage == 0u) {
                     if (relRem != kForever) relRem -= TILE;
