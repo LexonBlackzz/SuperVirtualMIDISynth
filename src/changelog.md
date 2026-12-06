@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): the CUDA envelope kernel flushes its batch sums every 16 tiles
+  With 16 tiles every thread of the block has a sum to write and there are half the barriers; the sustained kernel keeps 8. svms_env at 524k: release 882 -> 864 us, envelope 930 -> 910 us per launch, byte-identical.
 - 2026-12-06 perf(v3): the GPU stage packs its CUDA lists and sort keys straight into pinned staging
   Submit no longer copies them: 375 -> 150 us per 524k block, sustained load 44.5 -> 43 %.
 - 2026-12-06 perf(v3): CUDA envelope warps that are steady for 16 frames run them as one chunk

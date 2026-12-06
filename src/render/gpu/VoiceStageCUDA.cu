@@ -17,6 +17,9 @@ typedef unsigned int u32;
 #define TILE 4u
 #define ROWS (2u * TILE)
 #define BATCH 8u
+// The envelope kernel flushes every 16 tiles: its flush is outlined and
+// with 16 tiles all 128 threads have a sum to write.
+#define EBATCH 16u
 #define WARPS (GROUP / 32u)
 #define CHUNK_TILES 4u
 #define CHUNK (CHUNK_TILES * TILE)
@@ -33,6 +36,7 @@ static __device__ __forceinline__ float ShflXor(float v, int mask) {
 #define BUTTERFLY(LOW, HIGH, MASK, UP, OUT) { float send_ = (UP) ? (LOW) : (HIGH); float keep_ = (UP) ? (HIGH) : (LOW); OUT = keep_ + ShflXor(send_, MASK); }
 
 // Adds the warps' sums of the batch ending at `tile` and writes them out.
+template <u32 kBatch>
 static __device__ __forceinline__ void FlushBatchBody(
     u32 tile, u32 inBatch, u32 buf, u32 t, u32 outGroup, u32 frames,
     float* partial, const float* shw) {
@@ -42,7 +46,7 @@ static __device__ __forceinline__ void FlushBatchBody(
         const u32 vi = t & 7u;
         float sum = 0.0f;
         for (u32 w = 0u; w < WARPS; ++w)
-            sum += shw[((buf * BATCH + ti) * WARPS + w) * 8u + vi];
+            sum += shw[((buf * kBatch + ti) * WARPS + w) * 8u + vi];
         const u32 n = (tile - inBatch + ti) * TILE + (vi >> 1u);
         if (n < frames)
             partial[(static_cast<size_t>(outGroup) * frames + n) * 2u + (vi & 1u)] = sum;
@@ -54,7 +58,7 @@ static __device__ __forceinline__ void FlushBatchBody(
 static __device__ __noinline__ void FlushBatch(
     u32 tile, u32 inBatch, u32 buf, u32 t, u32 outGroup, u32 frames,
     float* partial, const float* shw) {
-    FlushBatchBody(tile, inBatch, buf, t, outGroup, frames, partial, shw);
+    FlushBatchBody<EBATCH>(tile, inBatch, buf, t, outGroup, frames, partial, shw);
 }
 
 // Reduce-scatter one tile (TILE frames x left/right = eight values per voice)
@@ -85,13 +89,14 @@ static __device__ __forceinline__ void ReduceTile(
         d += ShflXor(d, 1);
     }
     // Lanes 0, 4, ..., 28 now hold the warp sums of values 0..7 of this tile.
-    const u32 inBatch = tile & (BATCH - 1u);
-    const u32 buf = (tile / BATCH) & 1u;
+    constexpr u32 kB = kOutlined ? EBATCH : BATCH;
+    const u32 inBatch = tile & (kB - 1u);
+    const u32 buf = (tile / kB) & 1u;
     if ((lane32 & 3u) == 0u)
-        shw[((buf * BATCH + inBatch) * WARPS + warp) * 8u + (lane32 >> 2u)] = d;
-    if (inBatch == BATCH - 1u || tile == tiles - 1u) {
+        shw[((buf * kB + inBatch) * WARPS + warp) * 8u + (lane32 >> 2u)] = d;
+    if (inBatch == kB - 1u || tile == tiles - 1u) {
         if (kOutlined) FlushBatch(tile, inBatch, buf, t, outGroup, frames, partial, shw);
-        else FlushBatchBody(tile, inBatch, buf, t, outGroup, frames, partial, shw);
+        else FlushBatchBody<kB>(tile, inBatch, buf, t, outGroup, frames, partial, shw);
     }
 }
 
@@ -578,7 +583,7 @@ extern "C" __global__ void __launch_bounds__(GROUP, 6) svms_env(
     u32 uFrames, u32 uListBase, u32 uGroupBase, u32 uRetireBits,
     uint4* __restrict__ tlh, u32* __restrict__ retiredBits,
     const u32* __restrict__ bends, const u32* __restrict__ order, u32 uSorted) {
-    __shared__ float shw[2u * BATCH * WARPS * 8u];
+    __shared__ float shw[2u * EBATCH * WARPS * 8u];
     const u32 t = threadIdx.x;
     const u32 g = blockIdx.x;
     const u32 idx = g * GROUP + t;
@@ -770,15 +775,15 @@ extern "C" __global__ void __launch_bounds__(GROUP, 6) svms_env(
                         decRem -= CHUNK;
                     }
                 }
-                const u32 inBatch = (tile & (BATCH - 1u)) + ((lane32 >> 2u) & 1u) +
+                const u32 inBatch = (tile & (EBATCH - 1u)) + ((lane32 >> 2u) & 1u) +
                                     (((lane32 >> 1u) & 1u) << 1u);
                 const u32 vi = ((((lane32 >> 4u) & 1u) | (((lane32 >> 3u) & 1u) << 1u)) << 1u) |
                                (lane32 & 1u);
-                const u32 buf = (tile / BATCH) & 1u;
-                shw[((buf * BATCH + inBatch) * WARPS + (t >> 5u)) * 8u + vi] = fin;
+                const u32 buf = (tile / EBATCH) & 1u;
+                shw[((buf * EBATCH + inBatch) * WARPS + (t >> 5u)) * 8u + vi] = fin;
                 tile += CHUNK_TILES - 1u;
-                if ((tile & (BATCH - 1u)) == BATCH - 1u || tile == tiles - 1u)
-                    FlushBatch(tile, tile & (BATCH - 1u), buf, t, uGroupBase + g, uFrames,
+                if ((tile & (EBATCH - 1u)) == EBATCH - 1u || tile == tiles - 1u)
+                    FlushBatch(tile, tile & (EBATCH - 1u), buf, t, uGroupBase + g, uFrames,
                                partial, shw);
                 continue;
             }

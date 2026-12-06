@@ -127,9 +127,6 @@ bit-identical.
   873 탎, about 1 %, inside run-to-run noise. Not worth the loss.
 - Write-intent prefetch (`PREFETCHW`) of the row's hot line in scatter:
   1135 -> 1183 탎 sustained, slightly worse.
-- Batch of 16 tiles per flush (all 128 threads busy in the flush, half the
-  barriers): svms_env 881 -> 864 탎, svms_voice 540 -> 556 탎. A per-kernel
-  batch would net ~0.5 % load; not done.
 - Scatter prefetch distance 32 instead of 16: no change. Scatter is
   bandwidth-bound; only touching fewer lines will help.
 
@@ -143,6 +140,9 @@ bit-identical.
 2. **`svms_env` latency.** Remaining stalls are wait, barrier and
    instruction fetch; registers cap occupancy at 6 blocks/SM.
 3. **Sort** costs ~0.29 ms per part when both digit passes run.
+   (Landed after these notes: the envelope kernel flushes every 16 tiles,
+   882 -> 864 탎 release, 930 -> 910 탎 envelope; the sustained kernel keeps
+   8 tiles, where 16 made no difference against a clean baseline.)
 4. **Submit** is done (db99c2e): pack writes the lists and keys straight
    into the pinned staging when nothing is in flight, 375 -> 150 탎 per
    524k block (sustained 44.5 -> 43 %), byte-identical on DYHTM.
