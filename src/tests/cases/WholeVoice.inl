@@ -3228,15 +3228,15 @@ void TestSampledStealList() {
     channels.RebuildCache(cfg, 44100.0f);
     const bool wasSampled = svms::g_sampledSteal.load();
     svms::g_sampledSteal.store(true);
-    // n sustained voices on distinct (channel, key); voice i is quieter than
+    // n sustained voices, (channel, key) distinct up to 2048; voice i is quieter than
     // voice i + 1.  Returns the handles in ladder order.
     auto seedLadder = [&](svms::VoiceManager& vm, uint32_t n, bool attack) {
         std::vector<svms::VoiceHandle> handles(n);
         Check(vm.Initialize(n, 44100u), "sampled list pool allocates");
         for (uint32_t i = 0u; i < n; ++i) {
             const svms::VoiceHandle h = vm.AllocateVoice(
-                static_cast<uint8_t>(i / 128u), static_cast<uint8_t>(i % 128u),
-                64u);
+                static_cast<uint8_t>((i / 128u) & 15u),
+                static_cast<uint8_t>(i % 128u), 64u);
             vm.SetVoiceSample(h, 0, 4096, 64, 4032, 1u, 0.5f, 1);
             const float gain = 0.001f * (1.0f + static_cast<float>(i));
             if (attack)
@@ -3247,7 +3247,7 @@ void TestSampledStealList() {
                                     0.999f);
             vm.SetVoicePlayIndex(h, i + 1u);
             vm.SetVoiceGain(h, 0.02f, 0.02f);
-            vm.RefreshMixGain(h, channels.GetParams()[i / 128u]);
+            vm.RefreshMixGain(h, channels.GetParams()[(i / 128u) & 15u]);
             handles[i] = h;
         }
         return handles;
@@ -3282,6 +3282,22 @@ void TestSampledStealList() {
               "sampled list: nothing eligible drops the note");
         Check(vm->GetSampledRowsScanned() == rows,
               "sampled list: an empty window is not rescanned within the block");
+    }
+    {   // A pool bigger than one window: an empty window (fresh launches in
+        // their attack) only blocks its own frame; a later frame looks at
+        // the next window, without a new block.
+        auto vm = std::make_unique<svms::VoiceManager>();
+        const auto h = seedLadder(*vm, 4096u, false);
+        for (uint32_t i = 0u; i < 2048u; ++i)
+            vm->SetVoiceEnvelope(h[i], 0.5f, 1.0f, 0, 0, 100000, 0,
+                                 0.5f / 100000.0f, 1.0f, 0.999f);
+        const svms::VoiceHandle none = vm->SampledVictimForTest(1.0f, 6000u);
+        const svms::VoiceHandle same = vm->SampledVictimForTest(1.0f, 6001u);
+        vm->SetCurrentFrame(vm->GetCurrentFrame() + 1u);
+        const svms::VoiceHandle later = vm->SampledVictimForTest(1.0f, 6002u);
+        Check(none == svms::kInvalidVoice && same == svms::kInvalidVoice &&
+                  later == h[2048],
+              "sampled list: an empty window in a big pool blocks only its frame");
     }
     {   // Cost: a full 2048 pool, 64 note-ons, each pick relaunched.
         auto vm = std::make_unique<svms::VoiceManager>();

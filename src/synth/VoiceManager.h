@@ -1437,7 +1437,9 @@ private:
     // kStealListWindow rows keeps the quietest eligible voices (window / 32,
     // 16..kStealListMax) sorted quietest first; note-ons take them in turn,
     // each rechecked.  Stale after MarkStealScoresDirty (once per block).  A
-    // scan that found nothing leaves the list dry until the next block.
+    // scan that found nothing leaves the list dry: until the next block when
+    // it covered the whole pool, for its own frame when it covered one
+    // window of a bigger pool (the next frame scans the next window).
     struct StealPick {
         float level;
         VoiceHandle handle;
@@ -1450,6 +1452,8 @@ private:
     uint32_t stealListCount_ = 0u;
     bool stealListStale_ = true;
     bool stealListDry_ = false;
+    bool stealListDryWholePool_ = false;
+    uint64_t stealListDryFrame_ = 0u;
     void RefillStealList(uint32_t playIndex);
     VoiceHandle SampledVictim(float newLevel, uint32_t playIndex);
     // The render-time cap's shed victims: up to `want` (at most

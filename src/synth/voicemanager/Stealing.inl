@@ -753,6 +753,8 @@ inline void VoiceManager::RefillStealList(uint32_t playIndex) {
     stealListAt_ = 0u;
     stealListStale_ = false;
     stealListDry_ = n == 0u;
+    stealListDryWholePool_ = window == count;
+    stealListDryFrame_ = currentFrame_;
 }
 
 // Quietest voice from the candidate list.  Each entry is rechecked: a voice
@@ -771,7 +773,10 @@ inline VoiceHandle VoiceManager::SampledVictim(float newLevel,
     bool refilled = false;
     for (;;) {
         if (stealListStale_ || stealListAt_ >= stealListCount_) {
-            if (refilled || (!stealListStale_ && stealListDry_)) break;
+            if (refilled ||
+                (!stealListStale_ && stealListDry_ &&
+                 (stealListDryWholePool_ || stealListDryFrame_ == currentFrame_)))
+                break;
             RefillStealList(playIndex);
             refilled = true;
             continue;

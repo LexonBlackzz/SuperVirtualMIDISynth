@@ -437,6 +437,8 @@ bool GpuSynth::EnsureBuffers(uint32_t activeCount, uint32_t blockFrames,
 void GpuSynth::RenderBlock(VoiceManager& voices, float* outL, float* outR,
                            uint32_t numFrames, uint64_t currentFrame) {
     if (!initialized_) return;
+    // Per-block steal bookkeeping, as RenderBlockStretch does on the CPU path.
+    voices.MarkStealScoresDirty();
     VoiceSoA& v = voices.v;
     if (voices.activeCount_ == 0 || numFrames == 0) return;
 

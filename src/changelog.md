@@ -10,6 +10,11 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 fix(v3): an empty sampled-steal window only blocks its own frame.
+  In a pool bigger than one 2048-voice window, a window of fresh notes still in
+  their attack blocked stealing for the rest of the block; the next frame now
+  scans the next window. The D3D11 GPU path also refreshes the list every block
+  now (it never did, so an empty list there stayed empty).
 - 2026-12-06 perf(v3): the sampled stealer serves many note-ons from one scan.
   One scan of up to 2048 voices keeps the quietest ~3% as a list; note-ons take
   them in turn, each rechecked (relaunched, freed or protected voices are
