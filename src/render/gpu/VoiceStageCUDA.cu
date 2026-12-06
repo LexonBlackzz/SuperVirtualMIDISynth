@@ -16,8 +16,10 @@ typedef unsigned int u32;
 #define GROUP 128u
 #define TILE 4u
 #define ROWS (2u * TILE)
-#define BATCH 4u
+#define BATCH 8u
 #define WARPS (GROUP / 32u)
+#define CHUNK_TILES 4u
+#define CHUNK (CHUNK_TILES * TILE)
 
 static __device__ __forceinline__ float Bf(u32 v) { return __uint_as_float(v); }
 static __device__ __forceinline__ u32 Fb(float v) { return __float_as_uint(v); }
@@ -469,6 +471,74 @@ static __device__ __forceinline__ void SteadyFrame(
     oR = scaled * mixR;
 }
 
+// The gains of the next four frames of a row whose stage holds through them
+// (EnvFastFrame's recurrence for that stage, frame by frame).
+static __device__ __forceinline__ void SteadyGains(
+    u32 stage, float gain, float releaseDecay, float attackStep, float targetGain,
+    float decaySlope, float sustainLevel, float& g1, float& g2, float& g3, float& g4) {
+    g1 = g2 = g3 = g4 = gain;   // stage 3
+    if (stage == 0u) {
+        g1 = gain * releaseDecay;
+        g2 = g1 * releaseDecay;
+        g3 = g2 * releaseDecay;
+        g4 = g3 * releaseDecay;
+    } else if (stage == 1u) {
+        g1 = gain + attackStep;
+        if (g1 > targetGain) g1 = targetGain;
+        g2 = g1 + attackStep;
+        if (g2 > targetGain) g2 = targetGain;
+        g3 = g2 + attackStep;
+        if (g3 > targetGain) g3 = targetGain;
+        g4 = g3 + attackStep;
+        if (g4 > targetGain) g4 = targetGain;
+    } else if (stage == 2u) {
+        g1 = gain * decaySlope;
+        if (g1 < sustainLevel) g1 = sustainLevel;
+        g2 = g1 * decaySlope;
+        if (g2 < sustainLevel) g2 = sustainLevel;
+        g3 = g2 * decaySlope;
+        if (g3 < sustainLevel) g3 = sustainLevel;
+        g4 = g3 * decaySlope;
+        if (g4 < sustainLevel) g4 = sustainLevel;
+    }
+}
+
+typedef unsigned long long u64;
+
+// Four frames of a steady chunk (see svms_env): the cursor p is the 64-bit
+// pair (index, fraction), so p += step is FX_ADD exactly.  Advances p and the
+// gain past the four frames.
+template <bool kFilt>
+static __device__ __forceinline__ void SteadyGroup(
+    const u32* __restrict__ store, u64& p, u64 step, u32 sampleStart, bool filt,
+    u32 stage, float& gain, float releaseDecay, float attackStep, float targetGain,
+    float decaySlope, float sustainLevel, float a0, float b1, float b2, float twoA0,
+    float mixL, float mixR, float& z1, float& z2, float* ov) {
+    float g1, g2, g3, g4;
+    SteadyGains(stage, gain, releaseDecay, attackStep, targetGain, decaySlope,
+                sustainLevel, g1, g2, g3, g4);
+    gain = g4;
+    const u64 q0 = p, q1 = q0 + step, q2 = q1 + step, q3 = q2 + step;
+    p = q3 + step;
+    const u32 i0 = sampleStart + static_cast<u32>(q0 >> 32);
+    const u32 i1 = sampleStart + static_cast<u32>(q1 >> 32);
+    const u32 i2 = sampleStart + static_cast<u32>(q2 >> 32);
+    const u32 i3 = sampleStart + static_cast<u32>(q3 >> 32);
+    const u32 wa0 = store[i0 >> 1u], wb0 = store[(i0 >> 1u) + 1u];
+    const u32 wa1 = store[i1 >> 1u], wb1 = store[(i1 >> 1u) + 1u];
+    const u32 wa2 = store[i2 >> 1u], wb2 = store[(i2 >> 1u) + 1u];
+    const u32 wa3 = store[i3 >> 1u], wb3 = store[(i3 >> 1u) + 1u];
+    const bool f = kFilt && filt;
+    SteadyFrame(wa0, wb0, i0, static_cast<u32>(q0), f, a0, b1, b2, twoA0, mixL, mixR, g1,
+                z1, z2, ov[0], ov[1]);
+    SteadyFrame(wa1, wb1, i1, static_cast<u32>(q1), f, a0, b1, b2, twoA0, mixL, mixR, g2,
+                z1, z2, ov[2], ov[3]);
+    SteadyFrame(wa2, wb2, i2, static_cast<u32>(q2), f, a0, b1, b2, twoA0, mixL, mixR, g3,
+                z1, z2, ov[4], ov[5]);
+    SteadyFrame(wa3, wb3, i3, static_cast<u32>(q3), f, a0, b1, b2, twoA0, mixL, mixR, g4,
+                z1, z2, ov[6], ov[7]);
+}
+
 // The timeline (tlh, one uint4 per handle: start frame, release frame, flags):
 // a row with a start frame renders nothing, and advances nothing, before it;
 // at its release frame it flips to the released machine (stage 0, looping off
@@ -610,6 +680,109 @@ extern "C" __global__ void __launch_bounds__(GROUP, 6) svms_env(
             ReduceTile<true>(nullptr, tile, tiles, t, uGroupBase + g, uFrames, partial, shw, true);
             continue;
         }
+        const u32 interiorLimit = loop ? relLoopE : relEnd;
+        // A steady chunk: CHUNK_TILES tiles (CHUNK frames) start here, and every
+        // live row of the warp would take steady fast tiles through all of
+        // them.  The chunk then runs as one: one check, the cursor as a 64-bit
+        // add, and a streaming reduce-scatter of the CHUNK x 2 values that sums
+        // every frame over the lanes in the same order as ReduceTile (lane bits
+        // 4, 3, 2, 1, 0), into the same shared slots.
+        if ((tile & (CHUNK_TILES - 1u)) == 0u && n0 + CHUNK <= uFrames) {
+            bool batch = alive && !preSustained && n0 >= tlStart &&
+                         (tlRelease < n0 || tlRelease - n0 >= CHUNK) &&
+                         nextOp >= n0 + CHUNK;
+            const u64 step64 = (static_cast<u64>(sIdx) << 32) | sFrac;
+            u64 pos64 = (static_cast<u64>(pIdx) << 32) | pFrac;
+            if (batch) {
+                // The cursor only moves forward, so frame CHUNK - 1 is the
+                // furthest one read.
+                const u64 lastPos = pos64 + step64 * (CHUNK - 1u);
+                batch = static_cast<u32>(lastPos >> 32) + 1u < interiorLimit &&
+                        (!loop || static_cast<u32>((lastPos + step64) >> 32) < relLoopE);
+            }
+            if (batch) {
+                if (stage == 0u) {
+                    if (relRem != kForever) {
+                        batch = relRem > CHUNK;
+                    } else {
+                        // A release gain never rises (0 <= decay <= 1), so the
+                        // batch's last gain is its smallest.
+                        float gl = gain;
+#pragma unroll
+                        for (u32 k = 0u; k < CHUNK; ++k) gl = gl * releaseDecay;
+                        batch = gain >= 0.0f && releaseDecay >= 0.0f &&
+                                releaseDecay <= 1.0f && !(gl < retireThreshold);
+                    }
+                } else if (stage == 1u) {
+                    batch = atkRem > CHUNK;
+                } else if (stage == 2u) {
+                    batch = decRem > CHUNK;
+                }
+            }
+            if (__all_sync(0xFFFFFFFFu, batch || !alive)) {
+                const u32 lane32 = t & 31u;
+                const bool up16 = (lane32 & 16u) != 0u, up8 = (lane32 & 8u) != 0u;
+                const bool up4 = (lane32 & 4u) != 0u, up2 = (lane32 & 2u) != 0u;
+                const bool up1 = (lane32 & 1u) != 0u;
+                float qL[CHUNK_TILES], qR[CHUNK_TILES];
+#pragma unroll
+                for (u32 gi = 0u; gi < CHUNK_TILES; ++gi) {
+                    float o[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    if (batch) {
+                        if (warpFilt)
+                            SteadyGroup<true>(store, pos64, step64, sampleStart, filt, stage,
+                                              gain, releaseDecay, attackStep, targetGain,
+                                              decaySlope, sustainLevel, a0, b1, b2, twoA0,
+                                              mixL, mixR, z1, z2, o);
+                        else
+                            SteadyGroup<false>(store, pos64, step64, sampleStart, filt, stage,
+                                               gain, releaseDecay, attackStep, targetGain,
+                                               decaySlope, sustainLevel, a0, b1, b2, twoA0,
+                                               mixL, mixR, z1, z2, o);
+                    }
+                    // Lane bit 4: frame bit 0; lane bit 3: frame bit 1.
+                    float p0L, p0R, p1L, p1R;
+                    BUTTERFLY(o[0], o[2], 16, up16, p0L)
+                    BUTTERFLY(o[1], o[3], 16, up16, p0R)
+                    BUTTERFLY(o[4], o[6], 16, up16, p1L)
+                    BUTTERFLY(o[5], o[7], 16, up16, p1R)
+                    BUTTERFLY(p0L, p1L, 8, up8, qL[gi])
+                    BUTTERFLY(p0R, p1R, 8, up8, qR[gi])
+                }
+                // Lane bit 2: tile bit 0; lane bit 1: tile bit 1; lane bit 0:
+                // the channel.
+                float r0L, r0R, r1L, r1R, sL, sR, fin;
+                BUTTERFLY(qL[0], qL[1], 4, up4, r0L)
+                BUTTERFLY(qR[0], qR[1], 4, up4, r0R)
+                BUTTERFLY(qL[2], qL[3], 4, up4, r1L)
+                BUTTERFLY(qR[2], qR[3], 4, up4, r1R)
+                BUTTERFLY(r0L, r1L, 2, up2, sL)
+                BUTTERFLY(r0R, r1R, 2, up2, sR)
+                BUTTERFLY(sL, sR, 1, up1, fin)
+                if (batch) {
+                    pIdx = static_cast<u32>(pos64 >> 32);
+                    pFrac = static_cast<u32>(pos64);
+                    if (stage == 0u) {
+                        if (relRem != kForever) relRem -= CHUNK;
+                    } else if (stage == 1u) {
+                        atkRem -= CHUNK;
+                    } else if (stage == 2u) {
+                        decRem -= CHUNK;
+                    }
+                }
+                const u32 inBatch = (tile & (BATCH - 1u)) + ((lane32 >> 2u) & 1u) +
+                                    (((lane32 >> 1u) & 1u) << 1u);
+                const u32 vi = ((((lane32 >> 4u) & 1u) | (((lane32 >> 3u) & 1u) << 1u)) << 1u) |
+                               (lane32 & 1u);
+                const u32 buf = (tile / BATCH) & 1u;
+                shw[((buf * BATCH + inBatch) * WARPS + (t >> 5u)) * 8u + vi] = fin;
+                tile += CHUNK_TILES - 1u;
+                if ((tile & (BATCH - 1u)) == BATCH - 1u || tile == tiles - 1u)
+                    FlushBatch(tile, tile & (BATCH - 1u), buf, t, uGroupBase + g, uFrames,
+                               partial, shw);
+                continue;
+            }
+        }
         float ov[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         // Every live row of the warp is released: the fast tile takes the
         // branch-free release frame (the stage cannot change inside a fast
@@ -617,7 +790,6 @@ extern "C" __global__ void __launch_bounds__(GROUP, 6) svms_env(
         const bool released = __all_sync(0xFFFFFFFFu, !alive || stage == 0u);
         bool fast = alive && !preSustained && n0 + TILE <= uFrames && n0 >= tlStart &&
                     (tlRelease < n0 || tlRelease - n0 >= TILE) && nextOp >= n0 + TILE;
-        const u32 interiorLimit = loop ? relLoopE : relEnd;
         // Cursor positions of frames 1..3 and the one after the tile (exact).
         u32 a1i = pIdx, a1f = pFrac, a2i = 0u, a2f = 0u, a3i = 0u, a3f = 0u;
         u32 a4i = 0u, a4f = 0u;
@@ -634,35 +806,17 @@ extern "C" __global__ void __launch_bounds__(GROUP, 6) svms_env(
         float g1 = gain, g2 = gain, g3 = gain, g4 = gain;
         bool quiet = true;
         if (fast) {
+            SteadyGains(stage, gain, releaseDecay, attackStep, targetGain, decaySlope,
+                        sustainLevel, g1, g2, g3, g4);
             if (stage == 0u) {
-                g1 = gain * releaseDecay;
-                g2 = g1 * releaseDecay;
-                g3 = g2 * releaseDecay;
-                g4 = g3 * releaseDecay;
                 quiet = relRem != kForever
                     ? relRem > TILE
                     : !(g1 < retireThreshold) && !(g2 < retireThreshold) &&
                           !(g3 < retireThreshold) && !(g4 < retireThreshold);
             } else if (stage == 1u) {
                 quiet = atkRem > TILE;
-                g1 = gain + attackStep;
-                if (g1 > targetGain) g1 = targetGain;
-                g2 = g1 + attackStep;
-                if (g2 > targetGain) g2 = targetGain;
-                g3 = g2 + attackStep;
-                if (g3 > targetGain) g3 = targetGain;
-                g4 = g3 + attackStep;
-                if (g4 > targetGain) g4 = targetGain;
             } else if (stage == 2u) {
                 quiet = decRem > TILE;
-                g1 = gain * decaySlope;
-                if (g1 < sustainLevel) g1 = sustainLevel;
-                g2 = g1 * decaySlope;
-                if (g2 < sustainLevel) g2 = sustainLevel;
-                g3 = g2 * decaySlope;
-                if (g3 < sustainLevel) g3 = sustainLevel;
-                g4 = g3 * decaySlope;
-                if (g4 < sustainLevel) g4 = sustainLevel;
             }
         }
         const bool steady = __all_sync(0xFFFFFFFFu, quiet);
