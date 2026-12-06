@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): the GPU scatter pass leaves each resident row its next sort key, so pack no longer reads the row
+  Pack read every resident row's 64-byte record only to build its sort key; scatter has the fresh state in cache anyway. A stale key only changes the order the GPU sums voices in (DYHTM nulls at 126 dB against the previous order). 524k, 441 frames: release 75.1 -> 72.5 %, envelope 77.1 -> 75.5 %, sustained 51.8 -> 49.6 % callback p50.
 - 2026-12-06 perf(v3): CUDA envelope tiles whose gains cannot change course run without per-frame bookkeeping.
   When no row of a warp changes stage, finishes or retires inside a four-frame tile, I work out its four gains up front with the same recurrence and the frames only fetch, filter and mix. 524k voices, 441-frame blocks: release 78.7 -> 75.1 %, envelope 87.8 -> 77.1 % callback p50; DYHTM renders byte-identical.
 - 2026-12-06 perf(v3): GPU blocks of 262144 rows or more go out in four parts

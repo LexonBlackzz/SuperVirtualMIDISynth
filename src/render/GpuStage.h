@@ -218,6 +218,7 @@ public:
                 (std::max)((std::max)(maxFrames, maxFrames_), maxFramesHint_);
             try {
                 resident_.assign(handleCapacity, UINT32_MAX);
+                keyCache_.assign(handleCapacity, 0u);
                 residentKind_.assign(handleCapacity, 0u);
                 flags_.assign(handleCapacity, 0u);
                 list_.assign(handleCapacity, 0u);
@@ -284,6 +285,10 @@ public:
     };
     uint32_t* Resident() { return resident_.data(); }
     uint8_t* ResidentKind() { return residentKind_.data(); }
+    // A resident row's sort key for the next block, written by the scatter
+    // pass from the state it just read back, so the pack pass does not read
+    // the row again.  Only the order changes if it is stale.
+    uint32_t* KeyCache() { return keyCache_.data(); }
     uint8_t* Flags() { return flags_.data(); }
     // The two lists in submit order (what the GPU renders and reads back by
     // position) ...
@@ -425,6 +430,7 @@ public:
     uint32_t handleCapacity_ = 0u;
     uint32_t maxFrames_ = 0u;
     std::vector<uint32_t> resident_;
+    std::vector<uint32_t> keyCache_;
     std::vector<uint8_t> residentKind_;
     std::vector<uint8_t> flags_;
     std::vector<uint32_t> list_;

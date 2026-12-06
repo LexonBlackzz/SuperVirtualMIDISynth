@@ -32,8 +32,8 @@ struct RenderScalar::GpuPassContext {
     uint32_t sustainedCount;
     uint32_t envCount;
     uint32_t storeFrames;
-    uint32_t frames;        // the block's frame count (pass 2's sort keys)
-    float retireFloor;      // VoiceRetireThreshold() (pass 2's sort keys)
+    uint32_t frames;        // the block's frame count (sort keys, passes 2 and 3)
+    float retireFloor;      // VoiceRetireThreshold() (sort keys, passes 2 and 3)
     bool stagedPending;
     bool timelineOk;        // the backend honors start/release frames
     uint32_t gpuBase[GpuStage::kMaxJobs];
@@ -191,6 +191,7 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
             // sorted, at the handle-order position itself.
             const uint32_t* inv = stage.DeviceSorts() ? nullptr : stage.Inv();
             const gpu::DynOut* dyn = stage.Dyn();
+            uint32_t* keys = stage.SortByRegion() ? stage.KeyCache() : nullptr;
             for (uint32_t k = begin; k < end; ++k) {
                 const uint32_t h = list[k];
                 if (k + kGpuScatterAhead < end) {
@@ -207,6 +208,8 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
                     v.filterZ1[h] = d.z1;
                     v.filterZ2[h] = d.z2;
                 }
+                if (keys != nullptr)
+                    keys[h] = GpuStage::RegionKey(v.sampleStart[h], d.phaseIdx);
             }
         }
         const uint32_t begin = c.partEBase + c.envCount * job / c.jobCount;
@@ -216,6 +219,8 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
         const gpu::EnvDynOut* dyn = stage.EnvDyn();
         GpuStage::RetireRec* retire = stage.RetireScratch() + begin;
         uint32_t* cross = stage.CrossScratch() + begin;
+        uint32_t* keys = stage.SortByRegion() ? stage.KeyCache() : nullptr;
+        const uint32_t* resident = stage.Resident();
         uint32_t retired = 0u;
         uint32_t crossed = 0u;
         for (uint32_t k = begin; k < end; ++k) {
@@ -286,8 +291,15 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
                 }
             }
             const uint32_t frame = d.stageRetire & 0xFFFFFFu;
-            if (frame != gpu::kEnvNoRetire)
+            if (frame != gpu::kEnvNoRetire) {
                 retire[retired++] = {h, frame};
+            } else if (keys != nullptr && resident[h] != UINT32_MAX) {
+                // Next block's key, as pass 2 computes it for a resident row
+                // (no start or release frame).
+                keys[h] = GpuStage::EnvKey(
+                    0u, GpuEnvEndFrame(v, h, 0u, UINT32_MAX, c.frames, c.retireFloor),
+                    c.frames, v.sampleStart[h], d.phaseIdx);
+            }
         }
         stage.JobRetireCount()[job] = retired;
         stage.JobCrossCount()[job] = crossed;
@@ -355,6 +367,7 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
     uint32_t* keyOut = stage.OrderKey() + c.gpuBase[job];
     uint32_t* envKeyOut = stage.EnvOrderKey() + c.envBase[job];
     const bool sorting = stage.SortByRegion();
+    const uint32_t* keyCache = stage.KeyCache();
     uint32_t uploads = 0u;
     uint32_t envUploads = 0u;
     uint32_t timelineRows = 0u;
@@ -362,7 +375,14 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
         const uint8_t f = flags[h];
         const uint8_t kind = f & 3u;
         if ((f & GpuStage::kMember) == 0u || kind == 0u) continue;
-        if (sorting) {
+        if (sorting && (f & GpuStage::kNeedsCheck) == 0u) {
+            // Resident: the key the scatter pass left.
+            if (kind == GpuStage::kKindSustained) {
+                *keyOut++ = keyCache[h];
+            } else {
+                *envKeyOut++ = keyCache[h];
+            }
+        } else if (sorting) {
             if (kind == GpuStage::kKindSustained) {
                 *keyOut++ = GpuStage::RegionKey(v.sampleStart[h], v.phaseIdx[h]);
             } else {
@@ -796,6 +816,8 @@ inline void RenderScalar::FinishGpuRows(VoiceManager& voices,
             ctx.voices = &voices;
             ctx.stage = &stage;
             ctx.pass = 3u;
+            ctx.frames = numFrames;
+            ctx.retireFloor = VoiceRetireThreshold();
             ctx.activeCount = cpuCount + gpuCount;
             ctx.cpuCount = cpuCount;
             ctx.sustainedCount = info.sCount;
