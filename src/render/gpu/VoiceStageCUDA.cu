@@ -481,7 +481,9 @@ static __device__ __forceinline__ void StepFromFloat(float inc, u32& idx, u32& f
     frac = static_cast<u32>(s);
 }
 
-extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
+// Six blocks per SM: the register budget that still compiles without spills
+// (seven spill), above the occupancy the compiler picks on its own.
+extern "C" __global__ void __launch_bounds__(GROUP, 6) svms_env(
     const u32* __restrict__ store, u32* __restrict__ erows,
     const u32* __restrict__ elist, uint4* __restrict__ edyn,
     u32* __restrict__ state, float* __restrict__ partial, u32 uCount,

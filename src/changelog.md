@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): the CUDA envelope kernel asks for six blocks per SM
+  The steady tiles raised it to 90 registers (42 % occupancy); six blocks per SM caps it without spills (seven spill). svms_env at 524k: release 1073 -> 1045 us, envelope 1139 -> 1100 us per launch; byte-identical audio.
 - 2026-12-06 perf(v3): the CUDA sort skips a radix pass whose digit is the same for every key of the part
   Pack records which key bits differ across each job's keys; a 12-bit digit with none of them would leave the order unchanged, so its histogram, scan and scatter are not launched (same permutation, byte-identical audio). Sustained keys almost never need the high pass, and neither do envelope parts whose rows all start at the block start and live through it. 524k, 441 frames: release 72.5 -> 68.4 %, envelope 75.5 -> 71.4 %, sustained 49.6 -> 45.5 % callback p50.
 - 2026-12-06 perf(v3): the GPU scatter pass leaves each resident row its next sort key, so pack no longer reads the row
