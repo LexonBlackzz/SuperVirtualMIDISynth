@@ -10,6 +10,9 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 fix(v3): the render time cap sheds the quietest voices by current level
+  While the cap's shed limit binds, the voices over it are now picked by a sampled scan of their current level (the sampled stealer's way, up to 512 rows per pick) instead of the quietest-first index, which goes stale under sampled stealing and could hand over loud voices; voices before their decay are protected and a releasing voice is never picked twice. A voice limit lowered from the configurator still sheds through the index as before.
+
 - 2026-12-06 fix(v3): the render time cap skips repeated keys before unique notes
   The cap's note skip ranked only by velocity, and Black MIDI mostly plays one velocity, so it thinned every key evenly: a melody note went as easily as the 40th copy of a stacked chord. With the cap binding, a note-on whose (channel, key) already started earlier in the block now goes first, lowest velocity first, and unique notes only after that. Bulk admission keeps its plain velocity ranking.
 

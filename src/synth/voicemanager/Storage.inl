@@ -806,10 +806,15 @@ inline uint32_t VoiceManager::EnforceVoiceLimit(uint32_t maxReleases,
     const float releaseDecay = MakeReleaseDecay(seconds, sampleRate_);
     const uint32_t releaseSamples = MakeReleaseSamples(seconds, sampleRate_);
 
+    // While the render-time cap's shed limit binds, victims come from a
+    // sampled scan of current levels: the quietest-first index goes stale
+    // under sampled stealing, and the scan protects voices in their attack.
+    const bool sampledShed = shedVoiceLimit_ < configuredVoiceLimit_;
     uint32_t released = 0u;
     while (released < remaining) {
         uint32_t position = 0u;
-        const VoiceHandle victim = PopStealCandidate(position, false);
+        const VoiceHandle victim = sampledShed
+            ? ShedSampledVictim() : PopStealCandidate(position, false);
         if (victim == kInvalidVoice) break;
         if (v.state[victim] != static_cast<uint8_t>(VoiceState::Active))
             continue;
@@ -823,7 +828,7 @@ inline uint32_t VoiceManager::EnforceVoiceLimit(uint32_t maxReleases,
         // PopStealCandidate already removed this victim.  Suppress the
         // release reclassification's candidate update so a large live cap
         // reduction does not remove, reinsert, then remove every victim.
-        stealCandidateDeferred_[victim] = 1u;
+        if (!sampledShed) stealCandidateDeferred_[victim] = 1u;
         StartRelease(victim);
         stealCandidateDeferred_[victim] = 0u;
         ++released;

@@ -3399,6 +3399,80 @@ void TestRenderCap() {
               "bulk admission keeps its velocity ranking");
     }
 
+    {   // While the cap's shed limit binds, the excess leaves quietest first
+        // by current level (a sampled scan, not the quietest-first index):
+        // loud voices stay, voices still in their attack are protected, and
+        // a voice already releasing is never picked again.
+        svms::RuntimeConfigSnapshot shedCfg{};
+        shedCfg.masterVolume = 1.0f;
+        shedCfg.panLaw = svms::PanLaw::ConstantPower;
+        svms::ChannelCache shedChannels;
+        shedChannels.SetMasterVolume(1.0f);
+        shedChannels.RebuildCache(shedCfg, 44100.0f);
+        // 48 voices: even = loud (velocity 127), odd = quiet (velocity 20).
+        auto seedPool = [&](svms::VoiceManager& vm, bool inAttack) {
+            Check(vm.Initialize(64u, 44100u), "render cap shed pool allocates");
+            for (uint32_t i = 0u; i < 48u; ++i) {
+                const bool loud = (i & 1u) == 0u;
+                const svms::VoiceHandle h = vm.AllocateVoice(
+                    0u, static_cast<uint8_t>(30u + i), loud ? 127u : 20u);
+                vm.SetVoiceSample(h, 0, 4096, 64, 4032, 1u, 0.5f, 1);
+                const float gain = loud ? 0.5f : 0.005f;
+                if (inAttack)
+                    vm.SetVoiceEnvelope(h, gain, 1.0f, 0, 0, 100000, 0,
+                                        gain / 100000.0f, 1.0f, 0.999f);
+                else
+                    vm.SetVoiceEnvelope(h, gain, 1.0f, 0, 0, 0, 0, 0.0f,
+                                        1.0f, 0.999f);
+                vm.SetVoicePlayIndex(h, i + 1u);
+                vm.SetVoiceGain(h, 0.02f, 0.02f);
+                vm.RefreshMixGain(h, shedChannels.GetParams()[0]);
+            }
+        };
+        auto releasedBy = [](const svms::VoiceManager& vm, uint8_t velocity) {
+            uint32_t n = 0u;
+            for (uint32_t i = 0u; i < vm.activeCount_; ++i) {
+                const uint32_t h = vm.activeList_[i];
+                if (vm.v.state[h] ==
+                        static_cast<uint8_t>(svms::VoiceState::Releasing) &&
+                    vm.v.velocity[h] == velocity)
+                    ++n;
+            }
+            return n;
+        };
+        for (int sampled = 0; sampled < 2; ++sampled) {
+            const bool wasSampled = svms::g_sampledSteal.load();
+            svms::g_sampledSteal.store(sampled != 0);
+            {
+                auto vm = std::make_unique<svms::VoiceManager>();
+                seedPool(*vm, false);
+                // Ten quiet voices are already releasing.
+                for (uint32_t i = 0u, n = 0u; n < 10u && i < vm->activeCount_; ++i) {
+                    const uint32_t h = vm->activeList_[i];
+                    if (vm->v.velocity[h] == 20u) {
+                        vm->StartRelease(static_cast<svms::VoiceHandle>(h));
+                        ++n;
+                    }
+                }
+                vm->SetShedVoiceLimit(30u);   // 38 sounding -> 8 must go
+                const uint32_t released = vm->EnforceVoiceLimit(256u, 0.050f);
+                Check(released == 8u && releasedBy(*vm, 20u) == 18u &&
+                          releasedBy(*vm, 127u) == 0u,
+                      sampled ? "render cap: sampled mode sheds active quiet voices, never loud ones"
+                              : "render cap: sheds active quiet voices, never loud ones");
+            }
+            {
+                auto vm = std::make_unique<svms::VoiceManager>();
+                seedPool(*vm, true);
+                vm->SetShedVoiceLimit(24u);
+                const uint32_t released = vm->EnforceVoiceLimit(256u, 0.050f);
+                Check(released == 0u,
+                      "render cap: voices in their attack are not shed");
+            }
+            svms::g_sampledSteal.store(wasSampled);
+        }
+    }
+
     // Through RenderBlock: with the budget forced each block, the capped
     // renderer equals a plain one fed the bulk admission filter's output.
     using svms::RenderEvent;

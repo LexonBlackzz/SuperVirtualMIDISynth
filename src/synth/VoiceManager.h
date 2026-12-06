@@ -1428,6 +1428,10 @@ private:
     uint64_t sampleFailFrame_ = UINT64_MAX;
     float sampleFailLevel_ = 0.0f;
     VoiceHandle SampledVictim(float newLevel, uint32_t playIndex);
+    // The render-time cap's shed victim: the quietest Active voice by current
+    // level in a sample of the active list, voices before their decay
+    // protected; kInvalidVoice when the sample has none.
+    VoiceHandle ShedSampledVictim();
     bool bucketFront_ = false;   // re-arming popped victims: back to the head
     StealBucketSet stableBuckets_;
     StealBucketSet volBuckets_;

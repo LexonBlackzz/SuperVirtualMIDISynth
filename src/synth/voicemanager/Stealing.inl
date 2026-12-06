@@ -762,6 +762,32 @@ inline VoiceHandle VoiceManager::SampledVictim(float newLevel,
     return bestHandle;
 }
 
+inline VoiceHandle VoiceManager::ShedSampledVictim() {
+    const uint32_t count = activeCount_;
+    if (count == 0u) return kInvalidVoice;
+    // Note: one scan per shed voice, up to 512 rows each; a pass sheds at most
+    // a few hundred voices, so this stays well under a millisecond.
+    uint32_t budget = count > 1920u ? count / 10u : 192u;
+    budget = (std::min)((std::min)(budget, 512u), count);
+    uint32_t cursor = sampleCursor_ < count ? sampleCursor_ : 0u;
+    float best = std::numeric_limits<float>::max();
+    VoiceHandle bestHandle = kInvalidVoice;
+    for (uint32_t i = 0u; i < budget; ++i) {
+        const VoiceHandle h = static_cast<VoiceHandle>(activeList_[cursor]);
+        if (++cursor >= count) cursor = 0u;
+        if (v.state[h] != static_cast<uint8_t>(VoiceState::Active)) continue;
+        const uint8_t stage = v.envelopeStage[h];
+        if (stage == 4u || stage == 0u || stage == 1u) continue;
+        const float level = ComputeEffectiveStealLevel(h);
+        if (level < best) {
+            best = level;
+            bestHandle = h;
+        }
+    }
+    sampleCursor_ = cursor;
+    return bestHandle;
+}
+
 inline VoiceHandle VoiceManager::SameKeyRecycleVictim(
     uint8_t channel, uint8_t note, uint8_t velocity, float newLevel) const {
     // A release tail left on this key goes first once it is quiet enough.
