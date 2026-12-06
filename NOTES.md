@@ -123,6 +123,12 @@ bit-identical.
 - Software-pipelined sample loads in the chunk: spills at 6 blocks/SM,
   slower at 5 (937 vs 885 Âµs).
 - Outlined flush in `svms_voice`: 2.5 % slower (kept for `svms_env` only).
+- `--fmad=true` for the kernels (would end bit-identity): `svms_env` 881 ->
+  873 µs, about 1 %, inside run-to-run noise. Not worth the loss.
+- Write-intent prefetch (`PREFETCHW`) of the row's hot line in scatter:
+  1135 -> 1183 µs sustained, slightly worse.
+- Scatter prefetch distance 32 instead of 16: no change. Scatter is
+  bandwidth-bound; only touching fewer lines will help.
 
 ## What is left, by size
 
@@ -134,4 +140,6 @@ bit-identical.
 2. **`svms_env` latency.** Remaining stalls are wait, barrier and
    instruction fetch; registers cap occupancy at 6 blocks/SM.
 3. **Sort** costs ~0.29 ms per part when both digit passes run.
-4. **CPU-only 262k** was not attempted.
+4. **Submit (~0.37 ms per block at 524k)** is mostly the memcpy of keys and
+   handle lists into pinned staging. Pack could write them there directly.
+5. **CPU-only 262k** was not attempted.
