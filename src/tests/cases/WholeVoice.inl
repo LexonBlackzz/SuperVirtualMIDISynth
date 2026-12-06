@@ -3231,28 +3231,78 @@ void TestRenderCap() {
         Check(g.Budget() == RenderCapGovernor::kUnlimited,
               "render cap: blocks under the cap are never limited");
     }
-    {   // Over the cap with planning the whole cost: planning gets half the
-        // cap, so the note budget shrinks to fit that, with a floor.
+    {   // One 8x spike from calm: the smoothed load is 2.8x the target, and
+        // each limit is cut by at most a quarter.
         RenderCapGovernor g;
         g.SetPercent(50u);
-        g.Update(2.0 * 0.5 * block, block, 1000u, 1000u);  // twice the target
-        Check(g.Budget() == 250u, "render cap: overrun scales the budget");
+        g.Update(8.0 * 0.5 * block, block, 1000u, 1000u);   // planning-bound
+        Check(g.Budget() == 750u, "render cap: one spike cuts at most a quarter");
         Check(g.VoiceBudget() == RenderCapGovernor::kUnlimited,
               "render cap: planning-bound blocks keep every voice");
-        g.Update(4.0 * 0.5 * block, block, 1000u, 250u);
-        Check(g.Budget() == 31u, "render cap: a second overrun scales again");
-        g.Update(100.0 * block, block, 1000u, 31u);
-        Check(g.Budget() == RenderCapGovernor::kFloorUnits,
-              "render cap: the budget never falls under the floor");
+        RenderCapGovernor v;
+        v.SetPercent(50u);
+        v.Update(8.0 * 0.5 * block, block, 1000u, 1000u, 0.1, 10000u);
+        Check(v.VoiceBudget() == 7500u,
+              "render cap: one spike sheds at most a quarter of the voices");
+        Check(v.Budget() == RenderCapGovernor::kUnlimited,
+              "render cap: voice-bound blocks start every new note");
+        // Fast blocks right after the spike cut nothing more.
+        v.Update(0.1 * 0.5 * block, block, 1000u, 1000u, 0.1, 7500u);
+        Check(v.VoiceBudget() >= 7500u,
+              "render cap: the spike's echo in the average cuts nothing");
+    }
+    {   // One 2x block from calm stays under the smoothed cap.
+        RenderCapGovernor g;
+        g.SetPercent(50u);
+        g.Update(2.0 * 0.5 * block, block, 1000u, 1000u, 0.5, 10000u);
+        Check(g.Budget() == RenderCapGovernor::kUnlimited &&
+                  g.VoiceBudget() == RenderCapGovernor::kUnlimited,
+              "render cap: a lone 2x block is absorbed");
+    }
+    {   // Sustained overload keeps cutting, never more than a quarter per
+        // block, down to the floors.
+        RenderCapGovernor g;
+        g.SetPercent(50u);
+        uint32_t admitted = 1000u;
+        bool gentle = true;
+        for (int i = 0; i < 40; ++i) {
+            g.Update(4.0 * 0.5 * block, block, 1000u, admitted);
+            if (g.Budget() != RenderCapGovernor::kUnlimited) {
+                if (g.Budget() + 1u < static_cast<uint32_t>(0.75 * admitted))
+                    gentle = false;
+                admitted = g.Budget();
+            }
+        }
+        Check(gentle && g.Budget() == RenderCapGovernor::kFloorUnits,
+              "render cap: sustained overload converges to the note floor");
         g.Update(100.0 * block, block, 0u, 0u);
         Check(g.Budget() == RenderCapGovernor::kFloorUnits,
               "render cap: a block with no new notes leaves the budget alone");
+        RenderCapGovernor v;
+        v.SetPercent(50u);
+        for (int i = 0; i < 60; ++i)
+            v.Update(100.0 * 0.5 * block, block, 1000u, 1000u, 0.0,
+                     v.VoiceBudget() == RenderCapGovernor::kUnlimited
+                         ? 10000u : v.VoiceBudget());
+        Check(v.VoiceBudget() == RenderCapGovernor::kFloorVoices,
+              "render cap: the voice limit never falls under its floor");
+    }
+    {   // Off mid-run: limits lift and the average restarts from zero.
+        RenderCapGovernor g;
+        g.SetPercent(50u);
+        g.Update(8.0 * 0.5 * block, block, 1000u, 1000u);
+        g.SetPercent(0u);
+        g.Update(0.0, block, 0u, 0u);
+        g.SetPercent(50u);
+        g.Update(2.0 * 0.5 * block, block, 1000u, 1000u);
+        Check(g.Budget() == RenderCapGovernor::kUnlimited,
+              "render cap: turning it off clears the average");
     }
     {   // Under the cap the budget grows back, at most a quarter per block,
         // and is lifted after a run of comfortable blocks.
         RenderCapGovernor g;
         g.SetPercent(50u);
-        g.Update(2.0 * 0.5 * block, block, 1000u, 1000u);   // budget 250
+        g.ForceBudgetForTest(250u);
         g.Update(0.45 * block, block, 1000u, 250u);          // binding, 90% of target
         Check(g.Budget() > 250u && g.Budget() <= 279u,
               "render cap: growth follows the headroom");
@@ -3267,36 +3317,23 @@ void TestRenderCap() {
         g.Update(0.01 * block, block, 10u, 10u);
         Check(g.Budget() == RenderCapGovernor::kUnlimited,
               "render cap: lifted after the calm run");
-        g.Update(2.0 * 0.5 * block, block, 1000u, 1000u);
+        g.ForceBudgetForTest(250u);
         g.SetPercent(0u);
         Check(g.Budget() == RenderCapGovernor::kUnlimited,
               "render cap: turning it off lifts the budget at once");
     }
-    {   // Over the cap with the sounding voices the cost: new notes keep
-        // starting and the voice limit comes down instead.
-        RenderCapGovernor g;
-        g.SetPercent(50u);
+    {   // Both costs over: both limits come down, each by at most a quarter.
         const double target = 0.5 * block;
-        g.Update(2.0 * target, block, 1000u, 1000u, 0.1, 10000u);
-        // Planning 0.2 target fits its half; voices 1.8 target get 0.8.
-        Check(g.Budget() == RenderCapGovernor::kUnlimited,
-              "render cap: voice-bound blocks start every new note");
-        Check(g.VoiceBudget() == 4444u,
-              "render cap: voice-bound overrun scales the voice limit");
-        g.Update(100.0 * target, block, 1000u, 1000u, 0.0, 4444u);
-        Check(g.VoiceBudget() == RenderCapGovernor::kFloorVoices,
-              "render cap: the voice limit never falls under its floor");
-        // Both costs over: both limits come down.
         RenderCapGovernor both;
         both.SetPercent(50u);
-        both.Update(4.0 * target, block, 1000u, 1000u, 0.5, 8000u);
-        Check(both.Budget() == 250u && both.VoiceBudget() == 2000u,
+        both.Update(8.0 * target, block, 1000u, 1000u, 0.5, 8000u);
+        Check(both.Budget() == 750u && both.VoiceBudget() == 6000u,
               "render cap: planning and voices are cut each to its share");
         // Voices still at the limit are binding: no lift while they are.
         for (uint32_t i = 0u; i < 2u * RenderCapGovernor::kReleaseBlocks; ++i)
             both.Update(0.01 * block, block, 10u, 10u, 0.5, both.VoiceBudget());
         Check(both.VoiceBudget() != RenderCapGovernor::kUnlimited &&
-                  both.VoiceBudget() > 2000u,
+                  both.VoiceBudget() > 6000u,
               "render cap: a binding voice limit grows instead of lifting");
         for (uint32_t i = 0u; i < RenderCapGovernor::kReleaseBlocks; ++i)
             both.Update(0.01 * block, block, 10u, 10u, 0.5, 100u);
@@ -3367,13 +3404,10 @@ void TestRenderCap() {
     uint32_t mismatchedBlocks = 0u;
     uint64_t totalDropped = 0u;
     for (uint32_t block = 0; block < kBlocks; ++block) {
-        // Force the budget: planning alone at 2x the cap (half of it allowed),
-        // with 4*kBudget admitted, gives exactly kBudget.
+        // Force the budget to kBudget note-on units for every block.
         svms::RenderCapGovernor& g = capped.RenderCapForTest();
-        g.SetPercent(0u);
-        g.Update(0.0, 1.0, 0u, 0u);
         g.SetPercent(50u);
-        g.Update(1.0, 1.0, 4u * kBudget, 4u * kBudget);
+        g.ForceBudgetForTest(kBudget);
         const uint64_t blockStartFrame = 20000u + block * kFrames;
         std::vector<RenderEvent> events;
         uint32_t sequence = 0u;

@@ -9,6 +9,11 @@ namespace svms {
 // `percent` of the block's real duration. While renders stay under the cap
 // nothing is limited and nothing changes.
 //
+// It reacts to a running average of the render time (weight kSmoothing, about
+// the last four blocks) and only on a block that is itself over the cap, so a
+// lone spike costs at most one cut, and no cut takes more than a quarter
+// (kMaxCut). A sustained overload still keeps cutting, block after block.
+//
 // A block that runs over is split into its two costs: planning (starting the
 // new notes, serial) and rendering the voices that sound. Planning may use at
 // most half the cap; past that the next blocks start only the loudest new
@@ -34,11 +39,21 @@ public:
     // Comfortable blocks (under half the cap, nothing binding) before the
     // limits are lifted. About 0.7 s at 1024 frames and 48 kHz.
     static constexpr uint32_t kReleaseBlocks = 32u;
+    // Weight of the newest block in the running average of the render time.
+    static constexpr double kSmoothing = 0.35;
+    // A cut keeps at least this share of a limit.
+    static constexpr double kMaxCut = 0.75;
 
     void SetPercent(uint32_t percent) {
         percent_.store(percent, std::memory_order_relaxed);
     }
     uint32_t Percent() const { return percent_.load(std::memory_order_relaxed); }
+
+    // Tests: start the coming blocks from this note budget, voices unlimited.
+    void ForceBudgetForTest(uint32_t units) {
+        budget_ = units;
+        voiceBudget_ = kUnlimited;
+    }
 
     // Note-on units the coming block may start (kUnlimited = all of them).
     uint32_t Budget() const { return Percent() != 0u ? budget_ : kUnlimited; }
@@ -57,27 +72,32 @@ public:
         if (percent == 0u || blockSeconds <= 0.0) {
             budget_ = voiceBudget_ = kUnlimited;
             calmBlocks_ = 0u;
+            smoothed_ = 0.0;
             return;
         }
+        smoothed_ += kSmoothing * (renderSeconds - smoothed_);
         if (planShare < 0.0) planShare = 0.0;
         if (planShare > 1.0) planShare = 1.0;
         const double target = blockSeconds * percent / 100.0;
-        if (renderSeconds > target) {
+        if (renderSeconds > target && smoothed_ > target) {
             calmBlocks_ = 0u;
-            const double plan = renderSeconds * planShare;
-            const double voices = renderSeconds - plan;
+            const double plan = smoothed_ * planShare;
+            const double voices = smoothed_ - plan;
             const double planAllowed = 0.5 * target;
             if (plan > planAllowed && admittedUnits != 0u) {
-                const double next = static_cast<double>(admittedUnits) *
-                                    (planAllowed / plan);
-                budget_ = Clamp(next, kFloorUnits);
+                const double base = static_cast<double>(admittedUnits);
+                const double next = base * (planAllowed / plan);
+                budget_ = Clamp(next > kMaxCut * base ? next : kMaxCut * base,
+                                kFloorUnits);
             }
             const double voicesAllowed =
                 target - (plan < planAllowed ? plan : planAllowed);
             if (voices > voicesAllowed && activeVoices != 0u) {
-                const double next = static_cast<double>(activeVoices) *
-                                    (voicesAllowed / voices);
-                const uint32_t shed = Clamp(next, kFloorVoices);
+                const double base = static_cast<double>(
+                    activeVoices < voiceBudget_ ? activeVoices : voiceBudget_);
+                const double next = base * (voicesAllowed / voices);
+                const uint32_t shed = Clamp(
+                    next > kMaxCut * base ? next : kMaxCut * base, kFloorVoices);
                 voiceBudget_ = shed < voiceBudget_ ? shed : voiceBudget_;
             }
             return;
@@ -114,6 +134,7 @@ private:
     uint32_t budget_ = kUnlimited;
     uint32_t voiceBudget_ = kUnlimited;
     uint32_t calmBlocks_ = 0u;
+    double smoothed_ = 0.0;   // running average of the render time, seconds
 };
 
 } // namespace svms

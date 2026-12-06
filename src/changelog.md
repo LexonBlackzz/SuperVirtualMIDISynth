@@ -10,6 +10,9 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 fix(v3): the render time cap rides out single spikes and cuts at most a quarter per block
+  The cap reacted to each block alone and cut a limit in proportion to the overrun, so one 8x spike took the voice limit to an eighth and it needed 10+ blocks to grow back. It now reacts to a running average of the render time (about the last four blocks), only on a block that is itself over, and no cut takes more than a quarter; a sustained overload still converges block by block. Off is unchanged.
+
 - 2026-12-06 fix(v3): large render blocks no longer underrun below 100 % load
   The output rendered everything free once half the buffer was, so only ~buffer/2 - 10 ms stayed queued for a block about that long and it underran near 60 % reported load. Blocks are now exactly (buffer - device period) / 2 frames, so the queued audio always covers one block. Live DYHTM 4:40-5:05 at 262k, 2048-frame buffer: deadline misses on blocks under 100 % load 49 -> 0; blocks ~1320 -> 803 frames, so the meter reads higher (and true).
 
