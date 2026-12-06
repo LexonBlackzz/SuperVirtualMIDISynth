@@ -3362,6 +3362,43 @@ void TestRenderCap() {
               "render cap: a shed limit above the configured one changes nothing");
     }
 
+    {   // The cap's note skip: repeats of a (channel, key) already started in
+        // the block go before unique notes, whatever their velocity.  Bulk
+        // admission keeps its plain velocity ranking.
+        using svms::RenderEvent;
+        using svms::RenderEventType;
+        std::vector<RenderEvent> ev;
+        auto on = [&](uint8_t ch, uint8_t key, uint8_t vel, uint32_t frame,
+                      uint32_t count) {
+            RenderEvent e{};
+            e.type = RenderEventType::NoteOn;
+            e.channel = ch;
+            e.data1 = key;
+            e.data2 = vel;
+            e.frameOffset = frame;
+            e.count = count;
+            e.ingressSequence = static_cast<uint32_t>(ev.size());
+            ev.push_back(e);
+        };
+        on(0, 60, 40, 0, 1);    // unique, quiet
+        on(0, 60, 127, 1, 1);   // repeat, loud
+        on(1, 60, 50, 2, 1);    // unique (other channel)
+        on(0, 62, 30, 3, 3);    // unique, merged x3
+        on(0, 62, 127, 4, 1);   // repeat
+        std::vector<RenderEvent> out;
+        const uint32_t dropped = svms::RenderScalar::BulkAdmissionFilter(
+            ev.data(), static_cast<uint32_t>(ev.size()), 5u, out, true);
+        Check(dropped == 2u && out.size() == 3u && out[0].data1 == 60 &&
+                  out[0].data2 == 40 && out[1].channel == 1 &&
+                  out[2].count == 3u,
+              "render cap: repeats are skipped before unique notes");
+        std::vector<RenderEvent> plain;
+        svms::RenderScalar::BulkAdmissionFilter(
+            ev.data(), static_cast<uint32_t>(ev.size()), 5u, plain);
+        Check(plain.size() == 4u && plain[1].data2 == 127,
+              "bulk admission keeps its velocity ranking");
+    }
+
     // Through RenderBlock: with the budget forced each block, the capped
     // renderer equals a plain one fed the bulk admission filter's output.
     using svms::RenderEvent;
@@ -3437,7 +3474,7 @@ void TestRenderCap() {
         std::vector<RenderEvent> filtered;
         const uint32_t dropped = svms::RenderScalar::BulkAdmissionFilter(
             events.data(), static_cast<uint32_t>(events.size()), kBudget,
-            filtered);
+            filtered, true);
         totalDropped += dropped;
         std::vector<float> capLeft(kFrames, 0.0f), capRight(kFrames, 0.0f);
         std::vector<float> plainLeft(kFrames, 0.0f), plainRight(kFrames, 0.0f);

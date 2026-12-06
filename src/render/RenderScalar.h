@@ -1079,7 +1079,8 @@ public:
     // dropped; `out` is filled only when that is non-zero.
     static uint32_t BulkAdmissionFilter(const RenderEvent* events,
                                         uint32_t count, uint32_t budgetUnits,
-                                        std::vector<RenderEvent>& out);
+                                        std::vector<RenderEvent>& out,
+                                        bool repeatsFirst = false);
 #if defined(SVMS_GPU_STAGE)
     // Attach the realtime GPU stage (null = CPU only, today's code exactly).
     // The stage is owned by the caller and must outlive the renderer's use.

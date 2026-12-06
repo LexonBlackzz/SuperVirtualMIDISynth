@@ -10,6 +10,9 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 fix(v3): the render time cap skips repeated keys before unique notes
+  The cap's note skip ranked only by velocity, and Black MIDI mostly plays one velocity, so it thinned every key evenly: a melody note went as easily as the 40th copy of a stacked chord. With the cap binding, a note-on whose (channel, key) already started earlier in the block now goes first, lowest velocity first, and unique notes only after that. Bulk admission keeps its plain velocity ranking.
+
 - 2026-12-06 fix(v3): the render time cap rides out single spikes and cuts at most a quarter per block
   The cap reacted to each block alone and cut a limit in proportion to the overrun, so one 8x spike took the voice limit to an eighth and it needed 10+ blocks to grow back. It now reacts to a running average of the render time (about the last four blocks), only on a block that is itself over, and no cut takes more than a quarter; a sustained overload still converges block by block. Off is unchanged.
 

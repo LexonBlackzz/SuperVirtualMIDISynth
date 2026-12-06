@@ -83,7 +83,7 @@ inline void RenderScalar::RenderBlock(VoiceManager& voices, const ChannelCache& 
         const uint32_t dropped = BulkAdmissionFilter(
             events, eventCount,
             static_cast<uint32_t>((std::min<uint64_t>)(budget, UINT32_MAX)),
-            admittedEvents_);
+            admittedEvents_, capBinds);
         if (dropped != 0u) {
             (capBinds ? renderCapDropped_ : bulkAdmissionDropped_) += dropped;
             capClock.admitted -= (std::min<uint64_t>)(dropped, capClock.admitted);
@@ -257,39 +257,57 @@ inline void RenderScalar::RenderBlock(VoiceManager& voices, const ChannelCache& 
 // never earliest-first: keeping the late ones would start every kept note near
 // the end of its block and turn the block rate into an audible buzz.  A merged
 // note-on counts for its `count` units and is kept or dropped whole.
+// With repeatsFirst (the render-time cap) a repeat of a (channel, key) already
+// started earlier in the block goes before every first note-on: skipping the
+// 40th copy of a stacked chord is nearly inaudible, skipping a key's only note
+// leaves a hole.
 inline uint32_t RenderScalar::BulkAdmissionFilter(
     const RenderEvent* events, uint32_t count, uint32_t budgetUnits,
-    std::vector<RenderEvent>& out) {
+    std::vector<RenderEvent>& out, bool repeatsFirst) {
     if (budgetUnits == 0u) budgetUnits = 1u;
-    uint64_t units[128] = {};
+    // Rank 0 is kept first: 127 - velocity, and with repeatsFirst a note-on
+    // whose (channel, key) already had one earlier in the block ranks after
+    // every first note-on (128 + 127 - velocity).
+    uint64_t seen[kChannelCount][2] = {};
+    auto rankOf = [&](const RenderEvent& e) {
+        const uint32_t rank = 127u - (e.data2 & 127u);
+        if (!repeatsFirst) return rank;
+        uint64_t& word = seen[e.channel & (kChannelCount - 1u)][(e.data1 >> 6) & 1u];
+        const uint64_t bit = uint64_t{1} << (e.data1 & 63u);
+        const bool repeat = (word & bit) != 0u;
+        word |= bit;
+        return repeat ? 128u + rank : rank;
+    };
+    uint64_t units[256] = {};
     uint64_t total = 0u;
     for (uint32_t i = 0u; i < count; ++i) {
         if (events[i].type != RenderEventType::NoteOn) continue;
         const uint64_t u = events[i].count > 1u ? events[i].count : 1u;
-        units[events[i].data2 & 127u] += u;
+        units[rankOf(events[i])] += u;
         total += u;
     }
     if (total <= budgetUnits) return 0u;
-    // Highest velocities first until the budget would be exceeded.
+    // Lowest ranks first until the budget would be exceeded.
     uint64_t kept = 0u;
-    int cutVelocity = 127;
-    for (; cutVelocity >= 0; --cutVelocity) {
-        if (kept + units[cutVelocity] > budgetUnits) break;
-        kept += units[cutVelocity];
+    uint32_t cutRank = 0u;
+    for (; cutRank < 256u; ++cutRank) {
+        if (kept + units[cutRank] > budgetUnits) break;
+        kept += units[cutRank];
     }
-    const uint64_t tieUnits = units[cutVelocity];
+    const uint64_t tieUnits = units[cutRank];
     const uint64_t tieKeep = budgetUnits - kept;   // < tieUnits
     uint64_t tieSeen = 0u, tieKept = 0u;
+    for (auto& keys : seen) keys[0] = keys[1] = 0u;   // same tiers again
     out.clear();
     out.reserve(count);
     uint32_t dropped = 0u;
     for (uint32_t i = 0u; i < count; ++i) {
         const RenderEvent& e = events[i];
         if (e.type == RenderEventType::NoteOn) {
-            const int velocity = static_cast<int>(e.data2 & 127u);
+            const uint32_t rank = rankOf(e);
             const uint32_t u = e.count > 1u ? e.count : 1u;
-            bool drop = velocity < cutVelocity;
-            if (velocity == cutVelocity) {
+            bool drop = rank > cutRank;
+            if (rank == cutRank) {
                 tieSeen += u;
                 // Units that should be kept by now, spread evenly.
                 const uint64_t due = tieSeen * tieKeep / tieUnits;
