@@ -102,6 +102,24 @@ with streaming butterflies: frames pair at levels 16/8, tiles at 4/2,
 channels at 1, so the per-frame sums keep the 4-3-2-1-0 lane order and stay
 bit-identical.
 
+### Live, end of the round
+
+Kimrashi, DYHTM panremoved 4:40-5:05 (stats 4:41-5:00), 524k pool, CUDA,
+interleaved, this round's build (556f3c5) against the first round's:
+
+| run | mean load | median load | callback total | plan | active voices |
+|---|---|---|---|---|---|
+| new 1 | 94.3 % | 33.7 % | 10.35 ms | 3.80 ms | 22.6k |
+| old 1 | 93.2 % | 37.4 % | 10.26 ms | 3.93 ms | 26.2k |
+| new 2 | 93.4 % | 38.5 % | 10.28 ms | 4.08 ms | 26.7k |
+| old 2 | 88.3 % | 33.8 % | 9.76 ms | 3.76 ms | 25.6k |
+
+No measurable difference. The mean is set by spikes in both builds (p99
+820-960 %, max 1450-1700 %, up to 2.2 s late), and the median block sits
+near 35 %. Only ~25k voices are active, so the GPU-stage work (sized for
+131k+ rows per part) is not what this stretch waits on. The spikes are the
+thing to chase for DYHTM live, not the 524k kernels.
+
 ### Beyond 524k
 
 `build\V3_big` (cmake `-DSVMS_MAX_POLYPHONY=2097152`), callback p50:
