@@ -17,9 +17,10 @@ typedef unsigned int u32;
 #define TILE 4u
 #define ROWS (2u * TILE)
 #define BATCH 8u
-// The envelope kernel flushes every 16 tiles: its flush is outlined and
-// with 16 tiles all 128 threads have a sum to write.
-#define EBATCH 16u
+// The envelope kernel flushes every 32 tiles (its flush is outlined; each
+// thread writes two sums): fewer barriers.  At 64 the shared buffer costs
+// occupancy.
+#define EBATCH 32u
 #define WARPS (GROUP / 32u)
 #define CHUNK_TILES 4u
 #define CHUNK (CHUNK_TILES * TILE)
@@ -41,9 +42,9 @@ static __device__ __forceinline__ void FlushBatchBody(
     u32 tile, u32 inBatch, u32 buf, u32 t, u32 outGroup, u32 frames,
     float* partial, const float* shw) {
     __syncthreads();
-    if (t < (inBatch + 1u) * 8u) {
-        const u32 ti = t >> 3u;
-        const u32 vi = t & 7u;
+    for (u32 o = t; o < (inBatch + 1u) * 8u; o += GROUP) {
+        const u32 ti = o >> 3u;
+        const u32 vi = o & 7u;
         float sum = 0.0f;
         for (u32 w = 0u; w < WARPS; ++w)
             sum += shw[((buf * kBatch + ti) * WARPS + w) * 8u + vi];

@@ -143,6 +143,8 @@ bit-identical.
    Since then the envelope kernel flushes every 16 tiles (2f6e313):
    882 -> 864 µs release, 930 -> 910 µs envelope. The sustained kernel
    keeps 8; 16 made no difference there against a clean baseline.
+   Then every 32 tiles (two sums per thread per flush): 855 µs release,
+   905 µs envelope. 64 tiles: 927 µs (the shared buffer costs occupancy).
 3. **Sort** costs ~0.29 ms per part when both digit passes run.
 4. **Submit** is done (db99c2e): pack writes the lists and keys straight
    into the pinned staging when nothing is in flight, 375 -> 150 µs per

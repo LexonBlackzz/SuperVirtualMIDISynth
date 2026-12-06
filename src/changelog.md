@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): the CUDA envelope kernel flushes its batch sums every 32 tiles
+  Each thread now writes two sums per flush and there are half the barriers again; 64 tiles lost occupancy to the shared buffer. svms_env at 524k: release 864 -> 855 us, envelope 910 -> 905 us per launch, byte-identical.
 - 2026-12-06 perf(v3): the CUDA envelope kernel flushes its batch sums every 16 tiles
   With 16 tiles every thread of the block has a sum to write and there are half the barriers; the sustained kernel keeps 8. svms_env at 524k: release 882 -> 864 us, envelope 930 -> 910 us per launch, byte-identical.
 - 2026-12-06 perf(v3): the GPU stage packs its CUDA lists and sort keys straight into pinned staging
