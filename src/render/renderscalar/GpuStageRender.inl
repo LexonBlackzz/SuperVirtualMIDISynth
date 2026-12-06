@@ -654,6 +654,7 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
     }
     // The residency check reads play indices from the compact copy.
     voices.EnablePlayStamps();
+    stage.LatchStaging();
     gpuChanCheck_ = wvChanOpStart_[0] != wvChanOpStart_[kChannelCount + 1u];
     for (uint32_t ch = 0u; ch < kChannelCount; ++ch)
         gpuChanCheck_ = gpuChanCheck_ || wvChanVibratoActive_[ch];

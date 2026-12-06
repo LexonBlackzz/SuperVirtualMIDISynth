@@ -215,6 +215,12 @@ public:
     // for every row and its pass changes nothing.
     virtual void SetPartKeys(const uint32_t* /*keys*/, const uint32_t* /*envKeys*/,
                              uint32_t /*varying*/, uint32_t /*envVarying*/) {}
+    // The buffer Submit copies a list or its keys into (0 sustained list,
+    // 1 envelope list, 2 sustained keys, 3 envelope keys), one entry per
+    // handle of capacity, or null.  A caller that writes them there at the
+    // positions Submit would copy them to saves the copy.  Only while nothing
+    // is in flight (an abandoned part may still read them): null otherwise.
+    virtual uint32_t* HostStaging(uint32_t /*which*/) { return nullptr; }
 
     // Drops every part still in flight (late or failed block); the GPU may
     // finish them but nothing reads the results.

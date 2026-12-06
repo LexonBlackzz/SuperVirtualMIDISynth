@@ -174,6 +174,11 @@ public:
         pendingVarying_ = varying;
         pendingEnvVarying_ = envVarying;
     }
+    uint32_t* HostStaging(uint32_t which) override {
+        static constexpr Host kHosts[4] = {kListHost, kEnvListHost, kKeyHost, kEnvKeyHost};
+        if (which >= 4u || !Drained()) return nullptr;
+        return static_cast<uint32_t*>(host_[kHosts[which]]);
+    }
 
 private:
     enum Buf {
@@ -610,22 +615,21 @@ bool CudaBackend::Submit(const uint32_t* list, uint32_t count,
     Part& p = parts_[part];
     const uint32_t groups = (count + kGroup - 1u) / kGroup;
     const uint32_t envGroups = (envCount + kGroup - 1u) / kGroup;
-    std::memcpy(static_cast<uint32_t*>(host_[kListHost]) + listBase_, list,
-                static_cast<size_t>(count) * 4u);
-    std::memcpy(static_cast<uint32_t*>(host_[kEnvListHost]) + envBase_, envList,
-                static_cast<size_t>(envCount) * 4u);
+    // The caller may have written a list straight into its staging buffer
+    // (HostStaging): then there is nothing to copy.
+    const auto stage = [this](Host which, uint32_t base, const uint32_t* src,
+                              uint32_t n) {
+        uint32_t* dst = static_cast<uint32_t*>(host_[which]) + base;
+        if (dst != src) std::memmove(dst, src, static_cast<size_t>(n) * 4u);
+    };
+    stage(kListHost, listBase_, list, count);
+    stage(kEnvListHost, envBase_, envList, envCount);
     p.sorted = pendingKeys_ != nullptr && count != 0u;
     p.envSorted = pendingEnvKeys_ != nullptr && envCount != 0u;
     p.varying = pendingVarying_;
     p.envVarying = pendingEnvVarying_;
-    if (p.sorted) {
-        std::memcpy(static_cast<uint32_t*>(host_[kKeyHost]) + listBase_, pendingKeys_,
-                    static_cast<size_t>(count) * 4u);
-    }
-    if (p.envSorted) {
-        std::memcpy(static_cast<uint32_t*>(host_[kEnvKeyHost]) + envBase_, pendingEnvKeys_,
-                    static_cast<size_t>(envCount) * 4u);
-    }
+    if (p.sorted) stage(kKeyHost, listBase_, pendingKeys_, count);
+    if (p.envSorted) stage(kEnvKeyHost, envBase_, pendingEnvKeys_, envCount);
     pendingKeys_ = pendingEnvKeys_ = nullptr;
     p.scatterBase = uploadSent_;
     p.scatterCount = uploadCursor_ - uploadSent_;

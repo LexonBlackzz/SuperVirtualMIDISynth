@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): the GPU stage packs its CUDA lists and sort keys straight into pinned staging
+  Submit no longer copies them: 375 -> 150 us per 524k block, sustained load 44.5 -> 43 %.
 - 2026-12-06 perf(v3): CUDA envelope warps that are steady for 16 frames run them as one chunk
   One check covers four tiles (the cursor end as one exact 64-bit add, the release gain checked at its last, smallest value), and a streaming reduce-scatter sums each frame over the lanes in the same hypercube order as the per-tile reduction, so the mix stays byte-identical. The batch flush now runs every eight tiles. svms_env at 524k: release 946 -> 885 us, envelope 999 -> 944 us per launch (18 % fewer instructions; the rest is latency).
 - 2026-12-06 perf(v3): the CUDA envelope kernel flushes its batch sums through a non-inlined call

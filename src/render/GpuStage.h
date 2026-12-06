@@ -296,13 +296,24 @@ public:
     uint32_t* EnvList() { return envList_.data(); }
     // ... the same rows in ascending handle order, and for each of those the
     // position of its result in the submit-order list.
-    uint32_t* Order() { return order_.data(); }
-    uint32_t* EnvOrder() { return envOrder_.data(); }
+    // Points the four list/key arrays at the backend's staging buffers for
+    // this block when it can take them there (device sort, nothing in
+    // flight), so Submit copies nothing; else at the stage's own arrays.
+    void LatchStaging() {
+        bool ok = DeviceSorts();
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            staging_[i] = ok ? backend_->HostStaging(i) : nullptr;
+            ok = ok && staging_[i] != nullptr;
+        }
+        if (!ok) staging_[0] = staging_[1] = staging_[2] = staging_[3] = nullptr;
+    }
+    uint32_t* Order() { return staging_[0] ? staging_[0] : order_.data(); }
+    uint32_t* EnvOrder() { return staging_[1] ? staging_[1] : envOrder_.data(); }
     uint32_t* Inv() { return inv_.data(); }
     uint32_t* EnvInv() { return envInv_.data(); }
     // The sort keys of Order() / EnvOrder(), position for position.
-    uint32_t* OrderKey() { return orderKey_.data(); }
-    uint32_t* EnvOrderKey() { return envOrderKey_.data(); }
+    uint32_t* OrderKey() { return staging_[2] ? staging_[2] : orderKey_.data(); }
+    uint32_t* EnvOrderKey() { return staging_[3] ? staging_[3] : envOrderKey_.data(); }
     gpu::UploadRecord* UploadScratch() { return upload_.data(); }
     gpu::EnvUploadRecord* EnvUploadScratch() { return envUpload_.data(); }
     RetireRec* RetireScratch() { return retire_.data(); }
@@ -345,12 +356,12 @@ public:
         if (device) {
             // The CPU sort's rule: lists under 64 rows keep their order.
             backend_->SetPartKeys(
-                listCount >= 64u ? orderKey_.data() + listOffset : nullptr,
-                envCount >= 64u ? envOrderKey_.data() + envOffset : nullptr,
+                listCount >= 64u ? OrderKey() + listOffset : nullptr,
+                envCount >= 64u ? EnvOrderKey() + envOffset : nullptr,
                 keyVarying, envKeyVarying);
         }
-        if (!backend_->Submit((device ? order_ : list_).data() + listOffset, listCount,
-                              (device ? envOrder_ : envList_).data() + envOffset, envCount,
+        if (!backend_->Submit((device ? Order() : list_.data()) + listOffset, listCount,
+                              (device ? EnvOrder() : envList_.data()) + envOffset, envCount,
                               frames, retireThreshold, last)) {
             ++stats_.failed;
             return false;
@@ -440,6 +451,7 @@ public:
     std::vector<uint32_t> list_;
     std::vector<uint32_t> envList_;
     std::vector<uint32_t> order_;
+    uint32_t* staging_[4] = {};
     std::vector<uint32_t> envOrder_;
     std::vector<uint32_t> inv_;
     std::vector<uint32_t> envInv_;
