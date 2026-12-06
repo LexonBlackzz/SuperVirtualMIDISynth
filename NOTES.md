@@ -127,6 +127,9 @@ bit-identical.
   873 탎, about 1 %, inside run-to-run noise. Not worth the loss.
 - Write-intent prefetch (`PREFETCHW`) of the row's hot line in scatter:
   1135 -> 1183 탎 sustained, slightly worse.
+- Batch of 16 tiles per flush (all 128 threads busy in the flush, half the
+  barriers): svms_env 881 -> 864 탎, svms_voice 540 -> 556 탎. A per-kernel
+  batch would net ~0.5 % load; not done.
 - Scatter prefetch distance 32 instead of 16: no change. Scatter is
   bandwidth-bound; only touching fewer lines will help.
 
