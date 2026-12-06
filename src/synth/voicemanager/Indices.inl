@@ -28,6 +28,7 @@ inline void VoiceManager::InvalidateStealCandidates() {
 // block's first steal instead of on every event frame.
 inline void VoiceManager::MarkStealScoresDirty() {
     stealVolatileHeapValid_ = false;
+    stealListStale_ = true;
 }
 
 inline uint32_t VoiceManager::GetRenderClassCount(

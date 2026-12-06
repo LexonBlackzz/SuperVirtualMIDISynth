@@ -701,37 +701,29 @@ inline float VoiceManager::NewbornStealLevel(
     return level;
 }
 
-// Credit: this sampling scheme (a bounded probe from a rotating cursor, a
-// budget that shrinks as the pool fills, protection for the newest launches)
-// follows the voice stealing in SSV2 by Savrien.
-// Cheapest voice among a bounded sample, walked from a cursor that persists
-// between calls.  The sample shrinks as the pool fills (512 voices below 96%,
-// 320 to 98.5%, 192 to 99%, 128 above), so a saturated pool pays a small, flat
-// cost per steal.  A candidate must not be louder than the new note; releasing
-// voices count at 45% of their level; voices still in delay/hold/attack and the
-// last 96 launches (unless releasing) are protected.
-inline VoiceHandle VoiceManager::SampledVictim(float newLevel,
-                                               uint32_t playIndex) {
+// Credit: this sampling scheme (a bounded probe from a rotating cursor,
+// protection for the newest launches) follows the voice stealing in SSV2 by
+// Savrien.
+// One scan of a window of the active list, walked from a cursor that persists
+// between scans, keeps the quietest eligible voices for the note-ons that
+// follow.  Releasing voices count at 45% of their level; voices still in
+// delay/hold/attack and the last 96 launches (unless releasing) are skipped.
+inline void VoiceManager::RefillStealList(uint32_t playIndex) {
     const uint32_t count = activeCount_;
-    if (count == 0u || voiceLimit_ == 0u) return kInvalidVoice;
-    // A scan for a note at least this loud already found no voice on this very
-    // frame, and the pool has barely changed since: skip the scan.  On a flood
-    // most notes in a frame are the quiet ones, so this removes most scans.
-    if (sampleFailFrame_ == currentFrame_ && newLevel <= sampleFailLevel_)
-        return kInvalidVoice;
-    const uint64_t permille = static_cast<uint64_t>(count) * 1000u / voiceLimit_;
-    uint32_t budget = count > 1920u ? count / 10u : 192u;
-    if (permille > 940u) budget = (std::max)(budget, count / 8u);
-    const uint32_t cap = permille > 990u ? 128u
-                       : permille > 985u ? 192u
-                       : permille > 960u ? 320u : 512u;
-    budget = (std::min)((std::min)(budget, cap), count);
+    const uint32_t window = count < kStealListWindow ? count : kStealListWindow;
+    uint32_t keep = window / 32u;
+    if (keep < 16u) keep = 16u;
+    if (keep > kStealListMax) keep = kStealListMax;
+    const auto quieter = [](const StealPick& a, const StealPick& b) {
+        return a.level < b.level;
+    };
     uint32_t cursor = sampleCursor_ < count ? sampleCursor_ : 0u;
-    float best = std::numeric_limits<float>::max();
-    VoiceHandle bestHandle = kInvalidVoice;
-    for (uint32_t i = 0u; i < budget; ++i) {
+    uint32_t n = 0u;
+    uint32_t scanned = 0u;
+    while (scanned < window) {
         const VoiceHandle h = static_cast<VoiceHandle>(activeList_[cursor]);
         if (++cursor >= count) cursor = 0u;
+        ++scanned;
         const uint8_t state = v.state[h];
         if (state == static_cast<uint8_t>(VoiceState::Free)) continue;
         const bool releasing = state == static_cast<uint8_t>(VoiceState::Releasing);
@@ -742,24 +734,79 @@ inline VoiceHandle VoiceManager::SampledVictim(float newLevel,
         }
         float level = ComputeEffectiveStealLevel(h);
         if (releasing) level *= 0.45f;
-        if (level > newLevel) continue;
-        if (level < best) {
-            best = level;
-            bestHandle = h;
-            if (level < 1.5258789e-07f) break;
+        // stealList_ is a max-heap of the quietest `keep` while it fills.
+        if (n < keep) {
+            stealList_[n++] = StealPick{level, h, v.playIndex[h]};
+            std::push_heap(stealList_, stealList_ + n, quieter);
+        } else if (level < stealList_[0].level) {
+            std::pop_heap(stealList_, stealList_ + n, quieter);
+            stealList_[n - 1u] = StealPick{level, h, v.playIndex[h]};
+            std::push_heap(stealList_, stealList_ + n, quieter);
         }
+        // A full list of silent voices cannot get any better.
+        if (n == keep && stealList_[0].level < 1.5258789e-07f) break;
     }
     sampleCursor_ = cursor;
-    if (bestHandle != kInvalidVoice) PrefetchLaunchLines(bestHandle);
-    if (bestHandle == kInvalidVoice) {
-        if (sampleFailFrame_ != currentFrame_) {
-            sampleFailFrame_ = currentFrame_;
-            sampleFailLevel_ = newLevel;
-        } else {
-            sampleFailLevel_ = (std::max)(sampleFailLevel_, newLevel);
+    sampledRowsScanned_ += scanned;
+    std::sort_heap(stealList_, stealList_ + n, quieter);
+    stealListCount_ = n;
+    stealListAt_ = 0u;
+    stealListStale_ = false;
+    stealListDry_ = n == 0u;
+}
+
+// Quietest voice from the candidate list.  Each entry is rechecked: a voice
+// relaunched, freed or protected since the scan is skipped, and the level is
+// read fresh, so a victim is never louder than the new note (the note is
+// dropped instead, and the entry stays for a louder one).  The list refills
+// at most once per call.
+inline VoiceHandle VoiceManager::SampledVictim(float newLevel,
+                                               uint32_t playIndex) {
+    if (activeCount_ == 0u || voiceLimit_ == 0u) return kInvalidVoice;
+    // A note at least this loud already found no voice on this very frame,
+    // and the pool has barely changed since.  On a flood most notes in a
+    // frame are the quiet ones, so this removes most lookups.
+    if (sampleFailFrame_ == currentFrame_ && newLevel <= sampleFailLevel_)
+        return kInvalidVoice;
+    bool refilled = false;
+    for (;;) {
+        if (stealListStale_ || stealListAt_ >= stealListCount_) {
+            if (refilled || (!stealListStale_ && stealListDry_)) break;
+            RefillStealList(playIndex);
+            refilled = true;
+            continue;
         }
+        const StealPick& pick = stealList_[stealListAt_];
+        const VoiceHandle h = pick.handle;
+        const uint8_t state = v.state[h];
+        if (state == static_cast<uint8_t>(VoiceState::Free) ||
+            v.playIndex[h] != pick.playIndex) {
+            ++stealListAt_;
+            continue;
+        }
+        const bool releasing = state == static_cast<uint8_t>(VoiceState::Releasing);
+        if (!releasing) {
+            const uint8_t stage = v.envelopeStage[h];
+            if (stage == 4u || stage == 0u || stage == 1u ||
+                playIndex - v.playIndex[h] < 96u) {
+                ++stealListAt_;
+                continue;
+            }
+        }
+        float level = ComputeEffectiveStealLevel(h);
+        if (releasing) level *= 0.45f;
+        if (level > newLevel) break;
+        ++stealListAt_;
+        PrefetchLaunchLines(h);
+        return h;
     }
-    return bestHandle;
+    if (sampleFailFrame_ != currentFrame_) {
+        sampleFailFrame_ = currentFrame_;
+        sampleFailLevel_ = newLevel;
+    } else {
+        sampleFailLevel_ = (std::max)(sampleFailLevel_, newLevel);
+    }
+    return kInvalidVoice;
 }
 
 inline uint32_t VoiceManager::ShedSampledVictims(uint32_t want,

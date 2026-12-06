@@ -3216,6 +3216,104 @@ void TestBulkAdmission() {
           "bulk admission: both renderers launched the same notes");
 }
 
+// The sampled stealer serves note-ons from a candidate list that one window
+// scan fills: picks keep every rule of the per-note scan, and the rows read
+// per steal stay small.
+void TestSampledStealList() {
+    svms::RuntimeConfigSnapshot cfg{};
+    cfg.masterVolume = 1.0f;
+    cfg.panLaw = svms::PanLaw::ConstantPower;
+    svms::ChannelCache channels;
+    channels.SetMasterVolume(1.0f);
+    channels.RebuildCache(cfg, 44100.0f);
+    const bool wasSampled = svms::g_sampledSteal.load();
+    svms::g_sampledSteal.store(true);
+    // n sustained voices on distinct (channel, key); voice i is quieter than
+    // voice i + 1.  Returns the handles in ladder order.
+    auto seedLadder = [&](svms::VoiceManager& vm, uint32_t n, bool attack) {
+        std::vector<svms::VoiceHandle> handles(n);
+        Check(vm.Initialize(n, 44100u), "sampled list pool allocates");
+        for (uint32_t i = 0u; i < n; ++i) {
+            const svms::VoiceHandle h = vm.AllocateVoice(
+                static_cast<uint8_t>(i / 128u), static_cast<uint8_t>(i % 128u),
+                64u);
+            vm.SetVoiceSample(h, 0, 4096, 64, 4032, 1u, 0.5f, 1);
+            const float gain = 0.001f * (1.0f + static_cast<float>(i));
+            if (attack)
+                vm.SetVoiceEnvelope(h, gain, 1.0f, 0, 0, 100000, 0,
+                                    gain / 100000.0f, 1.0f, 0.999f);
+            else
+                vm.SetVoiceEnvelope(h, gain, 1.0f, 0, 0, 0, 0, 0.0f, 1.0f,
+                                    0.999f);
+            vm.SetVoicePlayIndex(h, i + 1u);
+            vm.SetVoiceGain(h, 0.02f, 0.02f);
+            vm.RefreshMixGain(h, channels.GetParams()[i / 128u]);
+            handles[i] = h;
+        }
+        return handles;
+    };
+    {   // Quietest first; a voice relaunched since the scan is skipped.
+        auto vm = std::make_unique<svms::VoiceManager>();
+        const auto h = seedLadder(*vm, 48u, false);
+        uint32_t next = 48u + 1000u;
+        const svms::VoiceHandle first = vm->SampledVictimForTest(1.0f, next);
+        vm->SetVoicePlayIndex(first, next++);
+        const svms::VoiceHandle second = vm->SampledVictimForTest(1.0f, next);
+        Check(first == h[0] && second == h[1],
+              "sampled list: quietest first, relaunched voice skipped");
+    }
+    {   // Never louder than the new note: the entry stays for a louder one.
+        auto vm = std::make_unique<svms::VoiceManager>();
+        const auto h = seedLadder(*vm, 48u, false);
+        const svms::VoiceHandle quiet = vm->SampledVictimForTest(0.0f, 2000u);
+        const svms::VoiceHandle loud = vm->SampledVictimForTest(1.0f, 2001u);
+        Check(quiet == svms::kInvalidVoice && loud == h[0],
+              "sampled list: a quieter note is dropped, the entry stays");
+    }
+    {   // Every voice in its attack: nothing eligible, the note is dropped,
+        // and the next note in the block does not scan the pool again.
+        auto vm = std::make_unique<svms::VoiceManager>();
+        seedLadder(*vm, 48u, true);
+        const svms::VoiceHandle none = vm->SampledVictimForTest(1.0f, 2000u);
+        const uint64_t rows = vm->GetSampledRowsScanned();
+        vm->SetCurrentFrame(vm->GetCurrentFrame() + 1u);
+        const svms::VoiceHandle again = vm->SampledVictimForTest(1.0f, 2001u);
+        Check(none == svms::kInvalidVoice && again == svms::kInvalidVoice,
+              "sampled list: nothing eligible drops the note");
+        Check(vm->GetSampledRowsScanned() == rows,
+              "sampled list: an empty window is not rescanned within the block");
+    }
+    {   // Cost: a full 2048 pool, 64 note-ons, each pick relaunched.
+        auto vm = std::make_unique<svms::VoiceManager>();
+        const auto h = seedLadder(*vm, 2048u, false);
+        uint32_t next = 2048u + 1000u;
+        bool quietest = true;
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            const svms::VoiceHandle pick = vm->SampledVictimForTest(1.0f, next);
+            bool found = false;
+            for (uint32_t k = 0u; k < 128u; ++k) found = found || pick == h[k];
+            quietest = quietest && found;
+            if (pick != svms::kInvalidVoice) vm->SetVoicePlayIndex(pick, next);
+            ++next;
+        }
+        Check(vm->GetSampledRowsScanned() <= 4096u,
+              "sampled list: one scan serves many notes");
+        Check(quietest, "sampled list: picks stay among the quietest");
+    }
+    {   // A new block (MarkStealScoresDirty) refreshes the list.
+        auto vm = std::make_unique<svms::VoiceManager>();
+        seedLadder(*vm, 2048u, false);
+        vm->SampledVictimForTest(1.0f, 4000u);
+        vm->SampledVictimForTest(1.0f, 4001u);
+        const uint64_t before = vm->GetSampledRowsScanned();
+        vm->MarkStealScoresDirty();
+        vm->SampledVictimForTest(1.0f, 4002u);
+        Check(vm->GetSampledRowsScanned() - before >= 2048u,
+              "sampled list: a new block refreshes the list");
+    }
+    svms::g_sampledSteal.store(wasSampled);
+}
+
 // Render-time cap (RenderCapGovernor): the budget rules on their own, then
 // RenderBlock dropping exactly what the budget says.
 void TestRenderCap() {

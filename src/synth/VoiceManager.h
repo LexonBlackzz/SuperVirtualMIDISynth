@@ -842,6 +842,11 @@ public:
     void ReleaseSustain(uint8_t channel, uint32_t blockOffset);
 
     uint32_t GetActiveCount() const { return activeCount_; }
+    // Sampled-stealer test hooks: one pick, and the rows its scans have read.
+    VoiceHandle SampledVictimForTest(float newLevel, uint32_t playIndex) {
+        return SampledVictim(newLevel, playIndex);
+    }
+    uint64_t GetSampledRowsScanned() const { return sampledRowsScanned_; }
     // Largest physical voice group ever created by one MIDI note-on. Every
     // launch updates this in O(1); groups never outgrow their launch count,
     // so it is a monotone upper bound for future victim/newborn group sizes.
@@ -1427,6 +1432,25 @@ private:
     // Loudest note a scan has already failed to place on sampleFailFrame_.
     uint64_t sampleFailFrame_ = UINT64_MAX;
     float sampleFailLevel_ = 0.0f;
+    uint64_t sampledRowsScanned_ = 0u;
+    // Candidate list behind SampledVictim: one scan of a window of up to
+    // kStealListWindow rows keeps the quietest eligible voices (window / 32,
+    // 16..kStealListMax) sorted quietest first; note-ons take them in turn,
+    // each rechecked.  Stale after MarkStealScoresDirty (once per block).  A
+    // scan that found nothing leaves the list dry until the next block.
+    struct StealPick {
+        float level;
+        VoiceHandle handle;
+        uint32_t playIndex;
+    };
+    static constexpr uint32_t kStealListWindow = 2048u;
+    static constexpr uint32_t kStealListMax = 64u;
+    StealPick stealList_[kStealListMax];
+    uint32_t stealListAt_ = 0u;
+    uint32_t stealListCount_ = 0u;
+    bool stealListStale_ = true;
+    bool stealListDry_ = false;
+    void RefillStealList(uint32_t playIndex);
     VoiceHandle SampledVictim(float newLevel, uint32_t playIndex);
     // The render-time cap's shed victims: up to `want` (at most
     // kShedPicksPerPass) quietest Active voices by current level in one

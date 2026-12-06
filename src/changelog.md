@@ -10,6 +10,14 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): the sampled stealer serves many note-ons from one scan.
+  One scan of up to 2048 voices keeps the quietest ~3% as a list; note-ons take
+  them in turn, each rechecked (relaunched, freed or protected voices are
+  skipped, the level is read fresh so a victim is still never louder than the
+  new note). The list refreshes every block, and a window with nothing to take
+  is not rescanned until the next one. Chopped-notes, AVX2, 6 threads: plan
+  cycles 406M -> 237M at 1024 voices and 496M -> 301M at 16k; p50 3.9 -> 2.8%
+  and 11.5 -> 10.3%, now level with the default stealer (2.8% / 10.7%).
 - 2026-12-06 fix(v3): the render time cap sets its note budget from the planning cost per event
   The note budget was chased block by block: cut while over, grown back by a quarter while under, so a storm the CPU could not hold swung between the two and left gaps where almost no note started (dark stripes in the spectrogram). The governor now keeps an average planning cost per event (note-on units plus note-offs and controllers, which are never dropped) and sets the budget to the note-ons that fit the planning allowance next to the other events, moving at most a quarter per block, so it settles and holds. Planning now gets what the voices leave, at least half the cap (it was always exactly half).
 

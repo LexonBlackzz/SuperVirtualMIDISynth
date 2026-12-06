@@ -291,6 +291,7 @@ inline void VoiceManager::CopyFrom(const VoiceManager& other) {
     bucketSteal_ = other.bucketSteal_;
     sampledSteal_ = other.sampledSteal_;
     sampleCursor_ = other.sampleCursor_;
+    stealListStale_ = true;
     sampleFailFrame_ = other.sampleFailFrame_;
     sampleFailLevel_ = other.sampleFailLevel_;
     stableBuckets_.used = other.stableBuckets_.used;
@@ -356,6 +357,7 @@ inline bool VoiceManager::Initialize(uint32_t maxVoices, uint32_t sampleRate) {
     v.launchStaging = launchStagingMode_ != 0;
     bucketSteal_ = StealIndexBucketsRequested();
     sampledSteal_ = SampledStealRequested();
+    stealListStale_ = true;
     if (requested == 0u || !v.Reserve(requested) ||
         !ReserveMetadata(requested)) {
         maxVoices_ = 0u;

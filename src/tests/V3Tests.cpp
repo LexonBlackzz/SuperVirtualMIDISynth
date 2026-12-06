@@ -154,6 +154,7 @@ int main() {
     TestLaunchStagingAutoByPoolSize();
     TestBulkAdmission();
     TestRenderCap();
+    TestSampledStealList();
     TestStepBreakKernels();
     TestBendFusionIdentity();
     TestLazyLaunchIdentity();
