@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 docs(v3): NOTES.md records the 524k CUDA stage measurements
+  Where a 524k block goes, what the three GPU-stage changes above bought, what was tried and dropped, and the remaining levers (svms_env is compute-bound).
 - 2026-12-06 perf(v3): the GPU stage checks residency against a compact copy of the play indices
   Classifying a block read every row's 64-byte launch record for its play index and channel. VoiceManager now keeps a 4-byte-per-handle copy of playIndex once the GPU stage asks for it (updated at every playIndex write, the release fork and pool growth), and the channel byte is read only when the block has channel ops or vibrato. Same residency decisions, bit-identical audio. 524k, 441 frames: classify 1.9 -> 1.1 ms per block; sustained 59% -> 55%, release 90% -> 87%, envelope 96% -> 92%.
 - 2026-12-06 perf(v3): sorted CUDA parts copy their results back on the copy engine
