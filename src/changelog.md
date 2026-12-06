@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): the CUDA envelope kernel flushes its batch sums through a non-inlined call
+  Inlined, the flush's address math (it runs once per four tiles) was hoisted into every tile. svms_env at 524k: release 982 -> 946 us, envelope 1034 -> 999 us per launch; the sustained kernel keeps the inlined flush (outlined it lost 2.5 %). Byte-identical audio.
 - 2026-12-06 perf(v3): CUDA steady envelope tiles skip the filter code in warps without a filtered row
   The filter was predicated per lane, so its instructions were issued for every row; a warp-uniform branch now takes a copy of the tile compiled without it. svms_env at 524k: release 1045 -> 982 us, envelope 1100 -> 1034 us per launch (callback p50 68 -> 65 %, 69.5 -> 67.6 %); byte-identical audio.
 - 2026-12-06 perf(v3): the CUDA envelope kernel asks for six blocks per SM

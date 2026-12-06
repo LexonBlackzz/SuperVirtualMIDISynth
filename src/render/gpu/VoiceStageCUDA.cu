@@ -30,9 +30,36 @@ static __device__ __forceinline__ float ShflXor(float v, int mask) {
 // value, the other keeps the low one.
 #define BUTTERFLY(LOW, HIGH, MASK, UP, OUT) { float send_ = (UP) ? (LOW) : (HIGH); float keep_ = (UP) ? (HIGH) : (LOW); OUT = keep_ + ShflXor(send_, MASK); }
 
+// Adds the warps' sums of the batch ending at `tile` and writes them out.
+static __device__ __forceinline__ void FlushBatchBody(
+    u32 tile, u32 inBatch, u32 buf, u32 t, u32 outGroup, u32 frames,
+    float* partial, const float* shw) {
+    __syncthreads();
+    if (t < (inBatch + 1u) * 8u) {
+        const u32 ti = t >> 3u;
+        const u32 vi = t & 7u;
+        float sum = 0.0f;
+        for (u32 w = 0u; w < WARPS; ++w)
+            sum += shw[((buf * BATCH + ti) * WARPS + w) * 8u + vi];
+        const u32 n = (tile - inBatch + ti) * TILE + (vi >> 1u);
+        if (n < frames)
+            partial[(static_cast<size_t>(outGroup) * frames + n) * 2u + (vi & 1u)] = sum;
+    }
+}
+
+// The same, not inlined, for the envelope kernel: it runs once per BATCH
+// tiles, and inlined there its address math is hoisted into every tile.
+static __device__ __noinline__ void FlushBatch(
+    u32 tile, u32 inBatch, u32 buf, u32 t, u32 outGroup, u32 frames,
+    float* partial, const float* shw) {
+    FlushBatchBody(tile, inBatch, buf, t, outGroup, frames, partial, shw);
+}
+
 // Reduce-scatter one tile (TILE frames x left/right = eight values per voice)
 // over the warp, then over the warps of the block once per BATCH tiles.
 // `idle` (warp-uniform) says the warp has nothing to add: its sums are zero.
+// kOutlined: flush through the non-inlined FlushBatch.
+template <bool kOutlined>
 static __device__ __forceinline__ void ReduceTile(
     const float* ov, u32 tile, u32 tiles, u32 t, u32 outGroup, u32 frames,
     float* partial, float* shw, bool idle = false) {
@@ -61,17 +88,8 @@ static __device__ __forceinline__ void ReduceTile(
     if ((lane32 & 3u) == 0u)
         shw[((buf * BATCH + inBatch) * WARPS + warp) * 8u + (lane32 >> 2u)] = d;
     if (inBatch == BATCH - 1u || tile == tiles - 1u) {
-        __syncthreads();
-        if (t < (inBatch + 1u) * 8u) {
-            const u32 ti = t >> 3u;
-            const u32 vi = t & 7u;
-            float sum = 0.0f;
-            for (u32 w = 0u; w < WARPS; ++w)
-                sum += shw[((buf * BATCH + ti) * WARPS + w) * 8u + vi];
-            const u32 n = (tile - inBatch + ti) * TILE + (vi >> 1u);
-            if (n < frames)
-                partial[(static_cast<size_t>(outGroup) * frames + n) * 2u + (vi & 1u)] = sum;
-        }
+        if (kOutlined) FlushBatch(tile, inBatch, buf, t, outGroup, frames, partial, shw);
+        else FlushBatchBody(tile, inBatch, buf, t, outGroup, frames, partial, shw);
     }
 }
 
@@ -282,7 +300,7 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_voice(
                 cA = nA; cB = nB;
             }
         }
-        ReduceTile(ov, tile, tiles, t, uGroupBase + g, uFrames, partial, shw);
+        ReduceTile<false>(ov, tile, tiles, t, uGroupBase + g, uFrames, partial, shw);
     }
     if (live) {
         dynv[pos] = make_uint4(pIdx, Fb(z1), Fb(z2), pFrac);
@@ -589,7 +607,7 @@ extern "C" __global__ void __launch_bounds__(GROUP, 6) svms_env(
         // A warp none of whose rows is alive and started by the tile's end
         // (retired rows, rows that start later) only adds its zeros.
         if (!__any_sync(0xFFFFFFFFu, alive && tlStart < n0 + TILE)) {
-            ReduceTile(nullptr, tile, tiles, t, uGroupBase + g, uFrames, partial, shw, true);
+            ReduceTile<true>(nullptr, tile, tiles, t, uGroupBase + g, uFrames, partial, shw, true);
             continue;
         }
         float ov[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -893,7 +911,7 @@ extern "C" __global__ void __launch_bounds__(GROUP, 6) svms_env(
                 ov[2u * k + 1u] = oR;
             }
         }
-        ReduceTile(ov, tile, tiles, t, uGroupBase + g, uFrames, partial, shw);
+        ReduceTile<true>(ov, tile, tiles, t, uGroupBase + g, uFrames, partial, shw);
     }
     if (live) {
         // A row that left its sustain stage at the flip reports its gain at the
