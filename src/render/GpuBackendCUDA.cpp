@@ -156,6 +156,14 @@ public:
         env = profileNs_[2];
     }
     const char* Name() const override { return name_.c_str(); }
+    const uint32_t* EnvRetireBits() const override {
+        return static_cast<const uint32_t*>(host_[kEnvRetireBits]);
+    }
+    bool SetEnvBends(const uint32_t* table, uint32_t words) override {
+        if (words > kEnvBendWords || host_[kEnvBends] == nullptr) return false;
+        std::memcpy(host_[kEnvBends], table, size_t(words) * sizeof(uint32_t));
+        return true;
+    }
     bool SupportsTimeline() const override { return true; }
 
 private:
@@ -168,11 +176,13 @@ private:
     // path.
     enum Host {
         kMixRead, kDynRead, kEnvDynRead, kListHost, kEnvListHost,
-        kUploadSend, kEnvUploadSend, kHostBufCount
+        kUploadSend, kEnvUploadSend, kEnvRetireBits, kEnvBends, kHostBufCount
     };
     // Kernel group size / tile (constants of the .cu file).
     static constexpr uint32_t kGroup = 128u;
     static constexpr uint32_t kTile = 4u;
+    // The bend table: 17 offsets and up to 2^18 bends a block.
+    static constexpr uint32_t kEnvBendWords = 17u + 2u * (1u << 18);
 
     struct Part {
         CUevent done = nullptr;
@@ -475,7 +485,9 @@ bool CudaBackend::Reserve(uint32_t handleCapacity, uint32_t maxFrames) {
         AllocHost(kUploadSend, cap * sizeof(UploadRecord)) &&
         AllocHost(kEnvUploadSend, cap * sizeof(EnvUploadRecord)) &&
         AllocHost(kListHost, cap * sizeof(uint32_t)) &&
-        AllocHost(kEnvListHost, cap * sizeof(uint32_t));
+        AllocHost(kEnvListHost, cap * sizeof(uint32_t)) &&
+        AllocHost(kEnvRetireBits, (cap / 32u + 1u) * sizeof(uint32_t)) &&
+        AllocHost(kEnvBends, kEnvBendWords * sizeof(uint32_t));
     if (!ok) return false;
     handleCapacity_ = handleCapacity;
     maxFrames_ = maxFrames;
@@ -614,11 +626,12 @@ CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
     if (p.envCount != 0u) {
         CUdeviceptr store = buf_[kStore], erows = buf_[kEnvRows],
                     elist = hostDev_[kEnvListHost], edyn = hostDev_[kEnvDynRead],
-                    state = buf_[kState], partial = buf_[kPartial], timeline = buf_[kTimeline];
+                    state = buf_[kState], partial = buf_[kPartial], timeline = buf_[kTimeline],
+                    retired = hostDev_[kEnvRetireBits], bends = hostDev_[kEnvBends];
         uint32_t n = p.envCount, f = p.frames, eb = p.envBase, gb = p.groupBase + p.groups,
                  retireBits = p.retireBits;
         void* args[] = {&store, &erows, &elist, &edyn, &state, &partial, &n, &f,
-                        &eb, &gb, &retireBits, &timeline};
+                        &eb, &gb, &retireBits, &timeline, &retired, &bends};
         if (p.envTimed) cu_.EventRecord(p.timed[4], stream_);
         if ((r = Kernel(fnEnv_, p.envGroups, kGroup, args)) != CUDA_SUCCESS) return r;
         if (p.envTimed) cu_.EventRecord(p.timed[5], stream_);

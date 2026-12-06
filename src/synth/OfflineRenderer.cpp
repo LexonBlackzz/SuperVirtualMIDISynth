@@ -864,6 +864,11 @@ public:
         config.uniformHalfRate = o.uniformHalfRate;
         config.gpuDeviceIndex = o.gpuDeviceIndex;
         config.releaseBus = o.releaseBus;
+        // Blip lane (SVMS_BLIP_MS = longest blip, SVMS_BLIP_VOICES = lane size per shard).
+        if (std::getenv("SVMS_BLIP_MS") != nullptr) {
+            const char* v = std::getenv("SVMS_BLIP_VOICES");
+            config.blipLaneVoices = v ? uint32_t(std::strtoul(v, nullptr, 10)) : 65536u;
+        }
         return synth_.Initialize(config, error);
     }
     void Dispatch(uint32_t message, uint64_t frame) override {
@@ -876,6 +881,10 @@ public:
     void ReleaseAll() override { synth_.ReleaseAll(); }
     void SetRawMix(bool raw) { synth_.SetRawMix(raw); }
     bool BusOn() const { return synth_.ReleaseBusOn(); }
+    bool BlipLaneOn() const { return synth_.BlipLaneOn(); }
+    void SetBlipQueues(const std::vector<StandaloneSynth::BlipNoteOn>& ons) {
+        synth_.SetBlipQueues(ons.data(), ons.size());
+    }
     bool NoteMergeRule(bool& hoist) const override { return synth_.NoteMergeRule(hoist); }
     float StealLevel(uint8_t ch, uint8_t key) const { return synth_.StealLevel(ch, key); }
     uint32_t VoiceCount(uint8_t ch, uint8_t key) const { return synth_.VoiceCount(ch, key); }
@@ -945,6 +954,9 @@ public:
     ~ShardedOfflineSession() override {
         Wait();
         StopWorkers();
+        if (blipFrames_)
+            std::fprintf(stderr, "\n[blip lane] routed blip units %llu (pairing misses %llu)\n",
+                         (unsigned long long)routedBlips_, (unsigned long long)pairMisses_);
         if (std::getenv("SVMS_OFFLINE_PROFILE")) {
             std::fprintf(stderr, "\n[shards] splitting events %.2fs", stageNs_ * 1e-9);
             for (size_t i = 0; i < filterNs_.size(); ++i)
@@ -977,6 +989,15 @@ public:
         // convolution, and split by channel each shard would convolve every key.
         busKeys_ = shards_[0]->BusOn();
         for (int b = 0; b < 2; ++b) { mine_[b].resize(n); ahead_s_[b].resize(n); }
+        if (shards_[0]->BlipLaneOn()) {
+            const double rate = o.sampleRate ? double(o.sampleRate) : 48000.0;
+            blipFrames_ = uint32_t(std::atof(std::getenv("SVMS_BLIP_MS")) * rate / 1000.0);
+            const char* guard = std::getenv("SVMS_BLIP_GUARD_MS");
+            blipGuard_ = uint32_t((guard ? std::atof(guard) : 100.0) * rate / 1000.0);
+            for (int b = 0; b < 2; ++b) blipOns_[b].resize(n);
+            open_.resize(kChannelCount * 128u);
+            std::fprintf(stderr, "[blip lane] notes <= %u frames -> the GPU lane\n", blipFrames_);
+        }
         filterNs_.assign(n, 0); renderNs_.assign(n, 0); keptEvents_.assign(n, 0);
         planeL_.resize(n); planeR_.resize(n);
         // Every shard on a worker (shard 0 too), so the caller can read and split the next block meanwhile.
@@ -998,6 +1019,8 @@ public:
     uint32_t EnableBusLookahead() override {
         uint32_t frames = 0;
         for (auto& s : shards_) frames = s->EnableBusLookahead();
+        // Blips pair notes this far ahead, and look past their note-off for channel changes.
+        if (blipFrames_ && frames < blipFrames_ + blipGuard_) frames = blipFrames_ + blipGuard_;
         return frames;
     }
     uint32_t OutputDelay() const override { return shards_[0]->OutputDelay(); }
@@ -1046,8 +1069,9 @@ public:
             }
         };
         split(events, count, mine_[staged_]);
-        split(ahead, aheadCount, ahead_s_[staged_]);
-        aheadSet_[staged_] = aheadCount != 0;
+        if (blipFrames_) PairBlips(events, count, ahead, aheadCount);
+        if (busKeys_ || !blipFrames_) split(ahead, aheadCount, ahead_s_[staged_]);
+        aheadSet_[staged_] = aheadCount != 0 && (busKeys_ || !blipFrames_);
         stageNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
     bool StageCopies() const override { return true; }
@@ -1111,11 +1135,114 @@ private:
         if (keyOnly) channel = 0u;
         return (((channel * 128u + note) * 2654435761u) >> 16u) % n;
     }
+    // 1: note-on (key set), 2: note-off, 0: anything else.
+    static int NoteKind(const RealtimeEvent& e, uint32_t& key) {
+        if (e.reset || IsInternalEngineMessage(e.message)) return 0;
+        const uint8_t status = static_cast<uint8_t>(e.message);
+        const uint8_t type = status & 0xf0u;
+        if (type != 0x80u && type != 0x90u) return 0;
+        key = (status & 0x0fu) * 128u + ((e.message >> 8u) & 0x7fu);
+        return type == 0x90u && ((e.message >> 16u) & 0x7fu) != 0u ? 1 : 2;
+    }
+    // Marks the blips of this block for their shards: note-ons whose units all end within blipFrames_, as
+    // nested pairing sees it (a note-off ends the newest open note on its key), on a channel that gets no
+    // change (controller, bend, pressure, reset) from the note-on to blipGuard_ past its last note-off.  The
+    // pairing runs once over the events as they are read (`fresh`: every event exactly once, in stream order,
+    // read at least blipFrames_ + blipGuard_ ahead of the block that plays it).  It only sorts notes by
+    // length; the synth pairs a blip's note-offs the way the pool does.
+    void PairBlips(const RealtimeEvent* ev, size_t c, const RealtimeEvent* fresh, size_t fc) {
+        const uint32_t n = static_cast<uint32_t>(shards_.size());
+        for (auto& q : blipOns_[staged_]) q.clear();
+        for (size_t i = 0; i < fc; ++i) PairStep(fresh[i]);
+        for (size_t i = 0; i < c; ++i) {
+            const RealtimeEvent& e = ev[i];
+            uint32_t key = 0;
+            if (NoteKind(e, key) != 1) continue;
+            if (ons_.empty()) { ++pairMisses_; continue; }
+            const PairedOn r = ons_.front();
+            ons_.pop_front();
+            ++onsBase_;
+            if (r.frame != e.targetFrame || r.key != key) { ++pairMisses_; continue; }
+            if (r.closed == r.units && r.off - r.frame <= blipFrames_ &&
+                !ChannelChanges(key >> 7u, r.frame, r.off + blipGuard_)) {
+                routedBlips_ += r.units;
+                blipOns_[staged_][ShardFor(key >> 7u, key & 127u, n, busKeys_)].push_back({e.targetFrame, key});
+            }
+        }
+        // Later blocks ask about frames from their own start on.
+        if (c) {
+            for (OpFrames& f : opFrames_) {
+                while (f.head < f.at.size() && f.at[f.head] < ev[c - 1].targetFrame) ++f.head;
+                if (f.head > 4096u && 2u * f.head > f.at.size()) {
+                    f.at.erase(f.at.begin(), f.at.begin() + static_cast<std::ptrdiff_t>(f.head));
+                    f.head = 0;
+                }
+            }
+        }
+    }
+    // Lane rows follow pitch bends and what only moves the pitch (RPN data
+    // entry, increment, decrement); parameter and bank selects change nothing
+    // that plays.
+    static bool LaneFollows(uint32_t cc) {
+        return cc == 0u || cc == 6u || cc == 32u || cc == 38u || (cc >= 96u && cc <= 101u);
+    }
+    void PairStep(const RealtimeEvent& e) {
+        uint32_t key = 0;
+        const int k = NoteKind(e, key);
+        if (!k) {
+            const uint8_t status = static_cast<uint8_t>(e.message);
+            const uint8_t type = status & 0xf0u;
+            const uint32_t cc = (e.message >> 8u) & 0x7fu;
+            if (e.reset || IsInternalEngineMessage(e.message)) opFrames_[kChannelCount].at.push_back(e.targetFrame);
+            else if (type == 0xA0u || type == 0xD0u || (type == 0xB0u && !LaneFollows(cc)))
+                opFrames_[status & 0x0fu].at.push_back(e.targetFrame);
+            // What ends every open note: a reset, CC120 and CC123.
+            if (e.reset) for (auto& st : open_) st.clear();
+            else if (type == 0xB0u && (cc == 120u || cc == 123u))
+                for (uint32_t j = 0; j < 128u; ++j) open_[(status & 0x0fu) * 128u + j].clear();
+            return;
+        }
+        std::vector<uint64_t>& st = open_[key];
+        if (k == 1) {
+            const uint32_t units = e.count ? e.count : 1u;
+            const uint64_t id = onsBase_ + ons_.size();
+            ons_.push_back({e.targetFrame, UINT64_MAX, key, units, 0u});
+            st.insert(st.end(), units, id);
+        } else if (!st.empty()) {
+            const uint64_t id = st.back();
+            st.pop_back();
+            if (id >= onsBase_) {
+                PairedOn& r = ons_[size_t(id - onsBase_)];
+                ++r.closed;
+                r.off = e.targetFrame;   // the last unit's note-off
+            }
+        }
+    }
+    // True when the channel (or every channel) gets a change in [from, to]: the lane's rows can't follow
+    // one, so a note that would hear it stays in the pool.
+    bool ChannelChanges(uint32_t channel, uint64_t from, uint64_t to) const {
+        for (const OpFrames* f : {&opFrames_[channel], &opFrames_[kChannelCount]}) {
+            const auto it = std::lower_bound(f->at.begin() + std::ptrdiff_t(f->head), f->at.end(), from);
+            if (it != f->at.end() && *it <= to) return true;
+        }
+        return false;
+    }
+    // A note-on as the pairing sees it: its units, how many have their note-off, the last one's frame.
+    struct PairedOn { uint64_t frame, off; uint32_t key, units, closed; };
+    struct OpFrames { std::vector<uint64_t> at; size_t head = 0; };
+    uint32_t blipFrames_ = 0, blipGuard_ = 0;
+    uint64_t routedBlips_ = 0, pairMisses_ = 0, onsBase_ = 0;
+    OpFrames opFrames_[kChannelCount + 1];
+    std::vector<std::vector<StandaloneSynth::BlipNoteOn>> blipOns_[2];
+    std::deque<PairedOn> ons_;              // note-ons read and not yet played; ons_[0] has id onsBase_
+    std::vector<std::vector<uint64_t>> open_;   // per key: the ids of its open notes, a unit each
+
     void RunShard(uint32_t index) {
         auto& mine = mine_[job_.buf][index];
         const auto t0 = std::chrono::steady_clock::now();
         auto& ahead = ahead_s_[job_.buf][index];
         if (aheadSet_[job_.buf]) shards_[index]->SetBusLookahead(ahead.data(), ahead.size());
+        if (blipFrames_) shards_[index]->SetBlipQueues(blipOns_[job_.buf][index]);
         float* l = index == 0 ? outL_ : planeL_[index].data();
         float* r = index == 0 ? outR_ : planeR_[index].data();
         const auto t1 = std::chrono::steady_clock::now();

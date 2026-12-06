@@ -372,14 +372,33 @@ static __device__ __forceinline__ void EnvFastFrame(
 #define TL_ACTIVE 0x80000000u
 #define TL_PRE_SUSTAINED 1u
 #define TL_CLEAR_LOOP 2u
+#define TL_CUT 4u
+#define TL_ONCE 8u
 #define FLIPPED_BIT (1u << 28)
+// A row that follows its channel's pitch bends (flags bit 2, channel in bits
+// 8..11, base increment in word 7): at each bend of the block's table it takes
+// the step phasefx::FromFloat(base * ratio), as the CPU rewrites phaseIncs.
+#define ENV_FLAG_BEND 4u
+
+// phasefx::FromFloat, bit for bit.
+static __device__ __forceinline__ void StepFromFloat(float inc, u32& idx, u32& frac) {
+    unsigned long long s = 0ull;
+    if (inc > 0.0f) {
+        const double scaled = __dmul_rn(static_cast<double>(inc), 4294967296.0);
+        s = scaled < 9.0e18 ? __double2ull_rz(__dadd_rn(scaled, 0.5))
+                            : 9000000000000000000ull;
+    }
+    idx = static_cast<u32>(s >> 32);
+    frac = static_cast<u32>(s);
+}
 
 extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
-    const u32* __restrict__ store, const u32* __restrict__ erows,
+    const u32* __restrict__ store, u32* __restrict__ erows,
     const u32* __restrict__ elist, uint4* __restrict__ edyn,
     u32* __restrict__ state, float* __restrict__ partial, u32 uCount,
     u32 uFrames, u32 uListBase, u32 uGroupBase, u32 uRetireBits,
-    const uint4* __restrict__ tlh) {
+    uint4* __restrict__ tlh, u32* __restrict__ retiredBits,
+    const u32* __restrict__ bends) {
     __shared__ float shw[2u * BATCH * WARPS * 8u];
     const u32 t = threadIdx.x;
     const u32 g = blockIdx.x;
@@ -396,6 +415,10 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
     float a0 = 0.0f, b1 = 0.0f, b2 = 0.0f, heldL = 0.0f, heldR = 0.0f;
     u32 tlStart = 0u, tlRelease = 0xFFFFFFFFu, tlFlags = 0u;
     u32 handle = 0u;
+    // Bends: the row's next one in the table (opPos, at frame nextOp).
+    u32 opPos = 0u, opEnd = 0u, nextOp = 0xFFFFFFFFu;
+    float bendBase = 0.0f;
+    bool bent = false;
     if (live) {
         handle = elist[uListBase + idx];
         const size_t sb = static_cast<size_t>(handle) * 9u;
@@ -434,6 +457,15 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
         tlStart = th.x;
         tlRelease = th.y;
         tlFlags = th.z;
+        if ((flags & ENV_FLAG_BEND) != 0u) {
+            // Table: 17 channel offsets, then (frame, ratio) pairs; th.w = the
+            // channel's bends dispatched before the row started this block.
+            const u32 ch = (flags >> 8u) & 15u;
+            opPos = bends[ch] + th.w;
+            opEnd = bends[ch + 1u];
+            if (opPos < opEnd) nextOp = bends[17u + 2u * opPos];
+            bendBase = Bf(erows[r + 7u]);
+        }
     }
     const float twoA0 = 2.0f * a0;
     const float kScale = 1.0f / 32768.0f;
@@ -467,7 +499,7 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
         }
         float ov[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         bool fast = alive && !preSustained && n0 + TILE <= uFrames && n0 >= tlStart &&
-                    (tlRelease < n0 || tlRelease - n0 >= TILE);
+                    (tlRelease < n0 || tlRelease - n0 >= TILE) && nextOp >= n0 + TILE;
         const u32 interiorLimit = loop ? relLoopE : relEnd;
         // Cursor positions of frames 1..3 and the one after the tile (exact).
         u32 a1i = pIdx, a1f = pFrac, a2i = 0u, a2f = 0u, a3i = 0u, a3f = 0u;
@@ -544,6 +576,24 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
                         stage = 0u;
                         if (clearLoop) loop = false;
                         preSustained = false;
+                        if ((tlFlags & TL_CUT) != 0u) {
+                            // A stolen row: a 64-frame fade to the retire
+                            // floor from here instead of its own release.
+                            releaseDecay = 0.871468f;   // 1.5e-4^(1/64)
+                            relRem = 64u;
+                        }
+                    }
+                    if (n >= nextOp) {
+                        // The bends on this frame (the last one counts), before
+                        // its sample, as the CPU cuts its span there.
+                        float ratio;
+                        do {
+                            ratio = Bf(bends[17u + 2u * opPos + 1u]);
+                            ++opPos;
+                        } while (opPos < opEnd && bends[17u + 2u * opPos] <= n);
+                        nextOp = opPos < opEnd ? bends[17u + 2u * opPos] : kForever;
+                        StepFromFloat(__fmul_rn(bendBase, ratio), sIdx, sFrac);
+                        bent = true;
                     }
                     if (preSustained) {
                         // The sustained span's frame (the sustained kernel's
@@ -690,7 +740,28 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
         state[sb + 5u] = atkRem;
         state[sb + 6u] = decRem;
         state[sb + 7u] = relRem;
+        if (bent) {
+            // The step the bends left, for the blocks after.
+            const size_t r = static_cast<size_t>(handle) * 20u;
+            erows[r + 5u] = sIdx;
+            erows[r + 6u] = sFrac;
+        }
+        if ((tlFlags & TL_ONCE) != 0u) {
+            // The timeline was this block's: clear it, and keep what the flip
+            // changed in the row's static words.
+            tlh[handle] = make_uint4(0u, kForever, 0u, 0u);
+            if (flipped) {
+                const size_t r = static_cast<size_t>(handle) * 20u;
+                if ((tlFlags & TL_CUT) != 0u) erows[r + 14u] = Fb(0.871468f);
+                else if (clearLoop) erows[r + 1u] &= ~2u;
+            }
+        }
     }
+    // One word per warp: which of its rows retired (warps start on multiples
+    // of 32 in the list when the part's list does).
+    const u32 retiredMask = __ballot_sync(0xFFFFFFFFu, live && retire != 0xFFFFFFu);
+    if ((t & 31u) == 0u && live && (uListBase & 31u) == 0u)
+        retiredBits[(uListBase + idx) >> 5] = retiredMask;
 }
 
 // Adds the partial sums of the groups [uGroupFirst, +uGroups) frame by frame,
@@ -736,17 +807,33 @@ extern "C" __global__ void __launch_bounds__(256) svms_scatter(
 extern "C" __global__ void __launch_bounds__(288) svms_env_scatter(
     u32* __restrict__ erows, const u32* __restrict__ eupload,
     u32* __restrict__ state, uint4* __restrict__ tlh, u32 uCount, u32 uBase) {
-    __shared__ u32 handles[8];
+    __shared__ u32 handles[8], modes[8];
     const u32 r = threadIdx.x / 36u, w = threadIdx.x - r * 36u;
     const u32 rec = blockIdx.x * 8u + r;
     const bool live = rec < uCount;
     u32 x = 0u;
     if (live) x = eupload[(static_cast<size_t>(uBase) + rec) * 36u + w];
     if (w == 0u) handles[r] = x;
+    if (w == 34u) modes[r] = x;
     __syncthreads();
     if (!live || w == 0u || w > 33u) return;
     const size_t h = handles[r];
-    if (w <= 20u) erows[h * 20u + (w - 1u)] = x;
-    else if (w <= 29u) state[h * 9u + (w - 21u)] = x;
-    else reinterpret_cast<u32*>(tlh)[h * 4u + (w - 30u)] = w == 33u ? 0u : x;
+    if (w <= 20u) {
+        // The step words (5, 6) of a row keeping or copying GPU state are the
+        // GPU's too: bends rewrite them there.
+        const u32 mode = modes[r];
+        if (w != 6u && w != 7u || mode == 0u) erows[h * 20u + (w - 1u)] = x;
+        else if (mode != 0xFFFFFFFFu)
+            erows[h * 20u + (w - 1u)] = erows[static_cast<size_t>(mode - 1u) * 20u + (w - 1u)];
+    } else if (w <= 29u) {
+        // pad[1]: the record's state, the row's own GPU state, or a copy of
+        // another row's.
+        const u32 mode = modes[r];
+        if (mode == 0u) state[h * 9u + (w - 21u)] = x;
+        else if (mode != 0xFFFFFFFFu)
+            state[h * 9u + (w - 21u)] = state[static_cast<size_t>(mode - 1u) * 9u + (w - 21u)];
+    } else {
+        // Word 33 (pad[0]) is the timeline's fourth word: the row's first bend.
+        reinterpret_cast<u32*>(tlh)[h * 4u + (w - 30u)] = x;
+    }
 }

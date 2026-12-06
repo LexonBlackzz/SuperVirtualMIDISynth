@@ -68,7 +68,13 @@ static_assert(sizeof(DynOut) == 16u, "DynOut is one vec4");
 //   6 stepFrac
 //   18, 19 renderGainL/R (float): the gains of a row that renders as a held
 //     sustained loop until its release frame (kTlPreSustained).
+// CUDA only: a row with kEnvFlagBend follows its channel's pitch bends from
+// the block's bend table (Backend::SetEnvBends): channel in flags bits 8..11,
+// base increment (float) in word 7, and timeline word 3 (EnvUploadRecord
+// pad[0]) the number of the channel's bends in the table that came before
+// the row started.  The kernel writes the step the bends leave into words 5/6.
 constexpr uint32_t kEnvRowWords = 20u;
+constexpr uint32_t kEnvFlagBend = 4u;
 constexpr uint32_t kEnvFlagFilter = 1u;
 constexpr uint32_t kEnvFlagLoop = 2u;
 
@@ -86,10 +92,21 @@ constexpr uint32_t kNoReleaseFrame = 0xFFFFFFFFu;
 constexpr uint32_t kTlActive = 0x80000000u;
 constexpr uint32_t kTlPreSustained = 1u;
 constexpr uint32_t kTlClearLoop = 2u;
+// The release flip is a cut (CUDA only): the row fades to the retire floor in
+// 64 frames from there instead of running its own release.
+constexpr uint32_t kTlCut = 4u;
+// The timeline holds for this block only (CUDA only): the kernel clears it
+// after the block and writes what a flip changed into the row's static words
+// (the cut's fade, kTlClearLoop's loop flag).
+constexpr uint32_t kTlOnce = 8u;
 
 // Envelope upload record (144 B): handle, static words, initial dynamic
 // state (kDynWords words, layout above), the block timeline, padding to a
-// whole number of vec4s.
+// whole number of vec4s.  pad[1] (CUDA only): 0 = the record's state,
+// kEnvKeepState = the row keeps the state (and step words 5/6) it has on the
+// GPU, otherwise 1 + the handle whose GPU state and step the row takes (that
+// row must not take a state of its own in the same upload).
+constexpr uint32_t kEnvKeepState = 0xFFFFFFFFu;
 struct EnvUploadRecord {
     uint32_t handle;
     uint32_t words[kEnvRowWords];
@@ -178,6 +195,15 @@ public:
     // Submit that starts a block.
     virtual Result Collect(uint64_t timeoutMicros, const float** mixLR,
                            const DynOut** dyn, const EnvDynOut** envDyn) = 0;
+    // After Collect, for a part whose envelope list starts on a multiple of 32
+    // (a block of one part does): bit k of word k / 32 is set when the row at
+    // position k retired in it.  Null when the backend has no such bits.
+    virtual const uint32_t* EnvRetireBits() const { return nullptr; }
+    // The next block's bend table (kEnvFlagBend rows): words 0..16 the start
+    // of each channel's bends and the total, then a (frame, ratio float) pair
+    // per bend in dispatch order.  Call between Collect and the Submit it is
+    // for.  False when the backend has none or the table does not fit.
+    virtual bool SetEnvBends(const uint32_t* /*table*/, uint32_t /*words*/) { return false; }
 
     // Drops every part still in flight (late or failed block); the GPU may
     // finish them but nothing reads the results.

@@ -27,6 +27,9 @@
 #if !defined(SVMS_XP_COMPAT) && defined(_WIN32)
 #include "render/GpuSynth.h"
 #endif
+#if defined(SVMS_GPU_STAGE)
+#include "render/BlipLane.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -95,6 +98,10 @@ struct StandaloneSynthConfig {
     // GPU render stage (render/GpuStage.h): 0 off, otherwise a gpu::Api value.
     // A stage that cannot start leaves the render on the CPU.
     uint32_t gpuApi = 0u;
+    // Blip lane (render/BlipLane.h, offline, CUDA): the most blips it holds
+    // at once; 0 = off.  The caller says which note-ons are blips
+    // (SetBlipQueues).
+    uint32_t blipLaneVoices = 0u;
     uint32_t gpuDeviceIndex = 0u;
 };
 
@@ -247,6 +254,21 @@ public:
             error = "cannot allocate phase-rotation voice state";
             return false;
         }
+#if defined(SVMS_GPU_STAGE)
+        if (config.blipLaneVoices != 0u && !uniformHalf_ && voices_.v.rot == nullptr) {
+            std::string blipError;
+            if (blipScratch_->Initialize(512u, engineRate_) &&
+                blipLane_->Init(config.blipLaneVoices, config.maxBlockFrames, sampleData_.data(),
+                               sampleFrames_, config.gpuDeviceIndex, blipError)) {
+                blipOn_ = true;
+                blipKeys_.assign(kChannelCount * kNoteCount, {});
+                blipDelay_ = config.maxBlockFrames;
+                for (auto& line : blipLine_) line.assign(2u * size_t(blipDelay_), 0.0f);
+            } else {
+                std::fprintf(stderr, "[blip lane] off: %s\n", blipError.c_str());
+            }
+        }
+#endif
         // Production event dispatch: RenderBlock walks its event array and
         // calls this at each event's exact frame, so batched event blocks
         // take the whole-voice/dense fast paths instead of per-event span
@@ -301,6 +323,10 @@ public:
         busBudget_ = size_t(config.releaseBusMb) << 20;
         busBlock_ = config.maxBlockFrames;
         if (busOn_) StartBus();
+        if ((busOn_ || gpuEnabled_) && blipOn_) {
+            std::fprintf(stderr, "[blip lane] off: needs the CPU voice path without the release bus\n");
+            blipOn_ = false;
+        }
         return true;
     }
 
@@ -417,7 +443,7 @@ public:
     // With the lookahead the bus renders behind its events (ReleaseBus::Configure), and the voices go through a
     // delay line to meet it: output comes this many frames late. The host drops that many frames first and renders
     // as many more at the end. SVMS_BUS_DELAY=0: the 1, 4, 16 block layout, no delay.
-    uint32_t OutputDelay() const { return busOn_ ? busDelay_ : 0u; }
+    uint32_t OutputDelay() const { return busOn_ ? busDelay_ : blipOn_ ? blipDelay_ : 0u; }
     size_t ReleaseBusHistories() const { return bus_.Histories(); }
     size_t ReleaseBusKernelBytes() const { return busKernels_.Bytes(); }
     double BusMsPerSecond(uint64_t ns) const {
@@ -503,6 +529,25 @@ public:
                 g.sortMicros / 1000.0, g.submitMicros / 1000.0, g.waitMicros / 1000.0,
                 g.scatterMicros / 1000.0);
         }
+#if defined(SVMS_GPU_STAGE)
+        if (blipOn_ && std::getenv("SVMS_REPORT_REFUSALS") != nullptr) {
+            const BlipLane::Stats& b = blipLane_->GetStats();
+            std::fprintf(stderr,
+                "[SVMS] blip lane: notes=%llu fallback=%llu rows added=%llu refused=%llu cuts=%llu "
+                "forks=%llu uploads=%llu rows/block=%.0f peak=%u | lane cpu=%.0f ms gpu wait=%.0f ms"
+                " | why gate=%llu launch=%llu rows=%llu kind=%llu | memo hits=%llu bends=%llu (peak %u per block)\n",
+                (unsigned long long)blipNotes_, (unsigned long long)blipFallback_,
+                (unsigned long long)b.added, (unsigned long long)b.refused,
+                (unsigned long long)b.cuts, (unsigned long long)b.forks, (unsigned long long)b.uploads,
+                b.blocks ? (double)b.rows / (double)b.blocks : 0.0, b.peakRows,
+                b.packNs / 1e6, b.waitNs / 1e6, (unsigned long long)blipWhy_[0],
+                (unsigned long long)blipWhy_[1], (unsigned long long)blipWhy_[2],
+                (unsigned long long)blipWhy_[3], (unsigned long long)blipMemoHits_,
+                (unsigned long long)b.bends, b.peakBends);
+            std::fprintf(stderr, "[SVMS] blip lane ms: build=%.0f upload=%.0f gpu=%.0f read=%.0f\n",
+                         b.packNs / 1e6, b.uploadNs / 1e6, b.waitNs / 1e6, b.readNs / 1e6);
+        }
+#endif
         for (Bank& bank : banks_) sf2_free(bank.data.get());
     }
 
@@ -577,12 +622,14 @@ public:
 #endif
         {
             if (busOn_) BusRetire(absoluteFrame, frameCount);
+            BeginBlips(absoluteFrame);
             renderer_.RenderBlock(
                 voices_, channels_, sampleData_.data(),
                 hilbertData_.empty() ? nullptr : hilbertData_.data(),
                                   sampleFrames_, left, right,
                                   frameCount, cfg_, nullptr, 0, true,
                                   absoluteFrame);
+            RenderBlips(left, right, frameCount, absoluteFrame);
             if (busOn_) {
                 RenderBus(left, right, frameCount, absoluteFrame);
             }
@@ -673,7 +720,9 @@ public:
                     velocity + boost > 127u ? 127u : velocity + boost);
             }
             if (self->busOn_ && self->BusNoteOn(event.channel, event.data1, velocity, event.count)) break;
+            if (self->blipOn_) self->blipTake_ = self->BlipMatchOn(event.data1 | (event.channel << 7u), frame);
             self->NoteOn(event.channel, event.data1, velocity, event.count);
+            self->blipTake_ = false;
             if (self->busOn_) self->BusTrack(event.channel, event.data1, velocity, event.count);
             break;
         }
@@ -757,6 +806,7 @@ private:
 #if defined(_MSC_VER)
         const uint64_t renderBegin = __rdtsc();
 #endif
+        BeginBlips(absoluteFrame);
         renderer_.LendEvents(writable);
         renderer_.RenderBlock(
                 voices_, channels_, sampleData_.data(),
@@ -767,6 +817,7 @@ private:
 #if defined(_MSC_VER)
         renderCycles_ += __rdtsc() - renderBegin;
 #endif
+        RenderBlips(left, right, frameCount, absoluteFrame);
         if (busOn_) {
             busPlan_.clear();
             RenderBus(left, right, frameCount, absoluteFrame);
@@ -879,6 +930,14 @@ public:
     // Key shards (offline --shards) render raw; the owner of the summed mix
     // runs reverb + limiter once over it.
     void SetRawMix(bool raw) { rawMix_ = raw; }
+    // Blip lane input for the next block: its note-ons that are blips (in
+    // event order, with their note-off frames) and its note-offs that end
+    // one.  Both stay the caller's until the block is rendered.
+    struct BlipNoteOn { uint64_t frame; uint32_t key; };
+    bool BlipLaneOn() const { return blipOn_; }
+    void SetBlipQueues(const BlipNoteOn* ons, size_t onCount) {
+        blipOnQ_ = ons; blipOnN_ = onCount; blipOnAt_ = 0;
+    }
     float StealLevel(uint8_t channel, uint8_t note) const {
         return voices_.StealLevelOfKey(channel, note);
     }
@@ -924,6 +983,7 @@ public:
     void ReleaseAll() {
         for (uint8_t channel = 0; channel < kChannelCount; ++channel)
             voices_.ReleaseChannel(channel, 0);
+        blipReleaseAll_ = blipOn_;   // the pool releases at the next block's start: so does the lane
     }
 
     void ResetAll(uint64_t absoluteFrame) {
@@ -932,6 +992,12 @@ public:
         coalescedNoteOns_ = 0;
         reExcitedNoteOns_ = 0;
         voices_.SetCurrentFrame(EngineFrame(absoluteFrame));
+#if defined(SVMS_GPU_STAGE)
+        if (blipOn_) {
+            busFrame_ = absoluteFrame;
+            BlipChannelOff(255u, true);
+        }
+#endif
         for (uint8_t channel = 0; channel < kChannelCount; ++channel)
             voices_.SilenceChannelImmediate(channel);
         channels_.Reset();
@@ -1781,7 +1847,7 @@ private:
         NewbornMemo* memo = nullptr;
         const uint32_t memoKey = (uint32_t(channel) << 14) |
             (uint32_t(note) << 7) | (velocity & 127u);
-        if (multiplicity == 1u && voices_.StealRejectEnabled()) {
+        if (multiplicity == 1u && !blipTake_ && voices_.StealRejectEnabled()) {
             if (newbornMemo_.empty())
                 newbornMemo_.assign(size_t(1) << kNewbornMemoBits,
                                     NewbornMemo{UINT32_MAX, 0u, 0.0f});
@@ -1851,6 +1917,16 @@ private:
                     ? uint16_t(region.offByClass) : 0u);
             voice.sampleBacked = 1;
         }
+#if defined(SVMS_GPU_STAGE)
+        if (blipTake_) {
+            if (LaunchBlip(channel, note, velocity, count, generation, multiplicity)) {
+                lastNoteLaunched_ = true;
+                ++notes_;
+                return;
+            }
+            ++blipFallback_;
+        }
+#endif
         if (memo != nullptr && !(memo->key == memoKey && memo->epoch == levelEpoch_)) {
             bool memoizable = true;
             for (uint32_t i = 0; i < count; ++i)
@@ -1888,6 +1964,222 @@ private:
         ++notes_;
     }
 
+    // Blip lane helpers (see SetBlipQueues).
+    bool BlipMatchOn(uint32_t key, uint64_t frame) {
+        while (blipOnAt_ < blipOnN_ && blipOnQ_[blipOnAt_].frame < frame) ++blipOnAt_;
+        if (blipOnAt_ == blipOnN_) return false;
+        const BlipNoteOn& b = blipOnQ_[blipOnAt_];
+        if (b.frame != frame || b.key != key) return false;
+        ++blipOnAt_;
+        return true;
+    }
+#if defined(SVMS_GPU_STAGE)
+    // A blip note (BlipNote, declared below) off the key chain: none of its
+    // rows is pairable.
+    template <class Note> bool BlipDead(const Note& b) const {
+        for (uint32_t l = 0; l < b.layers; ++l)
+            if (blipLane_->Pairable(b.rows[l])) return false;
+        return true;
+    }
+    // Adds a launched note to its key's list.  A full list (64 notes or more)
+    // first sweeps out the notes that left the chain (it fills up again or
+    // doubles before the next sweep).
+    template <class Note> void BlipPush(std::vector<Note>& list, const Note& b) {
+        if (list.size() >= 64u && list.size() == list.capacity())
+            list.erase(std::remove_if(list.begin(), list.end(),
+                                      [this](const Note& x) { return BlipDead(x); }), list.end());
+        list.push_back(b);
+    }
+    // A note-off, after the pool's bookkeeping: when the generation the pool
+    // would release is a blip (newer than the pool's chain head, or older with
+    // oldest-first pairing), the lane releases it, or forks one unit of a
+    // merged blip off as the pool does, and the pool sees nothing.
+    bool BlipNoteOff(uint8_t channel, uint8_t note) {
+        if (releaseAll_) return false;
+        // The list is in launch order (rising generations): the newest
+        // pairable note is the last one still pairable, the oldest the first.
+        // Notes that left the chain are dropped from the end being searched
+        // (BlipPush sweeps the rest).
+        std::vector<BlipNote>& list = blipKeys_[channel * kNoteCount + note];
+        size_t pick = 0;
+        if (nestedNoteOff_) {
+            while (!list.empty() && BlipDead(list.back())) list.pop_back();
+            if (list.empty()) return false;
+            pick = list.size() - 1u;
+        } else {
+            while (pick < list.size() && BlipDead(list[pick])) ++pick;
+            list.erase(list.begin(), list.begin() + std::ptrdiff_t(pick));
+            if (list.empty()) return false;
+            pick = 0;
+        }
+        const uint32_t pool = nestedNoteOff_ ? voices_.FindNewestPlayIndex(channel, note)
+                                             : voices_.FindOldestPlayIndex(channel, note);
+        if (pool != UINT32_MAX && (nestedNoteOff_ ? pool > list[pick].gen : pool < list[pick].gen))
+            return false;
+        BlipNote& b = list[pick];
+        if (b.mult > 1u) {
+            const float keep = static_cast<float>(b.mult - 1u) / static_cast<float>(b.mult);
+            const float twin = 1.0f / static_cast<float>(b.mult);
+            for (uint32_t l = 0; l < b.layers; ++l) blipLane_->Fork(b.rows[l], keep, twin, busFrame_);
+            --b.mult;
+        } else {
+            for (uint32_t l = 0; l < b.layers; ++l) blipLane_->Release(b.rows[l], busFrame_);
+            list.erase(list.begin() + std::ptrdiff_t(pick));
+        }
+        return true;
+    }
+    // CC123 releases every blip of the channel still waiting for its note-off;
+    // CC120 and resets (channel 255 = all) cut them.
+    void BlipChannelOff(uint8_t channel, bool kill) {
+        for (uint32_t c = 0; c < kChannelCount; ++c) {
+            if (channel != 255u && c != channel) continue;
+            for (uint32_t n = 0; n < kNoteCount; ++n) {
+                std::vector<BlipNote>& list = blipKeys_[c * kNoteCount + n];
+                if (!kill)
+                    for (const BlipNote& b : list)
+                        for (uint32_t l = 0; l < b.layers; ++l) blipLane_->Release(b.rows[l], busFrame_);
+                list.clear();
+            }
+        }
+        if (kill) blipLane_->CutChannel(channel, busFrame_);
+    }
+    // Configures the note's regions in a scratch pool, as the pool would, and
+    // hands the rows to the lane; false (nothing launched) when a row is one
+    // the envelope kernel can't render or the lane is out of rows.
+    bool LaunchBlip(uint8_t channel, uint8_t note, uint8_t velocity, uint32_t count,
+                    uint32_t generation, uint32_t multiplicity) {
+        // Sustain and vibrato act on the voice after its start; exclusive
+        // classes (hi-hats) cut pool voices the lane can't see.
+        bool ok = blipLane_->Ready() && count <= kBlipMaxLayers && !releaseAll_ &&
+                  !channels_.IsSustainActive(channel) && channels_.GetParams()[channel].modDepth == 0.0f;
+        for (uint32_t i = 0; ok && i < count; ++i)
+            ok = launchSetups_[i].exclusiveClass == 0u && launchSetups_[i].offByClass == 0u;
+        if (!ok) { ++blipWhy_[0]; return false; }
+        // The rows depend only on the setups (not their generation), the
+        // channel's snapshot and the merged units: the same launch packs the
+        // same records, so they are kept by those bytes.
+        const ChannelParamsSnapshot& params = channels_.GetParams()[channel];
+        // The slot from a few fields that tell launches apart; the bytes decide.
+        uint32_t mix = count * 0x9E3779B9u ^ multiplicity ^ channel << 24;
+        for (uint32_t i = 0; i < count; ++i) {
+            const VoiceConfiguration& s = launchSetups_[i];
+            uint32_t step, gain;
+            std::memcpy(&step, &s.phaseStep, 4u);
+            std::memcpy(&gain, &s.initialGain, 4u);
+            mix ^= (s.sampleStart + i) * 0x85EBCA6Bu ^ step * 0xC2B2AE35u ^ gain * 0x27D4EB2Fu;
+        }
+        mix ^= mix >> 15;
+        mix *= 0x2C1B3C6Du;
+        mix ^= mix >> 13;
+        if (blipMemo_.empty()) blipMemo_.resize(size_t(1) << kBlipMemoBits);
+        BlipMemo& memo = blipMemo_[mix >> (32u - kBlipMemoBits)];
+        // Every byte of the setups but the generation (playIndex).
+        constexpr size_t kHead = offsetof(VoiceConfiguration, playIndex);
+        constexpr size_t kTail = kHead + sizeof(uint32_t);
+        bool same = memo.count == count && memo.mult == multiplicity && memo.channel == channel &&
+                    std::memcmp(&memo.params, &params, sizeof(params)) == 0;
+        for (uint32_t i = 0; same && i < count; ++i) {
+            const unsigned char* a = reinterpret_cast<const unsigned char*>(&memo.setups[i]);
+            const unsigned char* b = reinterpret_cast<const unsigned char*>(&launchSetups_[i]);
+            same = std::memcmp(a, b, kHead) == 0 &&
+                   std::memcmp(a + kTail, b + kTail, sizeof(VoiceConfiguration) - kTail) == 0;
+        }
+        if (same) {
+            ++blipMemoHits_;
+            if (!memo.ok) { ++blipWhy_[3]; return false; }
+            if (blipLane_->FreeRows() < count) { ++blipWhy_[2]; return false; }
+            BlipNote b{generation, multiplicity > 1u ? multiplicity : 1u, uint8_t(count), {}};
+            for (uint32_t i = 0; i < count; ++i)
+                b.rows[i] = blipLane_->Add(memo.recs[i], busFrame_, channel, memo.clearLoop[i] != 0u);
+            BlipPush(blipKeys_[channel * kNoteCount + note], b);
+            ++blipNotes_;
+            return true;
+        }
+        VoiceHandle handles[kBlipMaxLayers];
+        if (!blipScratch_->LaunchVoiceGroup(channel, note, velocity, launchSetups_, count,
+                                           generation, channels_.GetParams()[channel], handles,
+                                           0u, multiplicity)) {
+            ++blipWhy_[1];
+            return false;
+        }
+        const VoiceSoA& v = blipScratch_->v;
+        for (uint32_t i = 0; ok && i < count; ++i) {
+            const uint32_t h = handles[i];
+            ok = h != kInvalidVoice && v.staged[h] == 0u &&
+                 ClassifyWholeVoiceRow(v, h) != VoiceRenderClass::Generic &&
+                 v.sampleStart[h] < sampleFrames_ && v.relEnd[h] <= sampleFrames_ - v.sampleStart[h] &&
+                 v.phaseIncs[h] >= 0.0f && v.pitchBendScales[h] == 1.0f;
+        }
+        memo.count = count;
+        memo.mult = multiplicity;
+        memo.channel = channel;
+        std::memcpy(&memo.params, &params, sizeof(params));
+        for (uint32_t i = 0; i < count; ++i)
+            std::memcpy(static_cast<void*>(&memo.setups[i]), &launchSetups_[i], sizeof(VoiceConfiguration));
+        memo.ok = ok;
+        if (!ok) ++blipWhy_[3];
+        for (uint32_t i = 0; ok && i < count; ++i) {
+            PackBlipRecord(v, handles[i], memo.recs[i]);
+            memo.clearLoop[i] = v.loopMode[handles[i]] == 3u ? 1u : 0u;
+        }
+        if (ok && blipLane_->FreeRows() < count) { ++blipWhy_[2]; ok = false; }
+        if (ok) {
+            BlipNote b{generation, multiplicity > 1u ? multiplicity : 1u, uint8_t(count), {}};
+            for (uint32_t i = 0; i < count; ++i)
+                b.rows[i] = blipLane_->Add(memo.recs[i], busFrame_, channel, memo.clearLoop[i] != 0u);
+            BlipPush(blipKeys_[channel * kNoteCount + note], b);
+            ++blipNotes_;
+        }
+        for (uint32_t i = 0; i < count; ++i)
+            if (handles[i] != kInvalidVoice) blipScratch_->RetireVoice(handles[i]);
+        return ok;
+    }
+#endif
+    void BeginBlips(uint64_t absoluteFrame) {
+#if defined(SVMS_GPU_STAGE)
+        if (blipOn_) blipLane_->BeginBlock(absoluteFrame);
+#else
+        (void)absoluteFrame;
+#endif
+    }
+    // The lane's block before this one lands in the delay line, this block
+    // goes to the GPU, and left/right (the voices of this block) come out
+    // blipDelay_ frames late.
+    void RenderBlips(float* left, float* right, uint32_t frameCount, uint64_t absoluteFrame) {
+        if (!blipOn_) return;
+#if defined(SVMS_GPU_STAGE)
+        if (blipReleaseAll_) {
+            blipReleaseAll_ = false;
+            busFrame_ = absoluteFrame;
+            BlipChannelOff(255u, false);
+        }
+        const size_t size = blipLine_[0].size();
+        float* lineL = blipLine_[0].data();
+        float* lineR = blipLine_[1].data();
+        const float* mix = nullptr;
+        uint32_t mixFrames = 0;
+        uint64_t mixStart = 0;
+        if (blipLane_->Collect(mix, mixFrames, mixStart)) {
+            for (uint32_t f = 0; f < mixFrames; ++f) {
+                const size_t i = size_t((mixStart + f) % size);
+                lineL[i] += mix[2u * f];
+                lineR[i] += mix[2u * f + 1u];
+            }
+        }
+        blipLane_->Submit(frameCount, absoluteFrame, VoiceRetireThreshold());
+        for (uint32_t f = 0; f < frameCount; ++f) {
+            const size_t in = size_t((absoluteFrame + f) % size);
+            const size_t out = size_t((absoluteFrame + f + blipDelay_) % size);
+            lineL[in] += left[f];
+            lineR[in] += right[f];
+            left[f] = lineL[out];
+            right[f] = lineR[out];
+            lineL[out] = 0.0f;
+            lineR[out] = 0.0f;
+        }
+#endif
+    }
+
     void NoteOff(uint8_t channel, uint8_t note) {
 #if defined(_MSC_VER)
         const uint64_t offBegin = __rdtsc();
@@ -1905,6 +2197,9 @@ private:
                 if (!launched) return;  // that note was skipped: nothing to release
             }
         }
+#if defined(SVMS_GPU_STAGE)
+        if (blipOn_ && note < kNoteCount && channel < kChannelCount && BlipNoteOff(channel, note)) return;
+#endif
         if (busOn_ && !sustain && note < kNoteCount && channel < kChannelCount) BusHandoff(channel, note);
         // One note-off releases one unit: the whole generation, or one copy
         // of a merged voice.
@@ -1925,6 +2220,10 @@ private:
         channels_.ControlChange(channel, controller, value);
         if (controller == 0 || controller == 32) RefreshPreset(channel);
         if (controller == 64 && value < 64) ReleaseSustain(channel);
+#if defined(SVMS_GPU_STAGE)
+        if (blipOn_ && channel < kChannelCount && (controller == 120 || controller == 123))
+            BlipChannelOff(channel, controller == 120);
+#endif
         if (controller == 120) voices_.SilenceChannelImmediate(channel);
         else if (controller == 123) voices_.ReleaseChannel(channel, 0);
         if (busOn_ && (controller == 120 || controller == 123)) {
@@ -2026,6 +2325,10 @@ private:
         // same per-voice rewrite the inline loop did.
         voices_.ApplyChannelBendRatio(channel, semitones);
         bendRatio_[channel] = powf(2.0f, semitones / 12.0f);
+#if defined(SVMS_GPU_STAGE)
+        // The same ratio the pool's rows take (ApplyChannelBendRatio's).
+        if (blipOn_) blipLane_->Bend(channel, busFrame_, bendRatio_[channel]);
+#endif
     }
 
     void RefreshAllPitch() {
@@ -2217,6 +2520,38 @@ private:
 #endif
     RenderScalar renderer_;
     bool gpuEnabled_ = false;
+#if defined(SVMS_GPU_STAGE)
+    std::unique_ptr<BlipLane> blipLane_ = std::make_unique<BlipLane>();   // heap: tests keep the synth on the stack
+    std::unique_ptr<VoiceManager> blipScratch_ = std::make_unique<VoiceManager>();
+#endif
+    static constexpr uint32_t kBlipMaxLayers = 4u;
+    // A blip note waiting for its note-off: its generation, merged units and rows.
+    struct BlipNote { uint32_t gen, mult; uint8_t layers; BlipLane::Ref rows[kBlipMaxLayers]; };
+    // A launch's packed rows, kept by its inputs: count, mult, params and the
+    // first `count` setups but their playIndex.  ok = false: the rows can't go
+    // to the lane.
+    struct BlipMemo {
+        uint32_t count = 0, mult = 0, channel = 0;
+        ChannelParamsSnapshot params{};
+        VoiceConfiguration setups[kBlipMaxLayers];
+        bool ok = false;
+        uint8_t clearLoop[kBlipMaxLayers] = {};
+        gpu::EnvUploadRecord recs[kBlipMaxLayers];
+    };
+    static constexpr uint32_t kBlipMemoBits = 10u;
+    std::vector<BlipMemo> blipMemo_;
+    uint64_t blipMemoHits_ = 0;
+    bool blipOn_ = false;
+    bool blipTake_ = false;
+    bool blipReleaseAll_ = false;
+    const BlipNoteOn* blipOnQ_ = nullptr;
+    size_t blipOnN_ = 0, blipOnAt_ = 0;
+    std::vector<std::vector<BlipNote>> blipKeys_;   // per channel * 128 + note
+    uint64_t blipNotes_ = 0, blipFallback_ = 0, blipWhy_[4] = {};
+    // The lane's GPU block comes back a block late, so the output waits
+    // blipDelay_ frames in a line of 2 * blipDelay_ indexed by absolute frame.
+    uint32_t blipDelay_ = 0;
+    std::vector<float> blipLine_[2];
 #if !defined(SVMS_XP_COMPAT) && defined(_WIN32)
     GpuSynth gpuSynth_;
 #endif
