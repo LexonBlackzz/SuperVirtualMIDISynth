@@ -422,6 +422,35 @@ static __device__ __forceinline__ void EnvReleaseFrame(
     }
 }
 
+// One frame of a steady tile (no row of the warp changes stage, finishes or
+// retires inside it): EnvFastFrame's operations with the frame's gain g
+// already known.
+static __device__ __forceinline__ void SteadyFrame(
+    u32 wa, u32 wb, u32 i, u32 pf, bool filt, float a0, float b1, float b2,
+    float twoA0, float mixL, float mixR, float g, float& z1, float& z2, float& oL,
+    float& oR) {
+    const float frac = FxWeight(pf);
+    float s0, d;
+    PairFloats(wa, wb, i, s0, d);
+    const float m = d * frac;
+    const float u = s0 + m;
+    float smp = u * (1.0f / 32768.0f);
+    if (filt) {
+        const float outv = smp * a0 + z1;
+        const float zin = smp * twoA0 + z2;
+        const float fb1 = b1 * outv;
+        const float nz1 = zin - fb1;
+        const float zin2 = smp * a0;
+        const float fb2 = b2 * outv;
+        z1 = nz1;
+        z2 = zin2 - fb2;
+        smp = outv;
+    }
+    const float scaled = smp * g;
+    oL = scaled * mixL;
+    oR = scaled * mixR;
+}
+
 // The timeline (tlh, one uint4 per handle: start frame, release frame, flags):
 // a row with a start frame renders nothing, and advances nothing, before it;
 // at its release frame it flips to the released machine (stage 0, looping off
@@ -577,6 +606,44 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
             a4i = a3i; a4f = a3f; FX_ADD(a4i, a4f, sIdx, sFrac)
             fast = a3i + 1u < interiorLimit && (!loop || a4i < relLoopE);
         }
+        // A steady tile: no fast row of the warp changes stage, finishes or
+        // retires inside it, so its four gains are known up front (the same
+        // recurrence, frame by frame) and the frames skip the bookkeeping.
+        float g1 = gain, g2 = gain, g3 = gain, g4 = gain;
+        bool quiet = true;
+        if (fast) {
+            if (stage == 0u) {
+                g1 = gain * releaseDecay;
+                g2 = g1 * releaseDecay;
+                g3 = g2 * releaseDecay;
+                g4 = g3 * releaseDecay;
+                quiet = relRem != kForever
+                    ? relRem > TILE
+                    : !(g1 < retireThreshold) && !(g2 < retireThreshold) &&
+                          !(g3 < retireThreshold) && !(g4 < retireThreshold);
+            } else if (stage == 1u) {
+                quiet = atkRem > TILE;
+                g1 = gain + attackStep;
+                if (g1 > targetGain) g1 = targetGain;
+                g2 = g1 + attackStep;
+                if (g2 > targetGain) g2 = targetGain;
+                g3 = g2 + attackStep;
+                if (g3 > targetGain) g3 = targetGain;
+                g4 = g3 + attackStep;
+                if (g4 > targetGain) g4 = targetGain;
+            } else if (stage == 2u) {
+                quiet = decRem > TILE;
+                g1 = gain * decaySlope;
+                if (g1 < sustainLevel) g1 = sustainLevel;
+                g2 = g1 * decaySlope;
+                if (g2 < sustainLevel) g2 = sustainLevel;
+                g3 = g2 * decaySlope;
+                if (g3 < sustainLevel) g3 = sustainLevel;
+                g4 = g3 * decaySlope;
+                if (g4 < sustainLevel) g4 = sustainLevel;
+            }
+        }
+        const bool steady = __all_sync(0xFFFFFFFFu, quiet);
         if (fast) {
             const u32 q0 = pIdx;
             const u32 q1 = a1i;
@@ -592,7 +659,26 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
             const u32 wa3 = store[i3], wb3 = store[i3 + 1u];
             // The cursor advances with every frame the row was alive for, the
             // retiring frame included (as in the scalar machine).
-            if (released) {
+            if (steady) {
+                SteadyFrame(wa0, wb0, sampleStart + q0, pFrac, filt, a0, b1, b2, twoA0,
+                            mixL, mixR, g1, z1, z2, ov[0], ov[1]);
+                SteadyFrame(wa1, wb1, sampleStart + q1, a1f, filt, a0, b1, b2, twoA0,
+                            mixL, mixR, g2, z1, z2, ov[2], ov[3]);
+                SteadyFrame(wa2, wb2, sampleStart + q2, a2f, filt, a0, b1, b2, twoA0,
+                            mixL, mixR, g3, z1, z2, ov[4], ov[5]);
+                SteadyFrame(wa3, wb3, sampleStart + q3, a3f, filt, a0, b1, b2, twoA0,
+                            mixL, mixR, g4, z1, z2, ov[6], ov[7]);
+                gain = g4;
+                if (stage == 0u) {
+                    if (relRem != kForever) relRem -= TILE;
+                } else if (stage == 1u) {
+                    atkRem -= TILE;
+                } else if (stage == 2u) {
+                    decRem -= TILE;
+                }
+                pIdx = a4i;
+                pFrac = a4f;
+            } else if (released) {
                 const bool live0 = alive;
                 EnvReleaseFrame(wa0, wb0, q0, sampleStart, pFrac, n0, filt, a0, b1, b2,
                                 twoA0, mixL, mixR, releaseDecay, retireThreshold, gain,

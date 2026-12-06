@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): CUDA envelope tiles whose gains cannot change course run without per-frame bookkeeping.
+  When no row of a warp changes stage, finishes or retires inside a four-frame tile, I work out its four gains up front with the same recurrence and the frames only fetch, filter and mix. 524k voices, 441-frame blocks: release 78.7 -> 75.1 %, envelope 87.8 -> 77.1 % callback p50; DYHTM renders byte-identical.
 - 2026-12-06 perf(v3): GPU blocks of 262144 rows or more go out in four parts
   More overlap between the CPU passes and the GPU at huge pools (524k, 441 frames: release 81.7% -> 78.7%, sustained 54.1% -> 51.3%, envelope 92.4% -> 87.8%); smaller blocks keep three parts, where a fourth part's submit costs more than it overlaps. SVMS_GPU_PARTS still overrides.
 - 2026-12-06 perf(v3): CUDA release tiles run a branch-free frame and samples unpack with a funnel shift
