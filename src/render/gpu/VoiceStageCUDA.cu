@@ -119,12 +119,26 @@ static __device__ __forceinline__ void Classify(
     if (v) FX_ADD(pIdx, pFrac, sIdx, sFrac)
 }
 
+// The samples at store positions i and i + 1 from the words (wa, wb) holding
+// them: s0 and s1 - s1 as floats, both exact.  A funnel shift lines the pair
+// up; each int16 v goes to the low mantissa of 2^23 biased by 32768 (one
+// byte permute), so f1 - f0 is the exact float(s1 - s0) and f0 minus the bias
+// the exact float(s0), with no integer converts.
+static __device__ __forceinline__ void PairFloats(u32 wa, u32 wb, u32 i, float& s0,
+                                                  float& d) {
+    const u32 x = __funnelshift_r(wa, wb, (i & 1u) << 4u) ^ 0x80008000u;
+    const float f0 = Bf(__byte_perm(x, 0x4B000000u, 0x7610u));
+    const float f1 = Bf(__byte_perm(x, 0x4B000000u, 0x7632u));
+    d = f1 - f0;
+    s0 = f0 - 8421376.0f;
+}
+
 // Fast path: four interior frames (no clamp, no wrap): frame k reads (I, F) =
 // (index, weight) of the cursor (PI, PF).
 #define FAST_POS(I, F, PI, PF) { I = sampleStart + (PI); F = FxWeight(PF); }
 // The two samples at positions i, i+1 as the halves of one 32-bit value,
 // without a branch: shift the 64-bit window (wa, wb) right by 16 * (i & 1).
-#define FAST_PAIR(I) u32 p_ = ((I) & 1u) << 4u; u32 wa_ = store[(I) >> 1u]; u32 wb_ = store[((I) >> 1u) + 1u]; u32 x_ = (wa_ >> p_) | ((wb_ << (31u - p_)) << 1u); int s0_ = Sx16(x_); int s1_ = static_cast<int>(x_) >> 16; float d_ = static_cast<float>(s1_ - s0_); float m_ = d_ * f_; float u_ = static_cast<float>(s0_) + m_;
+#define FAST_PAIR(I) u32 wa_ = store[(I) >> 1u]; u32 wb_ = store[((I) >> 1u) + 1u]; float s0f_, d_; PairFloats(wa_, wb_, (I), s0f_, d_); float m_ = d_ * f_; float u_ = s0f_ + m_;
 #define FAST_OUT_PLAIN(K, I, F) { float f_ = (F); FAST_PAIR(I) ov[2u * (K)] = u_ * gainLs; ov[2u * (K) + 1u] = u_ * gainRs; }
 #define FAST_OUT_FILT(K, I, F) { float f_ = (F); FAST_PAIR(I) float smp_ = u_ * kScale; float outv_ = smp_ * a0 + z1; float zin_ = smp_ * twoA0 + z2; float fb1_ = b1 * outv_; float nz1_ = zin_ - fb1_; float zin2_ = smp_ * a0; float fb2_ = b2 * outv_; z1 = nz1_; z2 = zin2_ - fb2_; ov[2u * (K)] = outv_ * gainL; ov[2u * (K) + 1u] = outv_ * gainR; }
 
@@ -298,18 +312,11 @@ static __device__ __forceinline__ void EnvFastFrame(
     oR = 0.0f;
     if (!alive) return;
     const float kScale = 1.0f / 32768.0f;
-    const u32 par = ((sampleStart + b) & 1u) << 4u;
-    const u32 x = (wa >> par) | ((wb << (31u - par)) << 1u);
-    // int16 -> float without the integer converts: a 16-bit value v + 32768 in
-    // the low mantissa bits of 2^23 is exactly 2^23 + 32768 + v, so the biased
-    // difference is the exact float(s1 - s0) and the bias folds out of float(s0)
-    // exactly.
     const float frac = FxWeight(pf);
-    const float f0 = Bf(0x4B000000u | ((x & 0xFFFFu) ^ 0x8000u));
-    const float f1 = Bf(0x4B000000u | ((x >> 16u) ^ 0x8000u));
-    const float d = f1 - f0;
+    float s0, d;
+    PairFloats(wa, wb, sampleStart + b, s0, d);
     const float m = d * frac;
-    const float u = (f0 - 8421376.0f) + m;
+    const float u = s0 + m;
     bool relFin = false;
     float g = gain;
     u32 rr = relRem;
@@ -365,6 +372,53 @@ static __device__ __forceinline__ void EnvFastFrame(
     if (relFin || (stage == 0u && rr == 0xFFFFFFFFu && g < retireThreshold)) {
         retire = n;
         alive = false;
+    }
+}
+
+// EnvFastFrame for a released row (stage 0), without branches: the same
+// operations in the same order, committed only while the row is alive.
+static __device__ __forceinline__ void EnvReleaseFrame(
+    u32 wa, u32 wb, u32 b, u32 sampleStart, u32 pf, u32 n, bool filt, float a0,
+    float b1, float b2, float twoA0, float mixL, float mixR, float releaseDecay,
+    float retireThreshold, float& gain, u32& relRem, float& z1, float& z2,
+    bool& alive, u32& retire, float& oL, float& oR) {
+    const float kScale = 1.0f / 32768.0f;
+    const float frac = FxWeight(pf);
+    float s0, d;
+    PairFloats(wa, wb, sampleStart + b, s0, d);
+    const float m = d * frac;
+    const float u = s0 + m;
+    const u32 rr = relRem;
+    const bool done = rr == 0u;               // finished before this frame
+    const bool counted = rr != 0xFFFFFFFFu;
+    const float g = done ? gain : gain * releaseDecay;
+    const u32 rr2 = counted && !done ? rr - 1u : rr;
+    const bool relFin = done || (counted && rr2 == 0u);
+    float smp = u * kScale;
+    float nz1 = z1, nz2 = z2;
+    if (filt) {
+        const float outv = smp * a0 + z1;
+        const float zin = smp * twoA0 + z2;
+        const float fb1 = b1 * outv;
+        nz1 = zin - fb1;
+        const float zin2 = smp * a0;
+        const float fb2 = b2 * outv;
+        nz2 = zin2 - fb2;
+        smp = outv;
+    }
+    const float scaled = smp * g;
+    const bool a = alive;
+    oL = a ? scaled * mixL : 0.0f;
+    oR = a ? scaled * mixR : 0.0f;
+    if (a) {
+        gain = g;
+        relRem = rr2;
+        z1 = nz1;
+        z2 = nz2;
+        if (relFin || (!counted && g < retireThreshold)) {
+            retire = n;
+            alive = false;
+        }
     }
 }
 
@@ -506,6 +560,10 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
             continue;
         }
         float ov[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        // Every live row of the warp is released: the fast tile takes the
+        // branch-free release frame (the stage cannot change inside a fast
+        // tile, which holds no release frame).
+        const bool released = __all_sync(0xFFFFFFFFu, !alive || stage == 0u);
         bool fast = alive && !preSustained && n0 + TILE <= uFrames && n0 >= tlStart &&
                     (tlRelease < n0 || tlRelease - n0 >= TILE) && nextOp >= n0 + TILE;
         const u32 interiorLimit = loop ? relLoopE : relEnd;
@@ -532,42 +590,64 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
             const u32 wa1 = store[i1], wb1 = store[i1 + 1u];
             const u32 wa2 = store[i2], wb2 = store[i2 + 1u];
             const u32 wa3 = store[i3], wb3 = store[i3 + 1u];
-            float oL, oR;
             // The cursor advances with every frame the row was alive for, the
             // retiring frame included (as in the scalar machine).
-            const u32 q0f = pFrac;
-            const bool live0 = alive;
-            EnvFastFrame(wa0, wb0, q0, sampleStart, q0f, n0, stage, filt,
-                         a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
-                         retireThreshold, gain, relRem, z1, z2, alive,
-                         retire, oL, oR, atkRem, decRem, attackStep,
-                         decaySlope, targetGain, sustainLevel);
-            ov[0] = oL; ov[1] = oR;
-            if (live0) { pIdx = a1i; pFrac = a1f; }
-            const bool live1 = alive;
-            EnvFastFrame(wa1, wb1, q1, sampleStart, a1f, n0 + 1u, stage, filt,
-                         a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
-                         retireThreshold, gain, relRem, z1, z2, alive,
-                         retire, oL, oR, atkRem, decRem, attackStep,
-                         decaySlope, targetGain, sustainLevel);
-            ov[2] = oL; ov[3] = oR;
-            if (live1) { pIdx = a2i; pFrac = a2f; }
-            const bool live2 = alive;
-            EnvFastFrame(wa2, wb2, q2, sampleStart, a2f, n0 + 2u, stage, filt,
-                         a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
-                         retireThreshold, gain, relRem, z1, z2, alive,
-                         retire, oL, oR, atkRem, decRem, attackStep,
-                         decaySlope, targetGain, sustainLevel);
-            ov[4] = oL; ov[5] = oR;
-            if (live2) { pIdx = a3i; pFrac = a3f; }
-            const bool live3 = alive;
-            EnvFastFrame(wa3, wb3, q3, sampleStart, a3f, n0 + 3u, stage, filt,
-                         a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
-                         retireThreshold, gain, relRem, z1, z2, alive,
-                         retire, oL, oR, atkRem, decRem, attackStep,
-                         decaySlope, targetGain, sustainLevel);
-            ov[6] = oL; ov[7] = oR;
-            if (live3) { pIdx = a4i; pFrac = a4f; }
+            if (released) {
+                const bool live0 = alive;
+                EnvReleaseFrame(wa0, wb0, q0, sampleStart, pFrac, n0, filt, a0, b1, b2,
+                                twoA0, mixL, mixR, releaseDecay, retireThreshold, gain,
+                                relRem, z1, z2, alive, retire, ov[0], ov[1]);
+                const bool live1 = alive;
+                EnvReleaseFrame(wa1, wb1, q1, sampleStart, a1f, n0 + 1u, filt, a0, b1,
+                                b2, twoA0, mixL, mixR, releaseDecay, retireThreshold,
+                                gain, relRem, z1, z2, alive, retire, ov[2], ov[3]);
+                const bool live2 = alive;
+                EnvReleaseFrame(wa2, wb2, q2, sampleStart, a2f, n0 + 2u, filt, a0, b1,
+                                b2, twoA0, mixL, mixR, releaseDecay, retireThreshold,
+                                gain, relRem, z1, z2, alive, retire, ov[4], ov[5]);
+                const bool live3 = alive;
+                EnvReleaseFrame(wa3, wb3, q3, sampleStart, a3f, n0 + 3u, filt, a0, b1,
+                                b2, twoA0, mixL, mixR, releaseDecay, retireThreshold,
+                                gain, relRem, z1, z2, alive, retire, ov[6], ov[7]);
+                // The cursor stops after the frame the row retired on.
+                pIdx = live3 ? a4i : live2 ? a3i : live1 ? a2i : live0 ? a1i : pIdx;
+                pFrac = live3 ? a4f : live2 ? a3f : live1 ? a2f : live0 ? a1f : pFrac;
+            } else {
+                float oL, oR;
+                const u32 q0f = pFrac;
+                const bool live0 = alive;
+                EnvFastFrame(wa0, wb0, q0, sampleStart, q0f, n0, stage, filt,
+                             a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
+                             retireThreshold, gain, relRem, z1, z2, alive,
+                             retire, oL, oR, atkRem, decRem, attackStep,
+                             decaySlope, targetGain, sustainLevel);
+                ov[0] = oL; ov[1] = oR;
+                if (live0) { pIdx = a1i; pFrac = a1f; }
+                const bool live1 = alive;
+                EnvFastFrame(wa1, wb1, q1, sampleStart, a1f, n0 + 1u, stage, filt,
+                             a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
+                             retireThreshold, gain, relRem, z1, z2, alive,
+                             retire, oL, oR, atkRem, decRem, attackStep,
+                             decaySlope, targetGain, sustainLevel);
+                ov[2] = oL; ov[3] = oR;
+                if (live1) { pIdx = a2i; pFrac = a2f; }
+                const bool live2 = alive;
+                EnvFastFrame(wa2, wb2, q2, sampleStart, a2f, n0 + 2u, stage, filt,
+                             a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
+                             retireThreshold, gain, relRem, z1, z2, alive,
+                             retire, oL, oR, atkRem, decRem, attackStep,
+                             decaySlope, targetGain, sustainLevel);
+                ov[4] = oL; ov[5] = oR;
+                if (live2) { pIdx = a3i; pFrac = a3f; }
+                const bool live3 = alive;
+                EnvFastFrame(wa3, wb3, q3, sampleStart, a3f, n0 + 3u, stage, filt,
+                             a0, b1, b2, twoA0, mixL, mixR, releaseDecay,
+                             retireThreshold, gain, relRem, z1, z2, alive,
+                             retire, oL, oR, atkRem, decRem, attackStep,
+                             decaySlope, targetGain, sustainLevel);
+                ov[6] = oL; ov[7] = oR;
+                if (live3) { pIdx = a4i; pFrac = a4f; }
+            }
         } else {
 #pragma unroll
             for (u32 k = 0u; k < TILE; ++k) {
