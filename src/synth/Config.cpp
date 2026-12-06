@@ -365,7 +365,8 @@ json MakeDefaultJson(const EngineConfig& cfg) {
             {"sample_rate", cfg.sampleRate},
             {"buffer_frames", cfg.bufferFrames},
             {"asio_first_channel", cfg.asioFirstChannel},
-            {"mono_downmix", cfg.monoDownmix}
+            {"mono_downmix", cfg.monoDownmix},
+            {"large_blocks", cfg.largeBlocks}
         }},
         {"synth", {
             {"soundfont", WideToUtf8(cfg.soundFontPath)},
@@ -743,6 +744,8 @@ void ApplyJson(const json& root, EngineConfig& cfg) {
     if (auto it = root.find("audio"); it != root.end() && it->is_object()) {
         if (!ReadBool(*it, "mono_downmix", cfg.monoDownmix))
             AppendWarning(cfg.configWarning, "audio.mono_downmix");
+        if (!ReadBool(*it, "large_blocks", cfg.largeBlocks))
+            AppendWarning(cfg.configWarning, "audio.large_blocks");
         auto device = it->find("device");
         if (device != it->end()) {
             if (device->is_string()) cfg.audioDevice = Utf8ToWide(device->get<std::string>());
@@ -1321,6 +1324,7 @@ EngineConfig EngineConfig::Default() {
     cfg.renderCapPercent = 0;     // opt-in: no render-time cap
     cfg.stealIndexBuckets = false;  // opt-in: exact tournament tree by default
     cfg.monoDownmix = false;
+    cfg.largeBlocks = false;        // opt-in: blocks follow the device period
     cfg.sampledSteal = false;       // opt-in: quietest-first ranking by default
     cfg.apiBackend = 0;           // SVMS engine in-process by default
     cfg.apiAllowNested = false;   // nested-chain guard on by default

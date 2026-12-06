@@ -113,6 +113,10 @@ static bool ParseAudioOutputRequest(const char* text, AudioOutputSettings& s,
             ok = ParseUnsigned(value, 8000u, 384000u, s.sampleRate);
         } else if (key == "first_channel") {
             ok = ParseUnsigned(value, 0u, 63u, s.asioFirstChannel);
+        } else if (key == "large_blocks") {
+            uint32_t on = 0u;
+            ok = ParseUnsigned(value, 0u, 1u, on);
+            s.largeBlocks = on != 0u;
         } else {
             ok = false;
         }
@@ -809,6 +813,7 @@ svms::RLResult Driver::HandleRuntimeLinkCommand(
         engineConfig_.bufferFrames = settings.bufferFrames;
         engineConfig_.sampleRate = settings.sampleRate;
         engineConfig_.asioFirstChannel = settings.asioFirstChannel;
+        engineConfig_.largeBlocks = settings.largeBlocks;
         RequestAudioRestart(settings);
         strncpy_s(resultText, kText, "audio output: restarting", _TRUNCATE);
         return svms::RLResult::Ok;

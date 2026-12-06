@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 feat(v3): opt-in large render blocks for WASAPI shared output
+  WASAPI shared rendered whatever was free at each ~10 ms device event, so the buffer size never changed the block size. With audio.large_blocks (Output page, off by default) the output waits until half the buffer is free. Live DYHTM 4:40-5:05 at 262k, 2048-frame buffer: ~520 -> ~1300-frame blocks, time-weighted load 95.6 -> 86.1 %.
 - 2026-12-06 perf(v3): the CUDA envelope kernel flushes its batch sums every 32 tiles
   Each thread now writes two sums per flush and there are half the barriers again; 64 tiles lost occupancy to the shared buffer. svms_env at 524k: release 864 -> 855 us, envelope 910 -> 905 us per launch, byte-identical.
 - 2026-12-06 perf(v3): the CUDA envelope kernel flushes its batch sums every 16 tiles

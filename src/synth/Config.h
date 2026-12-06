@@ -189,6 +189,10 @@ struct EngineConfig {
     // audio.mono_downmix: both output channels carry the average of left and
     // right. Live-togglable.
     bool monoDownmix;
+    // audio.large_blocks: WASAPI shared renders only once half its buffer is
+    // free, so blocks follow the buffer size instead of the ~10 ms device
+    // period (fewer, larger blocks: less per-block overhead). Off by default.
+    bool largeBlocks;
     // Synth backend routed by the event sink: 0 = SVMS engine (default,
     // in-process), 1 = external SVMS-API DLL, 2 = external KDMAPI DLL,
     // 3 = WinMM MIDI-out device. External backends own their own audio

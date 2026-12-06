@@ -162,7 +162,8 @@ void ApplyAudioOutputLive(const ConfigValues& w) {
     if (!GetLiveLinkContext().connected) return;
     const std::string request = std::string("backend=") + (IsAsio(w) ? "asio" : "wasapi-shared") +
         "\ndevice=" + W2U(w.audioDevice) + "\nframes=" + std::to_string(w.bufferFrames) +
-        "\nrate=" + std::to_string(w.sampleRate) + "\nfirst_channel=" + std::to_string(w.asioFirstChannel);
+        "\nrate=" + std::to_string(w.sampleRate) + "\nfirst_channel=" + std::to_string(w.asioFirstChannel) +
+        "\nlarge_blocks=" + (w.largeBlocks ? "1" : "0");
     std::string result;
     if (SendLiveText(SVMS_COMMAND_SET_AUDIO_OUTPUT, request, result)) NoteLiveChange();
 }
@@ -678,10 +679,27 @@ static void ChannelsCard(ConfigDocument& doc) {
     ui::EndCard();
 }
 
+static void BlocksCard(ConfigDocument& doc) {
+    ConfigValues& w = doc.Working();
+    if (IsAsio(w)) return;   // ASIO renders the driver's block size
+    const float s = ui::Scale();
+    ui::BeginCard("##blocks", "Render blocks", nullptr, 0.0f, "largeBlk");
+    ui::BeginRow("largeBlocks", "Large render blocks",
+                 "Renders once half the buffer is free instead of every ~10 ms device period, so the buffer size sets the block size. Fewer, larger blocks cost less CPU per second of audio, most at high voice counts. Notes still play at their exact frame. Off by default.",
+                 ImVec2(46.0f * s, 28.0f * s));
+    if (ui::Toggle("##largeblocks", &w.largeBlocks)) {
+        doc.MarkDirty();
+        ApplyAudioOutputLive(w);
+    }
+    ui::EndRow();
+    ui::EndCard();
+}
+
 void DrawOutputPage(ConfigDocument& doc, const EasterEggState& eggs) {
     DeviceCard(doc, eggs);
     ChannelsCard(doc);
     LatencyCard(doc);
+    BlocksCard(doc);
     SynthCard(doc);
 }
 

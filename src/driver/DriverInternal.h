@@ -543,6 +543,7 @@ struct AudioOutputSettings {
     uint32_t bufferFrames = 0;    // exact ASIO size request; WASAPI hint
     uint32_t sampleRate = 0;
     uint32_t asioFirstChannel = 0;
+    bool largeBlocks = false;     // WASAPI: render once half the buffer is free
 };
 
 // What the audio output actually is (QueryAudioOutput).

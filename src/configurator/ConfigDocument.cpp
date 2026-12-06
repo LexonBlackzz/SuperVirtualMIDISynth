@@ -133,6 +133,7 @@ ConfigValues ConfigDocument::Defaults() {
     for (auto& m : d.stageChannelMix) m = {0.0f, 0.0f, 35.0f};
     d.bufferFrames = 2048;
     d.monoDownmix = false;
+    d.largeBlocks = false;
     d.maxVoices = 1000;
     d.voiceMemoryBudgetMB = 0;
     d.renderThreads = 0;
@@ -231,6 +232,7 @@ void ConfigDocument::FromJson(const json& root) {
         ReadNum(*it, "buffer_frames", working_.bufferFrames, 1u, 8192u);
         ReadNum(*it, "asio_first_channel", working_.asioFirstChannel, 0u, 63u);
         ReadBool(*it, "mono_downmix", working_.monoDownmix);
+        ReadBool(*it, "large_blocks", working_.largeBlocks);
     }
     if (auto it = root.find("synth"); it != root.end() && it->is_object()) {
         ReadString(*it, "soundfont", working_.soundFontPath);
@@ -526,6 +528,7 @@ nlohmann::json ConfigDocument::ToJson() const {
     root["audio"]["buffer_frames"] = working_.bufferFrames;
     root["audio"]["asio_first_channel"] = working_.asioFirstChannel;
     root["audio"]["mono_downmix"] = working_.monoDownmix;
+    root["audio"]["large_blocks"] = working_.largeBlocks;
 
     root["synth"]["soundfont"] = WideToUtf8(working_.soundFontPath);
     json soundFonts = json::array();
@@ -834,6 +837,7 @@ bool ConfigValuesEqual(const ConfigValues& a, const ConfigValues& b) {
     return a.sampleRate == b.sampleRate
         && a.bufferFrames == b.bufferFrames
         && a.monoDownmix == b.monoDownmix
+        && a.largeBlocks == b.largeBlocks
         && a.maxVoices == b.maxVoices
         && a.voiceMemoryBudgetMB == b.voiceMemoryBudgetMB
         && a.renderThreads == b.renderThreads

@@ -470,6 +470,7 @@ bool Driver::Initialize() {
         settings.bufferFrames = bufferFrames;
         settings.sampleRate = sampleRate;
         settings.asioFirstChannel = cfg.asioFirstChannel;
+        settings.largeBlocks = cfg.largeBlocks;
         AudioOutputStatus status;
         audioOutput = BuildAudioOutput(settings, status);
         if (!audioOutput) {
@@ -1311,6 +1312,7 @@ AudioOutputBase* Driver::BuildAudioOutput(const AudioOutputSettings& settings,
             status.device = L"test output";
         } else {
             AudioOutput* wasapi = new AudioOutput();
+            wasapi->SetLargeBlocks(settings.largeBlocks);
             if (wasapi->Initialize(settings.sampleRate, settings.bufferFrames, device)) {
                 out = wasapi;
                 status.device = device;

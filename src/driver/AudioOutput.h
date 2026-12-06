@@ -119,6 +119,9 @@ public:
 
     bool Initialize(uint32_t sampleRate, uint32_t bufferFrames,
                     const std::wstring& deviceName = {});
+    // Render only once half the buffer is free (blocks follow the buffer size,
+    // not the device period). Set before Initialize.
+    void SetLargeBlocks(bool on) { largeBlocks_ = on; }
     void Shutdown() override;
     bool Start() override;
     void Stop() override;
@@ -159,6 +162,8 @@ private:
     uint32_t sampleRate_;
     uint32_t bufferFrames_;
     uint32_t callbackFrameLimit_;
+    uint32_t minBlockFrames_ = 0u;
+    bool largeBlocks_ = false;
     uint32_t requestedBufferFrames_;
     RenderCallback renderCallback_;
     void* userData_;
@@ -403,6 +408,7 @@ inline bool AudioOutput::OpenEndpoint(bool preserveEngineRate,
         return false;
     }
     bufferFrames_ = actualFrames;
+    minBlockFrames_ = largeBlocks_ ? bufferFrames_ / 2u : 0u;
     hr = audioClient_->GetService(__uuidof(IAudioRenderClient), (void**)&renderClient_);
     if (FAILED(hr)) {
         lastHResult_.store(hr, std::memory_order_release);
@@ -657,7 +663,7 @@ inline void AudioOutput::AudioThreadLoop() {
         }
         if (padding >= bufferFrames_) continue;
         UINT32 availFrames = bufferFrames_ - padding;
-        if (availFrames == 0) continue;
+        if (availFrames == 0 || availFrames < minBlockFrames_) continue;
 
         BYTE* destBuffer = nullptr;
         hr = renderClient_->GetBuffer(availFrames, &destBuffer);
