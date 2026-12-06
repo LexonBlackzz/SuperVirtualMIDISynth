@@ -204,6 +204,13 @@ public:
     // per bend in dispatch order.  Call between Collect and the Submit it is
     // for.  False when the backend has none or the table does not fit.
     virtual bool SetEnvBends(const uint32_t* /*table*/, uint32_t /*words*/) { return false; }
+    // True when the backend can order a part's rows itself (SetPartKeys).
+    virtual bool SortsOnDevice() const { return false; }
+    // Keys for the next Submit's two lists, position for position (null =
+    // render in list order).  The GPU then renders the rows in key order
+    // (stable: equal keys keep list order), which only changes the order the
+    // voices are summed in; read-back records stay at their list positions.
+    virtual void SetPartKeys(const uint32_t* /*keys*/, const uint32_t* /*envKeys*/) {}
 
     // Drops every part still in flight (late or failed block); the GPU may
     // finish them but nothing reads the results.

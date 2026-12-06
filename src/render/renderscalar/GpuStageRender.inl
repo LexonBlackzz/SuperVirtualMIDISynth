@@ -184,17 +184,20 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
             const uint32_t begin = c.partSBase + c.sustainedCount * job / c.jobCount;
             const uint32_t end = c.partSBase + c.sustainedCount * (job + 1u) / c.jobCount;
             const uint32_t* list = stage.Order();
-            const uint32_t* inv = stage.Inv();
+            // Results at their submit position (inv) or, when the backend
+            // sorted, at the handle-order position itself.
+            const uint32_t* inv = stage.DeviceSorts() ? nullptr : stage.Inv();
             const gpu::DynOut* dyn = stage.Dyn();
             for (uint32_t k = begin; k < end; ++k) {
                 const uint32_t h = list[k];
                 if (k + kGpuScatterAhead < end) {
+                    const uint32_t a = k + kGpuScatterAhead;
                     _mm_prefetch(reinterpret_cast<const char*>(
-                                     &dyn[inv[k + kGpuScatterAhead]]), _MM_HINT_T0);
+                                     &dyn[inv ? inv[a] : a]), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(
-                                     &v.state[list[k + kGpuScatterAhead]]), _MM_HINT_T0);
+                                     &v.state[list[a]]), _MM_HINT_T0);
                 }
-                const gpu::DynOut& d = dyn[inv[k]];
+                const gpu::DynOut& d = dyn[inv ? inv[k] : k];
                 v.phaseIdx[h] = d.phaseIdx;
                 v.phaseFrac[h] = d.phaseFrac;
                 if (v.filterEnabled[h] != 0u) {
@@ -206,7 +209,7 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
         const uint32_t begin = c.partEBase + c.envCount * job / c.jobCount;
         const uint32_t end = c.partEBase + c.envCount * (job + 1u) / c.jobCount;
         const uint32_t* list = stage.EnvOrder();
-        const uint32_t* inv = stage.EnvInv();
+        const uint32_t* inv = stage.DeviceSorts() ? nullptr : stage.EnvInv();
         const gpu::EnvDynOut* dyn = stage.EnvDyn();
         GpuStage::RetireRec* retire = stage.RetireScratch() + begin;
         uint32_t* cross = stage.CrossScratch() + begin;
@@ -218,7 +221,8 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
                 // The read-back record was written by the GPU (no CPU cache
                 // holds it) and sits at a random submit-order position; the
                 // row's hot line was last written on another core.
-                const gpu::EnvDynOut* ahead = &dyn[inv[k + kGpuScatterAhead]];
+                const uint32_t a = k + kGpuScatterAhead;
+                const gpu::EnvDynOut* ahead = &dyn[inv ? inv[a] : a];
                 _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
                 _mm_prefetch(reinterpret_cast<const char*>(ahead) + 47, _MM_HINT_T0);
                 _mm_prefetch(reinterpret_cast<const char*>(
@@ -229,7 +233,7 @@ inline void RenderScalar::GpuPassThunk(uint32_t localJob, const IndexedJobMix&,
             const uint32_t stageBefore =
                 v.state[h] == static_cast<uint8_t>(VoiceState::Releasing)
                     ? 0u : v.envelopeStage[h];
-            const gpu::EnvDynOut& d = dyn[inv[k]];
+            const gpu::EnvDynOut& d = dyn[inv ? inv[k] : k];
             // Only the fields the kernel can change for this lifecycle stage.
             v.phaseIdx[h] = d.phaseIdx;
             v.phaseFrac[h] = d.phaseFrac;
@@ -708,7 +712,7 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
                  stage.UploadEnvRows(stage.EnvUploadScratch() + begin, envCount);
         }
         stage.MutableStats().uploadMicros += GpuStage::NowMicros() - uploadStart;
-        if (ok) {
+        if (ok && !stage.DeviceSorts()) {
             SortGpuRows(ctx, stage.Order() + sStart, stage.OrderKey() + sStart,
                         stage.List() + sStart,
                         stage.Inv() + sStart, sStart, gpuRun - sStart,
@@ -839,7 +843,8 @@ inline void RenderScalar::FinishGpuRows(VoiceManager& voices,
             stage.BumpEpoch();
         }
         const IndexedJobMix mix{outputLeft, outputRight, nullptr, nullptr};
-        const uint32_t* sRows = stage.List() + info.sBase;
+        const bool device = stage.DeviceSorts();
+        const uint32_t* sRows = (device ? stage.Order() : stage.List()) + info.sBase;
         for (uint32_t offset = 0u; offset < info.sCount; offset += 256u) {
             const uint32_t n = (std::min)(256u, info.sCount - offset);
             if (RenderWholeVoiceBatch(v, voices, sRows + offset, n,
@@ -853,7 +858,7 @@ inline void RenderScalar::FinishGpuRows(VoiceManager& voices,
                                         0u, numFrames, true, 0u, 0.0f, 1.0f, false);
             }
         }
-        const uint32_t* eRows = stage.EnvList() + info.eBase;
+        const uint32_t* eRows = (device ? stage.EnvOrder() : stage.EnvList()) + info.eBase;
         for (uint32_t i = 0u; i < info.eCount; ++i) {
             if (GpuRowHasTimeline(eRows[i])) {
                 // Start/release frames split the block: the CPU row timeline

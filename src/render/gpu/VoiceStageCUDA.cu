@@ -132,12 +132,18 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_voice(
     const u32* __restrict__ store, const u32* __restrict__ rows,
     const u32* __restrict__ listv, uint4* __restrict__ dynv,
     u32* __restrict__ state, float* __restrict__ partial, u32 uCount,
-    u32 uFrames, u32 uListBase, u32 uGroupBase) {
+    u32 uFrames, u32 uListBase, u32 uGroupBase,
+    const u32* __restrict__ order, u32 uSorted) {
     __shared__ float shw[2u * BATCH * WARPS * 8u];
     const u32 t = threadIdx.x;
     const u32 g = blockIdx.x;
     const u32 idx = g * GROUP + t;
     const bool live = idx < uCount;
+    // The list position this thread renders: its own, or the idx-th of the
+    // part in key order (svms_sort_*), so voices that read the same sample
+    // region share a warp.  Results go back to that list position.
+    u32 pos = uListBase + idx;
+    if (live && uSorted != 0u) pos = order[pos];
 
     u32 pIdx = 0u, pFrac = 0u, sIdx = 0u, sFrac = 0u;
     float z1 = 0.0f, z2 = 0.0f;
@@ -146,7 +152,7 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_voice(
     float gainL = 0.0f, gainR = 0.0f, a0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
     u32 handle = 0u;
     if (live) {
-        handle = listv[uListBase + idx];
+        handle = listv[pos];
         const size_t sb = static_cast<size_t>(handle) * 9u;
         const size_t b = static_cast<size_t>(handle) * 12u;
         const u32 w0 = rows[b];
@@ -265,7 +271,7 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_voice(
         ReduceTile(ov, tile, tiles, t, uGroupBase + g, uFrames, partial, shw);
     }
     if (live) {
-        dynv[uListBase + idx] = make_uint4(pIdx, Fb(z1), Fb(z2), pFrac);
+        dynv[pos] = make_uint4(pIdx, Fb(z1), Fb(z2), pFrac);
         const size_t sb = static_cast<size_t>(handle) * 9u;
         state[sb] = pIdx;
         state[sb + 8u] = pFrac;
@@ -398,12 +404,14 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
     u32* __restrict__ state, float* __restrict__ partial, u32 uCount,
     u32 uFrames, u32 uListBase, u32 uGroupBase, u32 uRetireBits,
     uint4* __restrict__ tlh, u32* __restrict__ retiredBits,
-    const u32* __restrict__ bends) {
+    const u32* __restrict__ bends, const u32* __restrict__ order, u32 uSorted) {
     __shared__ float shw[2u * BATCH * WARPS * 8u];
     const u32 t = threadIdx.x;
     const u32 g = blockIdx.x;
     const u32 idx = g * GROUP + t;
     const bool live = idx < uCount;
+    u32 pos = uListBase + idx;   // as in svms_voice
+    if (live && uSorted != 0u) pos = order[pos];
 
     u32 pIdx = 0u, pFrac = 0u, sIdx = 0u, sFrac = 0u;
     float z1 = 0.0f, z2 = 0.0f, gain = 0.0f;
@@ -420,7 +428,7 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
     float bendBase = 0.0f;
     bool bent = false;
     if (live) {
-        handle = elist[uListBase + idx];
+        handle = elist[pos];
         const size_t sb = static_cast<size_t>(handle) * 9u;
         const size_t r = static_cast<size_t>(handle) * 20u;
         pIdx = state[sb];
@@ -721,11 +729,11 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
         // render-gain bake.
         const bool gainSlot = flipped && stageAtFlip == 3u;
         const u32 shownStage = flipped ? stageAtFlip : stage;
-        edyn[(static_cast<size_t>(uListBase) + idx) * 3u] =
+        edyn[static_cast<size_t>(pos) * 3u] =
             make_uint4(pIdx, Fb(z1), Fb(z2), Fb(gain));
-        edyn[(static_cast<size_t>(uListBase) + idx) * 3u + 2u] =
+        edyn[static_cast<size_t>(pos) * 3u + 2u] =
             make_uint4(pFrac, 0u, 0u, 0u);
-        edyn[(static_cast<size_t>(uListBase) + idx) * 3u + 1u] =
+        edyn[static_cast<size_t>(pos) * 3u + 1u] =
             make_uint4((shownStage << 24u) | (flipped ? FLIPPED_BIT : 0u) |
                            (retire & 0xFFFFFFu),
                        gainSlot ? Fb(gainAtFlip) : atkRem,
@@ -758,10 +766,151 @@ extern "C" __global__ void __launch_bounds__(GROUP) svms_env(
         }
     }
     // One word per warp: which of its rows retired (warps start on multiples
-    // of 32 in the list when the part's list does).
+    // of 32 in the list when the part's list does; unsorted parts only).
     const u32 retiredMask = __ballot_sync(0xFFFFFFFFu, live && retire != 0xFFFFFFu);
     if ((t & 31u) == 0u && live && (uListBase & 31u) == 0u)
         retiredBits[(uListBase + idx) >> 5] = retiredMask;
+}
+
+// Orders a part's list positions by a 24-bit key: a stable LSD radix sort
+// with two 12-bit digits (the CPU's GpuStage::SortRows, so equal keys keep list
+// order and the permutation is the same).  Per digit: svms_sort_hist counts
+// the digits of each 1024-element tile, svms_sort_scan turns the
+// digit-major tile counts into start offsets, svms_sort_scatter places each
+// element (in order inside its tile).  Values are absolute list positions.
+#define SORT_TILE 1024u
+#define SORT_DIGITS 4096u
+
+// Pass 0 (uShift 0) reads the keys from the host and keeps a device copy,
+// indexed by list position, for pass 1.
+extern "C" __global__ void __launch_bounds__(256) svms_sort_hist(
+    const u32* __restrict__ keysHost, u32* __restrict__ keysDev,
+    const u32* __restrict__ valsIn, u32* __restrict__ tileHist,
+    u32 uCount, u32 uBase, u32 uShift, u32 uTiles,
+    const u32* __restrict__ listHost, u32* __restrict__ listDev) {
+    __shared__ u32 hist[SORT_DIGITS];
+    const u32 t = threadIdx.x;
+    for (u32 d = t; d < SORT_DIGITS; d += 256u) hist[d] = 0u;
+    __syncthreads();
+    const u32 tile = blockIdx.x;
+    const u32 lane = t & 31u;
+    for (u32 r = 0u; r < SORT_TILE / 256u; ++r) {
+        const u32 j = tile * SORT_TILE + r * 256u + t;
+        u32 d = 0xFFFFFFFFu;
+        if (j < uCount) {
+            u32 key;
+            if (uShift == 0u) {
+                // Pass 0 also brings the list into device memory: the render
+                // kernel reads it in key order, which over the bus would be
+                // one transaction per row.
+                key = keysHost[uBase + j];
+                keysDev[uBase + j] = key;
+                listDev[uBase + j] = listHost[uBase + j];
+            } else {
+                key = keysDev[valsIn[uBase + j]];
+            }
+            d = (key >> uShift) & (SORT_DIGITS - 1u);
+        }
+        // One add per digit and warp: keys share digits a lot (voices on the
+        // same sample), and per-element atomics on one counter serialize.
+        const u32 peers = __match_any_sync(0xFFFFFFFFu, d);
+        if (d != 0xFFFFFFFFu && lane == static_cast<u32>(__ffs(peers)) - 1u)
+            atomicAdd(&hist[d], static_cast<u32>(__popc(peers)));
+    }
+    __syncthreads();
+    for (u32 d = t; d < SORT_DIGITS; d += 256u) tileHist[d * uTiles + tile] = hist[d];
+}
+
+// The tile counts are digit-major (digit d's tiles at d * uTiles): one warp
+// per digit turns its row into exclusive offsets within the digit and writes
+// the digit's total; svms_sort_digits then turns the totals into start
+// offsets.
+extern "C" __global__ void __launch_bounds__(256) svms_sort_scan(
+    u32* __restrict__ tileHist, u32* __restrict__ totals, u32 uTiles) {
+    const u32 lane = threadIdx.x & 31u;
+    const u32 d = blockIdx.x * 8u + (threadIdx.x >> 5u);
+    u32* row = tileHist + static_cast<size_t>(d) * uTiles;
+    u32 run = 0u;
+    for (u32 i0 = 0u; i0 < uTiles; i0 += 32u) {
+        const u32 i = i0 + lane;
+        const u32 c = i < uTiles ? row[i] : 0u;
+        u32 x = c;
+        for (u32 m = 1u; m < 32u; m <<= 1u) {
+            const u32 y = __shfl_up_sync(0xFFFFFFFFu, x, m);
+            if (lane >= m) x += y;
+        }
+        if (i < uTiles) row[i] = run + x - c;
+        run += __shfl_sync(0xFFFFFFFFu, x, 31);
+    }
+    if (lane == 0u) totals[d] = run;
+}
+
+// Exclusive scan of the SORT_DIGITS totals in place (one block of 1024).
+extern "C" __global__ void __launch_bounds__(1024) svms_sort_digits(u32* __restrict__ totals) {
+    __shared__ u32 warpSums[32];
+    const u32 t = threadIdx.x, lane = t & 31u, warp = t >> 5u;
+    u32 v[4];
+    u32 s = 0u;
+    for (u32 k = 0u; k < 4u; ++k) { v[k] = totals[t * 4u + k]; s += v[k]; }
+    u32 x = s;
+    for (u32 m = 1u; m < 32u; m <<= 1u) {
+        const u32 y = __shfl_up_sync(0xFFFFFFFFu, x, m);
+        if (lane >= m) x += y;
+    }
+    if (lane == 31u) warpSums[warp] = x;
+    __syncthreads();
+    if (t == 0u) {
+        u32 run = 0u;
+        for (u32 w = 0u; w < 32u; ++w) { const u32 c = warpSums[w]; warpSums[w] = run; run += c; }
+    }
+    __syncthreads();
+    u32 run = warpSums[warp] + x - s;
+    for (u32 k = 0u; k < 4u; ++k) { totals[t * 4u + k] = run; run += v[k]; }
+}
+
+// Copies uCount 16-byte records (a sorted part's results to the host).
+extern "C" __global__ void __launch_bounds__(256) svms_copy16(
+    const uint4* __restrict__ src, uint4* __restrict__ dst, u32 uCount) {
+    const u32 i = blockIdx.x * 256u + threadIdx.x;
+    if (i < uCount) dst[i] = src[i];
+}
+
+extern "C" __global__ void __launch_bounds__(256) svms_sort_scatter(
+    const u32* __restrict__ keysDev, const u32* __restrict__ valsIn,
+    u32* __restrict__ valsOut, const u32* __restrict__ tileHist,
+    u32 uCount, u32 uBase, u32 uShift, u32 uTiles, const u32* __restrict__ starts) {
+    __shared__ u32 running[SORT_DIGITS];
+    __shared__ u32 digits[256];
+    const u32 t = threadIdx.x;
+    const u32 tile = blockIdx.x;
+    for (u32 d = t; d < SORT_DIGITS; d += 256u)
+        running[d] = starts[d] + tileHist[d * uTiles + tile];
+    __syncthreads();
+    for (u32 r = 0u; r < SORT_TILE / 256u; ++r) {
+        const u32 j = tile * SORT_TILE + r * 256u + t;
+        const bool in = j < uCount;
+        u32 val = 0u, d = 0xFFFFFFFFu;
+        if (in) {
+            val = uShift == 0u ? uBase + j : valsIn[uBase + j];
+            d = (keysDev[val] >> uShift) & (SORT_DIGITS - 1u);
+        }
+        digits[t] = d;
+        // Rank among this round's earlier elements with the same digit: the
+        // thread's own warp first (match; lanes past the end carry a digit no
+        // element has), then the earlier warps of the round.
+        const u32 lane = t & 31u;
+        const u32 peers = __match_any_sync(0xFFFFFFFFu, d);
+        __syncthreads();
+        if (in) {
+            u32 rank = __popc(peers & ((1u << lane) - 1u));
+            for (u32 s = 0u; s < (t & ~31u); ++s) rank += digits[s] == d ? 1u : 0u;
+            valsOut[uBase + running[d] + rank] = val;
+        }
+        __syncthreads();
+        if (in && lane == 31u - static_cast<u32>(__clz(peers)))
+            atomicAdd(&running[d], static_cast<u32>(__popc(peers)));
+        __syncthreads();
+    }
 }
 
 // Adds the partial sums of the groups [uGroupFirst, +uGroups) frame by frame,

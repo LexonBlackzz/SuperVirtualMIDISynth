@@ -100,6 +100,12 @@ public:
     // voices in changes (the mix is tolerance-equal either way).
     void SetSortByRegion(bool on) { sortByRegion_ = on; }
     bool SortByRegion() const { return sortByRegion_; }
+    // The backend orders the lists itself: the CPU submits them in handle
+    // order with their keys, and the read-back records stay at the handle-order
+    // positions (no inverse index).  Same order as the CPU sort.
+    bool DeviceSorts() const {
+        return sortByRegion_ && !hostSort_ && backend_ && backend_->SortsOnDevice();
+    }
     // The store position a row reads at block start, in 64-frame steps.
     static uint32_t RegionKey(uint32_t sampleStart, uint32_t phaseIdx) {
         return (std::min)((sampleStart + phaseIdx) >> 6, 0xFFFFFFu);
@@ -321,9 +327,16 @@ public:
                     bool last) {
         const uint64_t start = NowMicros();
         if (first) submitStart_ = start;
-        if (!backend_->Submit(list_.data() + listOffset, listCount,
-                              envList_.data() + envOffset, envCount, frames,
-                              retireThreshold, last)) {
+        const bool device = DeviceSorts();
+        if (device) {
+            // The CPU sort's rule: lists under 64 rows keep their order.
+            backend_->SetPartKeys(
+                listCount >= 64u ? orderKey_.data() + listOffset : nullptr,
+                envCount >= 64u ? envOrderKey_.data() + envOffset : nullptr);
+        }
+        if (!backend_->Submit((device ? order_ : list_).data() + listOffset, listCount,
+                              (device ? envOrder_ : envList_).data() + envOffset, envCount,
+                              frames, retireThreshold, last)) {
             ++stats_.failed;
             return false;
         }
@@ -428,6 +441,7 @@ public:
     std::vector<uint64_t> sortB_;
     std::vector<uint32_t> sortHist_;
     bool sortByRegion_ = true;
+    bool hostSort_ = false;
     uint32_t jobGpu_[kMaxJobs] = {};
     uint32_t jobEnv_[kMaxJobs] = {};
     uint32_t jobUpload_[kMaxJobs] = {};

@@ -165,10 +165,21 @@ public:
         return true;
     }
     bool SupportsTimeline() const override { return true; }
+    bool SortsOnDevice() const override { return true; }
+    void SetPartKeys(const uint32_t* keys, const uint32_t* envKeys) override {
+        pendingKeys_ = keys;
+        pendingEnvKeys_ = envKeys;
+    }
 
 private:
     enum Buf {
-        kStore, kRows, kPartial, kEnvRows, kState, kTimeline, kDevBufCount
+        kStore, kRows, kPartial, kEnvRows, kState, kTimeline,
+        // Device sort (svms_sort_*): keys by list position (one per list),
+        // the pass-0 result, the tile counts, and each list's order.
+        kKeys, kEnvKeys, kSortTmp, kTileHist, kOrder, kEnvOrder,
+        // A sorted part reads its list from, and writes its results to, device
+        // memory (in key order those would be scattered bus transactions).
+        kListDev, kEnvListDev, kDynDev, kEnvDynDev, kDevBufCount
     };
     // Pinned host memory, mapped into the device.  The kernels read the lists
     // and the row records, and write their results (mix, dynamic state) here
@@ -176,11 +187,15 @@ private:
     // path.
     enum Host {
         kMixRead, kDynRead, kEnvDynRead, kListHost, kEnvListHost,
-        kUploadSend, kEnvUploadSend, kEnvRetireBits, kEnvBends, kHostBufCount
+        kUploadSend, kEnvUploadSend, kEnvRetireBits, kEnvBends, kKeyHost, kEnvKeyHost,
+        kHostBufCount
     };
     // Kernel group size / tile (constants of the .cu file).
     static constexpr uint32_t kGroup = 128u;
     static constexpr uint32_t kTile = 4u;
+    // Device sort tile and digit count (constants of the .cu file).
+    static constexpr uint32_t kSortTile = 1024u;
+    static constexpr uint32_t kSortDigits = 4096u;
     // The bend table: 17 offsets and up to 2^18 bends a block.
     static constexpr uint32_t kEnvBendWords = 17u + 2u * (1u << 18);
 
@@ -189,6 +204,7 @@ private:
         CUevent timed[6] = {};   // voice, reduce, env start/stop pairs
         bool voiceTimed = false;
         bool envTimed = false;
+        bool sorted = false, envSorted = false;   // keys came with the part
         bool submitted = false;
         uint32_t count = 0u, envCount = 0u, frames = 0u;
         uint32_t listBase = 0u, envBase = 0u;
@@ -213,6 +229,10 @@ private:
     static void Pump(CudaBackend* self);
     void Issue(IssueKind kind, uint32_t part);
     CUresult IssuePart(uint32_t part, const char*& what);
+    CUresult IssueSort(CUdeviceptr keysHost, CUdeviceptr keysDev, CUdeviceptr order,
+                       CUdeviceptr listHost, CUdeviceptr listDev, uint32_t count,
+                       uint32_t base);
+    CUresult Copy16(CUdeviceptr src, CUdeviceptr dst, uint32_t count);
     void Flush();
     bool IssueFailed();
 
@@ -247,7 +267,11 @@ private:
     uint64_t wakesDone_ = 0u;    // guarded by wakeMutex_
     uint64_t wakesSent_ = 0u;
     CUfunction fnVoice_ = nullptr, fnEnv_ = nullptr, fnReduce_ = nullptr,
-               fnScatter_ = nullptr, fnEnvScatter_ = nullptr;
+               fnScatter_ = nullptr, fnEnvScatter_ = nullptr, fnSortHist_ = nullptr,
+               fnSortScan_ = nullptr, fnSortScatter_ = nullptr, fnSortDigits_ = nullptr,
+               fnCopy16_ = nullptr;
+    const uint32_t* pendingKeys_ = nullptr;
+    const uint32_t* pendingEnvKeys_ = nullptr;
     CUdeviceptr buf_[kDevBufCount] = {};
     size_t bufBytes_[kDevBufCount] = {};
     void* host_[kHostBufCount] = {};
@@ -384,7 +408,14 @@ bool CudaBackend::Init(uint32_t adapterIndex, std::string& error) {
          Ok(cu_.ModuleGetFunction(&fnReduce_, module_, "svms_reduce"), "svms_reduce") &&
          Ok(cu_.ModuleGetFunction(&fnScatter_, module_, "svms_scatter"), "svms_scatter") &&
          Ok(cu_.ModuleGetFunction(&fnEnvScatter_, module_, "svms_env_scatter"),
-            "svms_env_scatter");
+            "svms_env_scatter") &&
+         Ok(cu_.ModuleGetFunction(&fnSortHist_, module_, "svms_sort_hist"), "svms_sort_hist") &&
+         Ok(cu_.ModuleGetFunction(&fnSortScan_, module_, "svms_sort_scan"), "svms_sort_scan") &&
+         Ok(cu_.ModuleGetFunction(&fnSortScatter_, module_, "svms_sort_scatter"),
+            "svms_sort_scatter") &&
+         Ok(cu_.ModuleGetFunction(&fnSortDigits_, module_, "svms_sort_digits"),
+            "svms_sort_digits") &&
+         Ok(cu_.ModuleGetFunction(&fnCopy16_, module_, "svms_copy16"), "svms_copy16");
     if (!ok) {
         error = name_;
         return false;
@@ -487,7 +518,14 @@ bool CudaBackend::Reserve(uint32_t handleCapacity, uint32_t maxFrames) {
         AllocHost(kListHost, cap * sizeof(uint32_t)) &&
         AllocHost(kEnvListHost, cap * sizeof(uint32_t)) &&
         AllocHost(kEnvRetireBits, (cap / 32u + 1u) * sizeof(uint32_t)) &&
-        AllocHost(kEnvBends, kEnvBendWords * sizeof(uint32_t));
+        AllocHost(kEnvBends, kEnvBendWords * sizeof(uint32_t)) &&
+        AllocHost(kKeyHost, cap * sizeof(uint32_t)) &&
+        AllocHost(kEnvKeyHost, cap * sizeof(uint32_t)) &&
+        Alloc(kKeys, cap * 4u) && Alloc(kEnvKeys, cap * 4u) && Alloc(kSortTmp, cap * 4u) &&
+        Alloc(kOrder, cap * 4u) && Alloc(kEnvOrder, cap * 4u) &&
+        Alloc(kTileHist, ((cap / kSortTile + 1u) + 1u) * kSortDigits * 4u) &&
+        Alloc(kListDev, cap * 4u) && Alloc(kEnvListDev, cap * 4u) &&
+        Alloc(kDynDev, cap * sizeof(DynOut)) && Alloc(kEnvDynDev, cap * sizeof(EnvDynOut));
     if (!ok) return false;
     handleCapacity_ = handleCapacity;
     maxFrames_ = maxFrames;
@@ -563,6 +601,17 @@ bool CudaBackend::Submit(const uint32_t* list, uint32_t count,
                 static_cast<size_t>(count) * 4u);
     std::memcpy(static_cast<uint32_t*>(host_[kEnvListHost]) + envBase_, envList,
                 static_cast<size_t>(envCount) * 4u);
+    p.sorted = pendingKeys_ != nullptr && count != 0u;
+    p.envSorted = pendingEnvKeys_ != nullptr && envCount != 0u;
+    if (p.sorted) {
+        std::memcpy(static_cast<uint32_t*>(host_[kKeyHost]) + listBase_, pendingKeys_,
+                    static_cast<size_t>(count) * 4u);
+    }
+    if (p.envSorted) {
+        std::memcpy(static_cast<uint32_t*>(host_[kEnvKeyHost]) + envBase_, pendingEnvKeys_,
+                    static_cast<size_t>(envCount) * 4u);
+    }
+    pendingKeys_ = pendingEnvKeys_ = nullptr;
     p.scatterBase = uploadSent_;
     p.scatterCount = uploadCursor_ - uploadSent_;
     p.envScatterBase = envUploadSent_;
@@ -618,10 +667,26 @@ CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
         CUdeviceptr store = buf_[kStore], rows = buf_[kRows], listv = hostDev_[kListHost],
                     dyn = hostDev_[kDynRead], state = buf_[kState], partial = buf_[kPartial];
         uint32_t n = p.count, f = p.frames, lb = p.listBase, gb = p.groupBase;
-        void* args[] = {&store, &rows, &listv, &dyn, &state, &partial, &n, &f, &lb, &gb};
+        CUdeviceptr order = buf_[kOrder];
+        uint32_t sorted = p.sorted ? 1u : 0u;
+        if (p.sorted) {
+            if ((r = IssueSort(hostDev_[kKeyHost], buf_[kKeys], order, listv, buf_[kListDev],
+                               n, lb)) != CUDA_SUCCESS) {
+                what = "sort";
+                return r;
+            }
+            listv = buf_[kListDev];
+            dyn = buf_[kDynDev];
+        }
+        void* args[] = {&store, &rows, &listv, &dyn, &state, &partial, &n, &f, &lb, &gb,
+                        &order, &sorted};
         if (p.voiceTimed) cu_.EventRecord(p.timed[0], stream_);
         if ((r = Kernel(fnVoice_, p.groups, kGroup, args)) != CUDA_SUCCESS) return r;
         if (p.voiceTimed) cu_.EventRecord(p.timed[1], stream_);
+        if (p.sorted &&
+            (r = Copy16(buf_[kDynDev] + size_t(lb) * sizeof(DynOut),
+                        hostDev_[kDynRead] + size_t(lb) * sizeof(DynOut), n)) != CUDA_SUCCESS)
+            return r;
     }
     if (p.envCount != 0u) {
         CUdeviceptr store = buf_[kStore], erows = buf_[kEnvRows],
@@ -630,11 +695,27 @@ CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
                     retired = hostDev_[kEnvRetireBits], bends = hostDev_[kEnvBends];
         uint32_t n = p.envCount, f = p.frames, eb = p.envBase, gb = p.groupBase + p.groups,
                  retireBits = p.retireBits;
+        CUdeviceptr order = buf_[kEnvOrder];
+        uint32_t sorted = p.envSorted ? 1u : 0u;
+        if (p.envSorted) {
+            if ((r = IssueSort(hostDev_[kEnvKeyHost], buf_[kEnvKeys], order, elist,
+                               buf_[kEnvListDev], n, eb)) != CUDA_SUCCESS) {
+                what = "sort";
+                return r;
+            }
+            elist = buf_[kEnvListDev];
+            edyn = buf_[kEnvDynDev];
+        }
         void* args[] = {&store, &erows, &elist, &edyn, &state, &partial, &n, &f,
-                        &eb, &gb, &retireBits, &timeline, &retired, &bends};
+                        &eb, &gb, &retireBits, &timeline, &retired, &bends, &order, &sorted};
         if (p.envTimed) cu_.EventRecord(p.timed[4], stream_);
         if ((r = Kernel(fnEnv_, p.envGroups, kGroup, args)) != CUDA_SUCCESS) return r;
         if (p.envTimed) cu_.EventRecord(p.timed[5], stream_);
+        if (p.envSorted &&
+            (r = Copy16(buf_[kEnvDynDev] + size_t(eb) * sizeof(EnvDynOut),
+                        hostDev_[kEnvDynRead] + size_t(eb) * sizeof(EnvDynOut),
+                        n * 3u)) != CUDA_SUCCESS)
+            return r;
     }
     {
         CUdeviceptr partial = buf_[kPartial], mix = hostDev_[kMixRead];
@@ -647,6 +728,37 @@ CUresult CudaBackend::IssuePart(uint32_t part, const char*& what) {
     }
     what = "event record";
     return cu_.EventRecord(p.done, stream_);
+}
+
+// Orders list positions [base, base + count) by their keys into
+// order[base, +count): two digit passes of hist, scan, digits and scatter.
+// Pass 0 also copies the list to listDev.
+CUresult CudaBackend::IssueSort(CUdeviceptr keysHost, CUdeviceptr keysDev, CUdeviceptr order,
+                                CUdeviceptr listHost, CUdeviceptr listDev, uint32_t count,
+                                uint32_t base) {
+    CUresult r = CUDA_SUCCESS;
+    uint32_t tiles = (count + kSortTile - 1u) / kSortTile;
+    CUdeviceptr tmp = buf_[kSortTmp], hist = buf_[kTileHist];
+    CUdeviceptr totals = hist + size_t(tiles) * kSortDigits * 4u;
+    for (uint32_t shift = 0u; shift <= 12u; shift += 12u) {
+        CUdeviceptr in = tmp, out = shift == 0u ? tmp : order;
+        uint32_t s = shift;
+        void* h[] = {&keysHost, &keysDev, &in, &hist, &count, &base, &s, &tiles,
+                     &listHost, &listDev};
+        if ((r = Kernel(fnSortHist_, tiles, 256u, h)) != CUDA_SUCCESS) return r;
+        void* sc[] = {&hist, &totals, &tiles};
+        if ((r = Kernel(fnSortScan_, kSortDigits / 8u, 256u, sc)) != CUDA_SUCCESS) return r;
+        void* dg[] = {&totals};
+        if ((r = Kernel(fnSortDigits_, 1u, 1024u, dg)) != CUDA_SUCCESS) return r;
+        void* x[] = {&keysDev, &in, &out, &hist, &count, &base, &s, &tiles, &totals};
+        if ((r = Kernel(fnSortScatter_, tiles, 256u, x)) != CUDA_SUCCESS) return r;
+    }
+    return r;
+}
+
+CUresult CudaBackend::Copy16(CUdeviceptr src, CUdeviceptr dst, uint32_t count) {
+    void* args[] = {&src, &dst, &count};
+    return Kernel(fnCopy16_, (count + 255u) / 256u, 256u, args);
 }
 
 bool CudaBackend::Queue(IssueKind kind, uint32_t part) {
