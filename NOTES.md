@@ -81,25 +81,57 @@ exercises the 524k pool. The bench numbers above are the cleaner signal.
 - Warp-aggregated shared atomics in the sort histogram: no change; the
   single-block scan was the cost.
 
+## Second round: the envelope kernel and the sort
+
+All byte-identical to the previous build on the DYHTM offline render except
+a059a1e (row order inside a sort bucket may differ; nulls at 126 dB).
+
+| change | sustained | release | envelope |
+|---|---|---|---|
+| start of round | 54.9 % | 86.7 % | 92.2 % |
+| branch-free release frame, 4 parts at >= 262144 rows (8189a46, 2313291) | | 78.7 % | 87.8 % |
+| steady tiles: gains precomputed per tile (9c8cec6) | | 75.1 % | 77.1 % |
+| scatter caches next block's sort key, pack stops reading rows (a059a1e) | 49.6 % | 72.5 % | |
+| sort skips a radix pass whose digit is constant (74c64aa) | 45.5 % | 68.4 % | 71.4 % |
+| svms_env: 6 blocks/SM, filter code per warp, outlined flush, 16-frame chunks (55bbaff, 84aafe2, a6fc60c, 214415e) | ~45 % | ~62 % | ~65 % |
+
+`svms_env` per 131k-row launch went 1180 → 874 µs (release) over the
+session. The 16-frame chunk path takes warps whose rows are all quiet
+(no stage change, no loop wrap, no retire) for 16 frames and reduces them
+with streaming butterflies: frames pair at levels 16/8, tiles at 4/2,
+channels at 1, so the per-frame sums keep the 4-3-2-1-0 lane order and stay
+bit-identical.
+
+### Beyond 524k
+
+`build\V3_big` (cmake `-DSVMS_MAX_POLYPHONY=2097152`), callback p50:
+
+| voices | frames | sustained | release | envelope |
+|---|---|---|---|---|
+| 1M | 441 | 92 % | 126 % | 131 % |
+| 1M | 2048 | 51 % | 77 % | 81 % |
+| 2M | 2048 | | 153 % | |
+
+1M fits at 2048-frame blocks. At 1M the CPU scatter and classify are
+~3 ms each, DDR4-bandwidth-bound.
+
+### Dropped this round
+
+- Tile-major sort histogram: no change.
+- Trimming redundant gain/output initializers: no change (compiler had it).
+- Launch bounds 7 blocks/SM: spills.
+- Software-pipelined sample loads in the chunk: spills at 6 blocks/SM,
+  slower at 5 (937 vs 885 µs).
+- Outlined flush in `svms_voice`: 2.5 % slower (kept for `svms_env` only).
+
 ## What is left, by size
 
-1. **`svms_env` is compute-bound.** Release at 524k: 1.7 ms per launch, three
-   launches per block (~5 ms of a 9.2 ms block). Nsight Compute: SM 75 %,
-   memory 31 %, L1 hit 98 %, 72 registers (58 % occupancy), about 150
-   instructions per voice-sample. The per-frame envelope state machine and the
-   butterfly reduction are the bulk. Ideas: a release-only kernel variant
-   (stage 0, no attack/decay branches, no timeline) for parts that are all
-   released rows; fewer registers for higher occupancy; 2 frames per
-   shuffle round in the reduction.
-2. **Scatter (1.0-1.7 ms) and pack (0.6-1.0 ms)** still touch each row's hot
-   line. Keeping phase/gain resident on the GPU and syncing the CPU copy
-   lazily would remove most of both, but every CPU reader of those fields
-   would need an audit (late-block fallback, steals, ghosts).
-3. **Classify still reads the `VoiceHot` line for `state`.** A compact state
-   copy would need every `state` writer to update it; there are many more of
-   those than `playIndex` writers.
-4. **Beyond 524k.** The bench caps `--voices` at 524288 and `kMaxPolyphony`
-   bounds the pool; 1M/2M was not attempted this round. The memory-bound CPU
-   passes scale linearly, so 1M at 441 frames would sit near 110 % sustained
-   today.
-5. **CPU-only 262k** was not attempted this round.
+1. **Lazy write-back of sustained rows.** Scatter and classify touch each
+   row's 64-byte hot line every block and are bandwidth-bound. Keeping
+   phase/gain resident on the GPU needs an audit of every CPU reader: steal
+   tails, `CopyGhostRow`, release-fork `CopyVoice`, timeline pack, the CPU
+   fallback, pool growth and every cursor writer.
+2. **`svms_env` latency.** Remaining stalls are wait, barrier and
+   instruction fetch; registers cap occupancy at 6 blocks/SM.
+3. **Sort** costs ~0.29 ms per part when both digit passes run.
+4. **CPU-only 262k** was not attempted.
