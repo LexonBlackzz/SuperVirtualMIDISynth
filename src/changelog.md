@@ -10,6 +10,9 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 fix(v3): the render time cap sets its note budget from the planning cost per event
+  The note budget was chased block by block: cut while over, grown back by a quarter while under, so a storm the CPU could not hold swung between the two and left gaps where almost no note started (dark stripes in the spectrogram). The governor now keeps an average planning cost per event (note-on units plus note-offs and controllers, which are never dropped) and sets the budget to the note-ons that fit the planning allowance next to the other events, moving at most a quarter per block, so it settles and holds. Planning now gets what the voices leave, at least half the cap (it was always exactly half).
+
 - 2026-12-06 fix(v3): render time cap: no compounding voice cuts, a clean reset when off, a bounded shed scan
   Three fixes to the cap changes above. The voice cut took a quarter off the current limit even while the pool was still fading down to it, so a lagging 262k pool fell to the 256 floor in half a second; the target now follows the voices sounding, and only the quarter bound follows the limit. Blocks with the cap off now clear what the governor held, so turning it back on starts unlimited instead of at an old 256-voice limit. The shed scan now picks its victims from one 4096-row window per pass (the quietest up to 256 of them), so its audio-thread cost no longer grows with how many voices must go, and a window of fresh notes no longer ends the pass empty.
 

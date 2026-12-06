@@ -41,6 +41,7 @@ inline void RenderScalar::RenderBlock(VoiceManager& voices, const ChannelCache& 
         uint64_t plan0, phases0;
         uint64_t offered = 0u;
         uint64_t admitted = 0u;
+        uint64_t others = 0u;   // events that are not note-ons
         ~CapClock() {
             // Off: drop whatever the governor still holds, so turning the
             // cap on again starts from no limit.
@@ -53,7 +54,8 @@ inline void RenderScalar::RenderBlock(VoiceManager& voices, const ChannelCache& 
             const double planShare = phases != 0u
                 ? static_cast<double>(plan) / static_cast<double>(phases) : 1.0;
             renderer.renderCap_.Update(spent, blockSeconds, offered, admitted,
-                                       planShare, voices.GetActiveCount());
+                                       planShare, voices.GetActiveCount(),
+                                       others);
         }
     } capClock{*this, voices, capOn,
                capOn ? std::chrono::steady_clock::now()
@@ -66,9 +68,12 @@ inline void RenderScalar::RenderBlock(VoiceManager& voices, const ChannelCache& 
     // runtime voice limit below sheds anything above it.
     voices.SetShedVoiceLimit(renderCap_.VoiceBudget());
     if (capOn) {
-        for (uint32_t i = 0u; i < eventCount; ++i)
+        for (uint32_t i = 0u; i < eventCount; ++i) {
             if (events[i].type == RenderEventType::NoteOn)
                 capClock.offered += events[i].count > 1u ? events[i].count : 1u;
+            else
+                ++capClock.others;
+        }
         capClock.admitted = capClock.offered;
     }
     const uint32_t capBudget = renderCap_.Budget();

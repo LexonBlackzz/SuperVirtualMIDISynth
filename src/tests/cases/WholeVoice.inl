@@ -3297,6 +3297,28 @@ void TestRenderCap() {
         Check(g.VoiceBudget() >= 5000u && g.VoiceBudget() <= 5001u,
               "render cap: a lagging pool settles the limit where voices fit");
     }
+    {   // A sustained storm with a steady cost per planned event: the note
+        // budget settles where planning fits the cap and stays there block
+        // after block, instead of swinging between cuts and regrowth.
+        RenderCapGovernor g;
+        g.SetPercent(50u);
+        const double t = 0.5 * block;
+        const double c = 5.0 * t / 22000.0;   // 20000 offered + 2000 others = 5x
+        uint32_t admitted = 20000u;
+        uint32_t lo = RenderCapGovernor::kUnlimited, hi = 0u;
+        for (int i = 0; i < 100; ++i) {
+            g.Update(c * (admitted + 2000.0), block, 20000u, admitted, 1.0, 0u,
+                     2000u);
+            const uint32_t b = g.Budget();
+            admitted = b < 20000u ? b : 20000u;
+            if (i >= 50) {
+                lo = b < lo ? b : lo;
+                hi = b > hi ? b : hi;
+            }
+        }
+        Check(lo >= 2280u && hi <= 2520u,
+              "render cap: a steady storm gets a steady note budget");
+    }
     {   // Off mid-run: limits lift and the average restarts from zero.
         RenderCapGovernor g;
         g.SetPercent(50u);
