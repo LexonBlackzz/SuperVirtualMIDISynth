@@ -94,7 +94,7 @@ void DrawExperimentalPage(ConfigDocument& doc) {
         ui::EndRow();
     }
     ToggleRow(doc, "sampledSteal", "Sampled voice stealing",
-              "Steals from a rotating sample of voices. Cleaner when dense, slower. From SSV2 by Savrien.",
+              "Steals the quietest voices from a rotating window of the pool. Cleaner when dense. From SSV2 by Savrien.",
               &w.sampledSteal, &changes);
     ToggleRow(doc, "dropZeroLife", "Drop instant-steal blips", "Skips voices stolen the moment they start.",
               &w.dropZeroLifeVictims, &changes);

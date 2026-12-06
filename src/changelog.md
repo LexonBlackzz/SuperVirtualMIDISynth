@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-07 fix(v3): the sampled stealing tooltip no longer calls it slower.
+  With the candidate list it costs about what the default stealer does.
 - 2026-12-06 fix(v3): an empty sampled-steal window only blocks its own frame.
   In a pool bigger than one 2048-voice window, a window of fresh notes still in
   their attack blocked stealing for the rest of the block; the next frame now
