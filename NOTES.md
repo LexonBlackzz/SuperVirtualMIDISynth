@@ -140,6 +140,7 @@ bit-identical.
 2. **`svms_env` latency.** Remaining stalls are wait, barrier and
    instruction fetch; registers cap occupancy at 6 blocks/SM.
 3. **Sort** costs ~0.29 ms per part when both digit passes run.
-4. **Submit (~0.37 ms per block at 524k)** is mostly the memcpy of keys and
-   handle lists into pinned staging. Pack could write them there directly.
+4. **Submit** is done (db99c2e): pack writes the lists and keys straight
+   into the pinned staging when nothing is in flight, 375 -> 150 µs per
+   524k block (sustained 44.5 -> 43 %), byte-identical on DYHTM.
 5. **CPU-only 262k** was not attempted.
