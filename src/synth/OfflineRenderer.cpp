@@ -90,6 +90,7 @@ struct Options {
     bool machineProgress = false;
     bool fullVelocity = false;         // --full-velocity: every note-on at velocity 127
     bool releaseBus = false;           // --release-bus: the experimental release bus (StandaloneSynthConfig)
+    float releaseCapSeconds = 0.0f;    // SPIKE blip lane
     int32_t minNoteMs = -1;            // --min-note-ms: minimum note length (-1 = engine config)
     bool bassMode = false;             // --bassmidi-mode: KMC-style BASSMIDI behaviour (note-table renderer)
     bool streamNoteTable = false;      // --bassmidi-stream: the windowed note-table renderer
@@ -864,6 +865,7 @@ public:
         config.uniformHalfRate = o.uniformHalfRate;
         config.gpuDeviceIndex = o.gpuDeviceIndex;
         config.releaseBus = o.releaseBus;
+        config.releaseCapSeconds = o.releaseCapSeconds;
         return synth_.Initialize(config, error);
     }
     void Dispatch(uint32_t message, uint64_t frame) override {
@@ -945,6 +947,9 @@ public:
     ~ShardedOfflineSession() override {
         Wait();
         StopWorkers();
+        if (blipFrames_)
+            std::fprintf(stderr, "\n[blip spike] note-ons: blip %llu, main %llu\n",
+                         (unsigned long long)blipNotes_, (unsigned long long)mainNotes_);
         if (std::getenv("SVMS_OFFLINE_PROFILE")) {
             std::fprintf(stderr, "\n[shards] splitting events %.2fs", stageNs_ * 1e-9);
             for (size_t i = 0; i < filterNs_.size(); ++i)
@@ -960,27 +965,52 @@ public:
         c.renderThreads = (std::max)(1u, (o.renderThreads
             ? o.renderThreads
             : (std::max)(1u, std::thread::hardware_concurrency())) / n);
-        shards_.resize(n);
-        std::vector<std::string> errors(n);
-        std::vector<char> ok(n, 0);
+        // SPIKE blip lane: notes shorter than SVMS_SPIKE_BLIP_MS go to one extra core with its own pool
+        // (SVMS_SPIKE_BLIP_VOICES, default a key shard's) and releases capped at SVMS_SPIKE_BLIP_RELEASE_MS.
+        keyShards_ = n;
+        const double rate = o.sampleRate ? double(o.sampleRate) : 48000.0;
+        if (const char* v = std::getenv("SVMS_SPIKE_BLIP_MS"))
+            blipFrames_ = uint32_t(std::atof(v) * rate / 1000.0);
+        Options blipOptions = c;
+        if (const char* v = std::getenv("SVMS_SPIKE_BLIP_VOICES"))
+            blipOptions.maxVoices = uint32_t(std::strtoul(v, nullptr, 10));
+        blipOptions.releaseCapSeconds = 0.03f;
+        if (const char* v = std::getenv("SVMS_SPIKE_BLIP_RELEASE_MS"))
+            blipOptions.releaseCapSeconds = float(std::atof(v) / 1000.0);
+        // The blip lane is key-sharded too (SVMS_SPIKE_BLIP_CORES, default 4): its voices split between them.
+        if (const char* v = std::getenv("SVMS_SPIKE_BLIP_CORES"))
+            blipCores_ = (std::max)(1u, uint32_t(std::strtoul(v, nullptr, 10)));
+        blipOptions.maxVoices = (std::max)(1u, (blipOptions.maxVoices + blipCores_ - 1u) / blipCores_);
+        const uint32_t cores = n + (blipFrames_ ? blipCores_ : 0u);
+        if (blipFrames_) {
+            openCore_.resize(kChannelCount * 128u);
+            sim_.resize(kChannelCount * 128u);
+            simAnon_.assign(kChannelCount * 128u, 0u);
+            simTouched_.assign(kChannelCount * 128u, 0u);
+            std::fprintf(stderr, "[blip spike] notes <= %u frames -> blip core: %u voices, release cap %.1f ms\n",
+                         blipFrames_, blipOptions.maxVoices, blipOptions.releaseCapSeconds * 1000.0f);
+        }
+        shards_.resize(cores);
+        std::vector<std::string> errors(cores);
+        std::vector<char> ok(cores, 0);
         std::vector<std::thread> loaders;
-        for (uint32_t i = 0; i < n; ++i)
+        for (uint32_t i = 0; i < cores; ++i)
             loaders.emplace_back([&, i] {
                 shards_[i] = std::make_unique<LegacyOfflineSession>();
-                ok[i] = shards_[i]->Initialize(c, errors[i]);
+                ok[i] = shards_[i]->Initialize(i >= n ? blipOptions : c, errors[i]);
             });
         for (auto& t : loaders) t.join();
-        for (uint32_t i = 0; i < n; ++i)
+        for (uint32_t i = 0; i < cores; ++i)
             if (!ok[i]) { error = errors[i]; return false; }
         for (auto& s : shards_) s->SetRawMix(true);
         // With the release bus, a key goes to one shard whatever its channel: channels of one mix share a key's
         // convolution, and split by channel each shard would convolve every key.
         busKeys_ = shards_[0]->BusOn();
-        for (int b = 0; b < 2; ++b) { mine_[b].resize(n); ahead_s_[b].resize(n); }
-        filterNs_.assign(n, 0); renderNs_.assign(n, 0); keptEvents_.assign(n, 0);
-        planeL_.resize(n); planeR_.resize(n);
+        for (int b = 0; b < 2; ++b) { mine_[b].resize(cores); ahead_s_[b].resize(cores); }
+        filterNs_.assign(cores, 0); renderNs_.assign(cores, 0); keptEvents_.assign(cores, 0);
+        planeL_.resize(cores); planeR_.resize(cores);
         // Every shard on a worker (shard 0 too), so the caller can read and split the next block meanwhile.
-        for (uint32_t i = 0; i < n; ++i) {
+        for (uint32_t i = 0; i < cores; ++i) {
             if (i) { planeL_[i].resize(o.blockFrames); planeR_[i].resize(o.blockFrames); }
             workers_.emplace_back([this, i] { WorkerLoop(i); });
         }
@@ -998,13 +1028,14 @@ public:
     uint32_t EnableBusLookahead() override {
         uint32_t frames = 0;
         for (auto& s : shards_) frames = s->EnableBusLookahead();
+        if (frames < blipFrames_) frames = blipFrames_;   // SPIKE: the blip routing pairs notes this far ahead
         return frames;
     }
     uint32_t OutputDelay() const override { return shards_[0]->OutputDelay(); }
     bool NoteMergeRule(bool& hoist) const override { return shards_[0]->NoteMergeRule(hoist); }   // one SoundFont
-    uint32_t NoteShards() const override { return static_cast<uint32_t>(shards_.size()); }
+    uint32_t NoteShards() const override { return keyShards_; }
     uint32_t NoteShard(uint32_t message) const override {   // as Stage splits a note
-        return ShardFor(message & 0x0fu, (message >> 8u) & 0x7fu, static_cast<uint32_t>(shards_.size()), busKeys_);
+        return ShardFor(message & 0x0fu, (message >> 8u) & 0x7fu, keyShards_, busKeys_);
     }
     void SetBusLookahead(const RealtimeEvent* events, size_t count) override { ahead_ = events; aheadCount_ = count; }
     bool RenderEvents(const RealtimeEvent* events, size_t count, float* left,
@@ -1021,31 +1052,33 @@ public:
     // every shard. Into the buffers the running block does not use.
     void Stage(const RealtimeEvent* events, size_t count, const RealtimeEvent* ahead, size_t aheadCount) override {
         const auto t0 = std::chrono::steady_clock::now();
-        const uint32_t n = static_cast<uint32_t>(shards_.size());
-        // The shard an event goes to; n means every shard.
+        const uint32_t n = keyShards_;
+        const uint32_t cores = static_cast<uint32_t>(shards_.size());
+        // The shard an event goes to; `cores` means every shard.
         const auto shardOf = [&](const RealtimeEvent& e) -> uint32_t {
             const uint8_t status = static_cast<uint8_t>(e.message);
             const uint8_t type = status & 0xf0u;
-            if (e.reset || (type != 0x80u && type != 0x90u) || IsInternalEngineMessage(e.message)) return n;
+            if (e.reset || (type != 0x80u && type != 0x90u) || IsInternalEngineMessage(e.message)) return cores;
             return ShardFor(status & 0x0fu, (e.message >> 8u) & 0x7fu, n, busKeys_);
         };
         const auto split = [&](const RealtimeEvent* from, size_t c, std::vector<std::vector<RealtimeEvent>>& to) {
             // Counted first, so a burst block lands in exact allocations instead of growing in steps.
             std::vector<size_t>& sizes = shardSizes_;
-            sizes.assign(n + 1u, 0u);
+            sizes.assign(cores + 1u, 0u);
             for (size_t i = 0; i < c; ++i) ++sizes[shardOf(from[i])];
-            for (uint32_t s = 0; s < n; ++s) {
+            for (uint32_t s = 0; s < cores; ++s) {
                 ClearEventBuffer(to[s]);
-                to[s].reserve(sizes[s] + sizes[n]);
+                to[s].reserve(sizes[s] + sizes[cores]);
             }
             for (size_t i = 0; i < c; ++i) {
                 const RealtimeEvent& e = from[i];
                 const uint32_t s = shardOf(e);
-                if (s == n) for (auto& v : to) v.push_back(e);
+                if (s == cores) for (auto& v : to) v.push_back(e);
                 else to[s].push_back(e);
             }
         };
-        split(events, count, mine_[staged_]);
+        if (blipFrames_) RouteBlip(events, count, ahead, aheadCount, mine_[staged_]);
+        else split(events, count, mine_[staged_]);
         split(ahead, aheadCount, ahead_s_[staged_]);
         aheadSet_[staged_] = aheadCount != 0;
         stageNs_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
@@ -1111,6 +1144,97 @@ private:
         if (keyOnly) channel = 0u;
         return (((channel * 128u + note) * 2654435761u) >> 16u) % n;
     }
+    // SPIKE blip lane. 1: note-on (key set), 2: note-off, 0: anything else.
+    static int NoteKind(const RealtimeEvent& e, uint32_t& key) {
+        if (e.reset || IsInternalEngineMessage(e.message)) return 0;
+        const uint8_t status = static_cast<uint8_t>(e.message);
+        const uint8_t type = status & 0xf0u;
+        if (type != 0x80u && type != 0x90u) return 0;
+        key = (status & 0x0fu) * 128u + ((e.message >> 8u) & 0x7fu);
+        return type == 0x90u && ((e.message >> 16u) & 0x7fu) != 0u ? 1 : 2;
+    }
+    // Finds each note-on's note-off over the lookahead with the engine's nested pairing (a note-off ends the
+    // newest open note on its key), sends notes that end within blipFrames_ to the blip core and the rest to
+    // their key shard; a note-off follows its note-on's core. Other events go to every core.
+    void RouteBlip(const RealtimeEvent* ev, size_t c, const RealtimeEvent* ah, size_t ac,
+                   std::vector<std::vector<RealtimeEvent>>& to) {
+        const uint32_t n = keyShards_, blip = n;
+        for (auto& v : to) ClearEventBuffer(v);
+        offFrame_.assign(c, UINT64_MAX);
+        touched_.clear();
+        const auto simStep = [&](const RealtimeEvent& e, int64_t id) {
+            uint32_t key = 0;
+            const int k = NoteKind(e, key);
+            if (!k) return;
+            std::vector<int64_t>& s = sim_[key];
+            if (!simTouched_[key]) {
+                simTouched_[key] = 1;
+                touched_.push_back(key);
+                simAnon_[key] = static_cast<uint32_t>(openCore_[key].size());
+                s.clear();
+            }
+            if (k == 1) {
+                for (uint32_t j = 0; j < (e.count ? e.count : 1u); ++j) s.push_back(id);
+                return;
+            }
+            if (!s.empty()) {
+                const int64_t top = s.back();
+                s.pop_back();
+                if (top >= 0 && offFrame_[size_t(top)] == UINT64_MAX) offFrame_[size_t(top)] = e.targetFrame;
+            } else if (simAnon_[key]) {
+                --simAnon_[key];
+            }
+        };
+        // The renderer hands only the events it read this time (some inside this block); keep the ones past
+        // the block until a block takes them.
+        const uint64_t lastFrame = c ? ev[c - 1].targetFrame : 0u;
+        size_t used = 0;
+        while (c && used < future_.size() && future_[used].targetFrame <= lastFrame) ++used;
+        future_.erase(future_.begin(), future_.begin() + static_cast<std::ptrdiff_t>(used));
+        for (size_t i = 0; i < ac; ++i)
+            if (!c || ah[i].targetFrame > lastFrame) future_.push_back(ah[i]);
+        for (size_t i = 0; i < c; ++i) simStep(ev[i], int64_t(i));
+        for (const RealtimeEvent& e : future_) simStep(e, -1);
+        for (uint32_t key : touched_) simTouched_[key] = 0;
+        for (size_t i = 0; i < c; ++i) {
+            const RealtimeEvent& e = ev[i];
+            uint32_t key = 0;
+            const int k = NoteKind(e, key);
+            if (!k) {
+                const uint8_t status = static_cast<uint8_t>(e.message);
+                const uint32_t cc = (e.message >> 8u) & 0x7fu;
+                if (e.reset) {
+                    for (auto& p : openCore_) p.clear();
+                } else if ((status & 0xf0u) == 0xB0u && (cc == 120u || cc == 123u)) {
+                    for (uint32_t note = 0; note < 128u; ++note) openCore_[(status & 0x0fu) * 128u + note].clear();
+                }
+                for (auto& v : to) v.push_back(e);
+                continue;
+            }
+            uint32_t core;
+            if (k == 1) {
+                const bool shortNote = offFrame_[i] != UINT64_MAX && offFrame_[i] - e.targetFrame <= blipFrames_;
+                core = shortNote ? blip + ShardFor(key >> 7u, key & 127u, blipCores_, busKeys_)
+                                 : ShardFor(key >> 7u, key & 127u, n, busKeys_);
+                const uint32_t units = e.count ? e.count : 1u;
+                for (uint32_t j = 0; j < units; ++j) openCore_[key].push_back(static_cast<uint8_t>(core));
+                (shortNote ? blipNotes_ : mainNotes_) += units;
+            } else {
+                std::vector<uint8_t>& p = openCore_[key];
+                if (!p.empty()) { core = p.back(); p.pop_back(); }
+                else core = ShardFor(key >> 7u, key & 127u, n, busKeys_);
+            }
+            to[core].push_back(e);
+        }
+    }
+    uint32_t keyShards_ = 1u, blipFrames_ = 0u, blipCores_ = 4u;
+    std::vector<std::vector<uint8_t>> openCore_;     // open notes per key: the core each went to
+    std::vector<std::vector<int64_t>> sim_;
+    std::vector<uint32_t> simAnon_, touched_;
+    std::vector<uint8_t> simTouched_;
+    std::vector<uint64_t> offFrame_;
+    std::vector<RealtimeEvent> future_;
+    uint64_t blipNotes_ = 0, mainNotes_ = 0;
     void RunShard(uint32_t index) {
         auto& mine = mine_[job_.buf][index];
         const auto t0 = std::chrono::steady_clock::now();

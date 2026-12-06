@@ -69,6 +69,7 @@ struct StandaloneSynthConfig {
     // Offline only for now. Env SVMS_RELEASE_BUS=1 sets it for offline tools.
     bool releaseBus = false;
     uint32_t releaseBusMb = 512;   // kernel memory budget
+    float releaseCapSeconds = 0.0f;   // SPIKE blip lane: longest release (0 = SF2 value)
     float masterVolume = 1.0f;
     bool limiterEnabled = true;
     LimiterAlgorithm limiterAlgorithm = LimiterAlgorithm::Classic;
@@ -104,6 +105,7 @@ class StandaloneSynth {
 public:
     bool Initialize(const StandaloneSynthConfig& config, std::string& error) {
         tuningEdo_ = config.tuningEdo;
+        releaseCapSeconds_ = config.releaseCapSeconds;
         rate_ = config.sampleRate;
         uniformHalf_ = config.uniformHalfRate ||
                        std::getenv("SVMS_UNIFORM_HALF_RATE") != nullptr;
@@ -1181,7 +1183,9 @@ private:
             if (prepared.sustain > 0 && prepared.sustain < 1)
                 prepared.decay = uint32_t(logf(prepared.sustain) / slope);
         }
-        const float releaseSeconds = TimecentsToSeconds(region.releaseVolEnv);
+        float releaseSeconds = TimecentsToSeconds(region.releaseVolEnv);
+        if (releaseCapSeconds_ > 0.0f && releaseSeconds > releaseCapSeconds_)
+            releaseSeconds = releaseCapSeconds_;
         prepared.releaseDecay = MakeReleaseDecay(releaseSeconds, engineRate_);
         prepared.release = MakeReleaseSamples(releaseSeconds, engineRate_);
         prepared.filter = PrepareVoiceLowPass(
@@ -2126,6 +2130,7 @@ private:
     // Release bus state (see StartBus). keyHeld_ counts note-ons not yet matched by a note-off per channel and
     // key; busOff_ is a bus note's note-off frame; busPlan_ the current call's note pairs.
     bool busOn_ = false;
+    float releaseCapSeconds_ = 0.0f;   // SPIKE blip lane
     size_t busBudget_ = 0;
     uint32_t busBlock_ = 0;
     static constexpr int kBusDelayBlocks = 32;   // a delayed bus's first level (ReleaseBus::Configure)
