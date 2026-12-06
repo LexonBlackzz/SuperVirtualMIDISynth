@@ -127,6 +127,7 @@ bit-identical.
   873 µs, about 1 %, inside run-to-run noise. Not worth the loss.
 - Write-intent prefetch (`PREFETCHW`) of the row's hot line in scatter:
   1135 -> 1183 µs sustained, slightly worse.
+- `__launch_bounds__(GROUP, 8)` on `svms_voice`: 560 -> 560 µs, no change.
 - Scatter prefetch distance 32 instead of 16: no change. Scatter is
   bandwidth-bound; only touching fewer lines will help.
 
