@@ -10,6 +10,9 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 fix(v3): render time cap: no compounding voice cuts, a clean reset when off, a bounded shed scan
+  Three fixes to the cap changes above. The voice cut took a quarter off the current limit even while the pool was still fading down to it, so a lagging 262k pool fell to the 256 floor in half a second; the target now follows the voices sounding, and only the quarter bound follows the limit. Blocks with the cap off now clear what the governor held, so turning it back on starts unlimited instead of at an old 256-voice limit. The shed scan now picks its victims from one 4096-row window per pass (the quietest up to 256 of them), so its audio-thread cost no longer grows with how many voices must go, and a window of fresh notes no longer ends the pass empty.
+
 - 2026-12-06 fix(v3): the render time cap sheds the quietest voices by current level
   While the cap's shed limit binds, the voices over it are now picked by a sampled scan of their current level (the sampled stealer's way, up to 512 rows per pick) instead of the quietest-first index, which goes stale under sampled stealing and could hand over loud voices; voices before their decay are protected and a releasing voice is never picked twice. A voice limit lowered from the configurator still sheds through the index as before.
 

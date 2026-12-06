@@ -762,30 +762,37 @@ inline VoiceHandle VoiceManager::SampledVictim(float newLevel,
     return bestHandle;
 }
 
-inline VoiceHandle VoiceManager::ShedSampledVictim() {
+inline uint32_t VoiceManager::ShedSampledVictims(uint32_t want,
+                                                  VoiceHandle* out) {
     const uint32_t count = activeCount_;
-    if (count == 0u) return kInvalidVoice;
-    // Note: one scan per shed voice, up to 512 rows each; a pass sheds at most
-    // a few hundred voices, so this stays well under a millisecond.
-    uint32_t budget = count > 1920u ? count / 10u : 192u;
-    budget = (std::min)((std::min)(budget, 512u), count);
+    if (count == 0u || want == 0u) return 0u;
+    if (want > kShedPicksPerPass) want = kShedPicksPerPass;
+    // One window per pass bounds the audio-thread cost at kShedWindow rows
+    // however many voices must go; the cursor moves on, so the next pass
+    // looks at the next window.
+    struct Pick { float level; VoiceHandle handle; };
+    Pick picks[kShedWindow];
+    const uint32_t window = count < kShedWindow ? count : kShedWindow;
     uint32_t cursor = sampleCursor_ < count ? sampleCursor_ : 0u;
-    float best = std::numeric_limits<float>::max();
-    VoiceHandle bestHandle = kInvalidVoice;
-    for (uint32_t i = 0u; i < budget; ++i) {
+    uint32_t found = 0u;
+    for (uint32_t i = 0u; i < window; ++i) {
         const VoiceHandle h = static_cast<VoiceHandle>(activeList_[cursor]);
         if (++cursor >= count) cursor = 0u;
         if (v.state[h] != static_cast<uint8_t>(VoiceState::Active)) continue;
         const uint8_t stage = v.envelopeStage[h];
         if (stage == 4u || stage == 0u || stage == 1u) continue;
-        const float level = ComputeEffectiveStealLevel(h);
-        if (level < best) {
-            best = level;
-            bestHandle = h;
-        }
+        picks[found++] = Pick{ComputeEffectiveStealLevel(h), h};
     }
     sampleCursor_ = cursor;
-    return bestHandle;
+    if (found > want) {
+        std::nth_element(picks, picks + want, picks + found,
+                         [](const Pick& a, const Pick& b) {
+                             return a.level < b.level;
+                         });
+        found = want;
+    }
+    for (uint32_t i = 0u; i < found; ++i) out[i] = picks[i].handle;
+    return found;
 }
 
 inline VoiceHandle VoiceManager::SameKeyRecycleVictim(

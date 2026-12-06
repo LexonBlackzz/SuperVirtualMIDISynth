@@ -810,11 +810,21 @@ inline uint32_t VoiceManager::EnforceVoiceLimit(uint32_t maxReleases,
     // sampled scan of current levels: the quietest-first index goes stale
     // under sampled stealing, and the scan protects voices in their attack.
     const bool sampledShed = shedVoiceLimit_ < configuredVoiceLimit_;
+    VoiceHandle picks[kShedPicksPerPass];
+    uint32_t pickCount = 0u, pickAt = 0u;
+    if (sampledShed) {
+        remaining = (std::min)(remaining, kShedPicksPerPass);
+        pickCount = ShedSampledVictims(remaining, picks);
+    }
     uint32_t released = 0u;
     while (released < remaining) {
         uint32_t position = 0u;
-        const VoiceHandle victim = sampledShed
-            ? ShedSampledVictim() : PopStealCandidate(position, false);
+        VoiceHandle victim = kInvalidVoice;
+        if (sampledShed) {
+            if (pickAt < pickCount) victim = picks[pickAt++];
+        } else {
+            victim = PopStealCandidate(position, false);
+        }
         if (victim == kInvalidVoice) break;
         if (v.state[victim] != static_cast<uint8_t>(VoiceState::Active))
             continue;

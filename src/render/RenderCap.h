@@ -93,9 +93,13 @@ public:
             const double voicesAllowed =
                 target - (plan < planAllowed ? plan : planAllowed);
             if (voices > voicesAllowed && activeVoices != 0u) {
+                // The target follows the voices sounding now; the quarter
+                // bound follows the current limit, so a pool still fading
+                // down to it does not drive the limit lower block after block.
+                const double next = static_cast<double>(activeVoices) *
+                                    (voicesAllowed / voices);
                 const double base = static_cast<double>(
                     activeVoices < voiceBudget_ ? activeVoices : voiceBudget_);
-                const double next = base * (voicesAllowed / voices);
                 const uint32_t shed = Clamp(
                     next > kMaxCut * base ? next : kMaxCut * base, kFloorVoices);
                 voiceBudget_ = shed < voiceBudget_ ? shed : voiceBudget_;

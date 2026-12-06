@@ -3287,6 +3287,16 @@ void TestRenderCap() {
         Check(v.VoiceBudget() == RenderCapGovernor::kFloorVoices,
               "render cap: the voice limit never falls under its floor");
     }
+    {   // A pool that has not shed yet (activeVoices stays put) must not
+        // drive the limit down block after block: it settles where the
+        // voices fit, not at the floor.
+        RenderCapGovernor g;
+        g.SetPercent(50u);
+        for (int i = 0; i < 30; ++i)
+            g.Update(2.0 * 0.5 * block, block, 1000u, 1000u, 0.0, 10000u);
+        Check(g.VoiceBudget() >= 5000u && g.VoiceBudget() <= 5001u,
+              "render cap: a lagging pool settles the limit where voices fit");
+    }
     {   // Off mid-run: limits lift and the average restarts from zero.
         RenderCapGovernor g;
         g.SetPercent(50u);
@@ -3471,6 +3481,33 @@ void TestRenderCap() {
             }
             svms::g_sampledSteal.store(wasSampled);
         }
+        {   // The first 600 rows are fresh notes still in their attack: one
+            // pass still reaches the 400 sustained ones behind them and sheds
+            // all 100 it must.
+            auto vm = std::make_unique<svms::VoiceManager>();
+            Check(vm->Initialize(1100u, 44100u), "render cap shed window pool allocates");
+            for (uint32_t i = 0u; i < 1000u; ++i) {
+                const bool attack = i < 600u;
+                const svms::VoiceHandle h = vm->AllocateVoice(
+                    static_cast<uint8_t>(i & 15u), static_cast<uint8_t>(i % 128u),
+                    attack ? 127u : 20u);
+                vm->SetVoiceSample(h, 0, 4096, 64, 4032, 1u, 0.5f, 1);
+                if (attack)
+                    vm->SetVoiceEnvelope(h, 0.5f, 1.0f, 0, 0, 100000, 0,
+                                         0.5f / 100000.0f, 1.0f, 0.999f);
+                else
+                    vm->SetVoiceEnvelope(h, 0.005f, 1.0f, 0, 0, 0, 0, 0.0f,
+                                         1.0f, 0.999f);
+                vm->SetVoicePlayIndex(h, i + 1u);
+                vm->SetVoiceGain(h, 0.02f, 0.02f);
+                vm->RefreshMixGain(h, shedChannels.GetParams()[i & 15u]);
+            }
+            vm->SetShedVoiceLimit(900u);
+            const uint32_t released = vm->EnforceVoiceLimit(256u, 0.050f);
+            Check(released == 100u && releasedBy(*vm, 20u) == 100u &&
+                      releasedBy(*vm, 127u) == 0u,
+                  "render cap: one pass looks past a window of fresh notes");
+        }
     }
 
     // Through RenderBlock: with the budget forced each block, the capped
@@ -3574,6 +3611,21 @@ void TestRenderCap() {
           "render cap: RenderBlock equals the filtered stream, bit for bit");
     Check(capped.GetRenderCapDropped() == totalDropped,
           "render cap: dropped-unit counter matches the filter");
+    {   // Turning the cap off through the renderer drops what it held, so
+        // turning it back on later starts unlimited.
+        svms::RenderCapGovernor& g = capped.RenderCapForTest();
+        g.ForceBudgetForTest(5u);
+        capped.SetRenderCapPercent(0u);
+        std::vector<float> left(kFrames, 0.0f), right(kFrames, 0.0f);
+        std::vector<RenderEvent> none;
+        capped.RenderBlock(*capVoices, capChannels, samples.data(), sampleCount,
+                           left.data(), right.data(), kFrames, cfg,
+                           none.data(), 0u, true,
+                           20000u + kBlocks * kFrames);
+        capped.SetRenderCapPercent(50u);
+        Check(g.Budget() == RenderCapGovernor::kUnlimited,
+              "render cap: off in the renderer clears the held budget");
+    }
 }
 
 // Pitch bends fused into a voice's span (SetBendFusion) must not change what

@@ -42,7 +42,9 @@ inline void RenderScalar::RenderBlock(VoiceManager& voices, const ChannelCache& 
         uint64_t offered = 0u;
         uint64_t admitted = 0u;
         ~CapClock() {
-            if (!on) return;
+            // Off: drop whatever the governor still holds, so turning the
+            // cap on again starts from no limit.
+            if (!on) { renderer.renderCap_.Update(0.0, 0.0, 0u, 0u); return; }
             const double spent = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - start).count();
             const uint64_t plan = renderer.wvPlanCycles_ - plan0;
