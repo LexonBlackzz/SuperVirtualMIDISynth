@@ -81,10 +81,16 @@ public:
     uint32_t SplitMinRows() const { return splitMinRows_; }
     // Parts a split block goes out in (classify, pack and submit one part
     // while the GPU runs the previous one).
+    // Unset (0), a block of 262144 rows or more goes out in four parts and a
+    // smaller one in three (524k rows, 441 frames: four parts were 4-8 %
+    // faster; at 32k rows a fourth part's submit costs more than it overlaps).
     void SetParts(uint32_t parts) {
         parts_ = parts < 1u ? 1u : (parts > gpu::kMaxParts ? gpu::kMaxParts : parts);
     }
-    uint32_t Parts() const { return parts_; }
+    uint32_t Parts(uint32_t rows) const {
+        if (parts_ != 0u) return parts_;
+        return rows >= 262144u ? 4u : 3u;
+    }
     void SetSampleRate(uint32_t rate) { sampleRate_ = rate ? rate : 44100u; }
     // Fraction of a block period the GPU may take before the CPU falls back.
     // 0 = wait forever (tests, offline).
@@ -406,7 +412,7 @@ public:
     uint32_t minimumVoices_ = 1u;
     uint32_t minimumFrames_ = 8u;
     uint32_t splitMinRows_ = 8192u;
-    uint32_t parts_ = 3u;
+    uint32_t parts_ = 0u;   // 0 = by block size (see Parts)
     uint32_t sampleRate_ = 44100u;
     uint32_t deadlinePercent_ = 0u;
     uint32_t forceLate_ = 0u;

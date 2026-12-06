@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-06 perf(v3): GPU blocks of 262144 rows or more go out in four parts
+  More overlap between the CPU passes and the GPU at huge pools (524k, 441 frames: release 81.7% -> 78.7%, sustained 54.1% -> 51.3%, envelope 92.4% -> 87.8%); smaller blocks keep three parts, where a fourth part's submit costs more than it overlaps. SVMS_GPU_PARTS still overrides.
 - 2026-12-06 perf(v3): CUDA release tiles run a branch-free frame and samples unpack with a funnel shift
   When every live row of a warp is released, the envelope kernel's four-frame tile runs the stage-0 machine with selects instead of the per-frame stage branches; both kernels line up the sample pair with one funnel shift and build the biased floats with byte permutes. Same operations in the same order, bit-identical audio. 524k, 441 frames: release 86.7% -> 81.7%.
 - 2026-12-06 docs(v3): NOTES.md records the 524k CUDA stage measurements

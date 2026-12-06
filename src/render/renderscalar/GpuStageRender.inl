@@ -650,7 +650,7 @@ inline uint32_t RenderScalar::TryGpuSubmit(VoiceManager& voices,
     // Part p owns the jobs [p * jobsPerPart, (p + 1) * jobsPerPart) of the
     // handle range; the jobs' outputs are contiguous in every list, so a part
     // is a slice of each.
-    const uint32_t parts = activeCount >= stage.SplitMinRows() ? stage.Parts() : 1u;
+    const uint32_t parts = activeCount >= stage.SplitMinRows() ? stage.Parts(activeCount) : 1u;
     uint32_t jobsPerPart = 1u;
     if (workerPool_ != nullptr) {
         jobsPerPart = (std::min)(workerPool_->GetThreadCount() * 2u,
