@@ -3433,6 +3433,36 @@ void TestRenderCap() {
         Check(lo >= 2280u && hi <= 2520u,
               "render cap: a steady storm gets a steady note budget");
     }
+    {   // While the budget is lifted, a sudden burst is still held to what
+        // the cap can plan at the cost per event learned from heavy blocks.
+        RenderCapGovernor g;
+        g.SetPercent(50u);
+        // A heavy block under the cap: 10000 events planned in 0.2 blocks.
+        g.Update(0.2 * block, block, 10000u, 10000u, 1.0, 0u, 0u);
+        Check(g.Budget() == RenderCapGovernor::kUnlimited,
+              "render cap: a heavy block under the cap sets no budget");
+        // 0.5 blocks of cap at 2e-5 blocks per event = 25000 events.
+        const uint32_t burst = g.BudgetFor(block, 0u);
+        const uint32_t busy = g.BudgetFor(block, 5000u);
+        Check(burst >= 24990u && burst <= 25000u,
+              "render cap: a burst after a calm run is held to the cap's share");
+        Check(busy >= 19990u && busy <= 20000u,
+              "render cap: the burst share leaves room for the block's other events");
+        // Light blocks carry fixed costs: they teach no burst cost.
+        RenderCapGovernor light;
+        light.SetPercent(50u);
+        for (int i = 0; i < 50; ++i)
+            light.Update(0.1 * block, block, 100u, 100u, 1.0, 0u, 0u);
+        Check(light.BudgetFor(block, 0u) == RenderCapGovernor::kUnlimited,
+              "render cap: light blocks set no burst ceiling");
+        // A held budget is used as it is; off is unlimited.
+        g.ForceBudgetForTest(300u);
+        Check(g.BudgetFor(block, 0u) == 300u,
+              "render cap: a held budget is not replaced by the burst ceiling");
+        g.SetPercent(0u);
+        Check(g.BudgetFor(block, 0u) == RenderCapGovernor::kUnlimited,
+              "render cap: off has no burst ceiling");
+    }
     {   // Off mid-run: limits lift and the average restarts from zero.
         RenderCapGovernor g;
         g.SetPercent(50u);

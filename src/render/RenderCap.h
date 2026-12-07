@@ -28,7 +28,9 @@ namespace svms {
 //
 // Both limits move by at most a quarter per block. The voice limit grows back
 // under the cap, the note budget follows its cost model, and after a run of
-// comfortable blocks both are lifted.
+// comfortable blocks both are lifted. Lifted, a block is still held to the
+// note-on units the whole cap can plan (BudgetFor), so a burst that follows a
+// calm run is cut in its first block.
 //
 // One governor per renderer, so every shard core caps its own blocks. The
 // percent may be set from any thread; the rest runs on the render thread.
@@ -46,6 +48,9 @@ public:
     static constexpr double kSmoothing = 0.35;
     // A cut keeps at least this share of a limit.
     static constexpr double kMaxCut = 0.75;
+    // Blocks planning at least this many events teach the burst cost; in
+    // lighter blocks the per-block fixed costs inflate the cost per event.
+    static constexpr uint64_t kBurstLearnEvents = 2048u;
 
     void SetPercent(uint32_t percent) {
         percent_.store(percent, std::memory_order_relaxed);
@@ -60,6 +65,22 @@ public:
 
     // Note-on units the coming block may start (kUnlimited = all of them).
     uint32_t Budget() const { return Percent() != 0u ? budget_ : kUnlimited; }
+    // The note-on units a block of this length with this many other events
+    // may start.  While the budget is lifted, a block still starts no more
+    // than the whole cap can plan at the cost per event learned from heavy
+    // blocks, so a sudden burst after a calm run (a chord the player held
+    // back, then sent at once) is cut in its first block instead of running
+    // at many times the cap.  Ordinary blocks stay far below that.
+    uint32_t BudgetFor(double blockSeconds, uint64_t otherEvents) const {
+        const uint32_t percent = Percent();
+        const uint32_t held = Budget();
+        if (percent == 0u || held != kUnlimited || burstCost_ <= 0.0 ||
+            blockSeconds <= 0.0)
+            return held;
+        const double target = blockSeconds * percent / 100.0;
+        return Clamp(target / burstCost_ - static_cast<double>(otherEvents),
+                     kFloorUnits);
+    }
     // Voices the pool may hold (kUnlimited = the configured limit).
     uint32_t VoiceBudget() const {
         return Percent() != 0u ? voiceBudget_ : kUnlimited;
@@ -79,6 +100,7 @@ public:
             calmBlocks_ = 0u;
             smoothed_ = 0.0;
             eventCost_ = 0.0;
+            burstCost_ = 0.0;
             return;
         }
         smoothed_ += kSmoothing * (renderSeconds - smoothed_);
@@ -92,6 +114,9 @@ public:
                                   static_cast<double>(planned);
             eventCost_ = eventCost_ > 0.0
                 ? eventCost_ + kSmoothing * (sample - eventCost_) : sample;
+            if (planned >= kBurstLearnEvents)
+                burstCost_ = burstCost_ > 0.0
+                    ? burstCost_ + kSmoothing * (sample - burstCost_) : sample;
         }
         const double plan = smoothed_ * planShare;
         const double voices = smoothed_ - plan;
@@ -166,6 +191,7 @@ private:
     uint32_t calmBlocks_ = 0u;
     double smoothed_ = 0.0;   // running average of the render time, seconds
     double eventCost_ = 0.0;  // average planning seconds per planned event
+    double burstCost_ = 0.0;  // the same, from heavy blocks only
 };
 
 } // namespace svms

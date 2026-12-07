@@ -10,6 +10,14 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-07 fix(v3): the render time cap holds a sudden burst to what it can plan.
+  After a calm run the cap lifted its note budget completely, so a chord the player
+  held back and then sent at once ran unlimited: DYHTM 4:50.5 put 171k note-ons in
+  one block (722 % live at 262k). Lifted, a block is now still held to the note-ons
+  the whole cap can plan at the cost per event learned from heavy blocks (2048+
+  events). Live DYHTM 4:40-5:05, cap 80: worst block 722 -> 337 %. Offline at the
+  same spot it keeps more notes (1.02M -> 1.56M launched) and the top octave is
+  back level with cap off (-1.4 -> -0.05 dB).
 - 2026-12-07 fix(v3): the sampled stealing tooltip no longer calls it slower.
   With the candidate list it costs about what the default stealer does.
 - 2026-12-06 fix(v3): an empty sampled-steal window only blocks its own frame.

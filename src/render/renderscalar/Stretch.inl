@@ -76,7 +76,8 @@ inline void RenderScalar::RenderBlock(VoiceManager& voices, const ChannelCache& 
         }
         capClock.admitted = capClock.offered;
     }
-    const uint32_t capBudget = renderCap_.Budget();
+    const uint32_t capBudget =
+        renderCap_.BudgetFor(capClock.blockSeconds, capClock.others);
     const uint32_t bulkPercent =
         bulkAdmissionPercent_.load(std::memory_order_relaxed);
     if ((bulkPercent != 0u || capBudget != RenderCapGovernor::kUnlimited) &&
