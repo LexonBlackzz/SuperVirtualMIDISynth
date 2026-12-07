@@ -3216,6 +3216,91 @@ void TestBulkAdmission() {
           "bulk admission: both renderers launched the same notes");
 }
 
+// SoundFont voices start with their release length already counted
+// (SetVoiceEnvelope with releaseSamples), not UINT32_MAX.  The AVX2
+// transient-loop kernel must still take them while they are in attack or
+// decay: the count only matters once the voice releases.  Same audio as the
+// frame-major oracle, the count left untouched, and no span of 8 or more
+// frames sent to the scalar fallback.
+void TestTransientKernelTakesCountedRelease() {
+    if (!svms::IsRenderBackendSupported(svms::RenderBackend::AVX2)) return;
+    constexpr uint32_t voiceCount = 32u;
+    constexpr uint32_t releaseSamples = 4800u;
+    const uint32_t sampleCount = 4096u;
+    std::vector<int16_t> samples(4096 + 8u, 0);
+    for (uint32_t i = 0; i < samples.size(); ++i)
+        samples[i] = static_cast<int16_t>(
+            std::sin(static_cast<float>(i) * 0.017f) * 32767.0f);
+    svms::RuntimeConfigSnapshot cfg{};
+    cfg.masterVolume = 1.0f;
+    cfg.panLaw = svms::PanLaw::ConstantPower;
+    cfg.correctnessMode = true;
+    svms::ChannelCache channels;
+    channels.SetMasterVolume(1.0f);
+    channels.RebuildCache(cfg, 44100.0f);
+
+    struct Scenario { uint32_t attack, decay; float phase, step; };
+    const Scenario scenarios[] = {
+        {64u, 4000u, 20.25f, 0.75f},     // decay outlasts every span
+        {0u, 64u, 20.25f, 0.75f},
+        {200u, 100u, 2028.5f, 0.4375f},  // wraps the loop
+    };
+    for (const uint32_t frames : {8u, 64u, 257u, 1024u}) {
+        for (const Scenario& s : scenarios) {
+            auto seed = std::make_unique<svms::VoiceManager>();
+            seed->Initialize(voiceCount, 44100);
+            for (uint32_t i = 0; i < voiceCount; ++i) {
+                const svms::VoiceHandle h = seed->AllocateVoice(0, 60, 100);
+                seed->SetVoiceSample(h, 0, 4096, 16, 2032, 1, s.step, 1);
+                seed->SetVoiceEnvelope(h, 1.0f, 0.4f, 0, 0, s.attack, s.decay,
+                    s.attack != 0u ? 1.0f / static_cast<float>(s.attack) : 0.0f,
+                    0.9995f, 0.9999f, releaseSamples);
+                seed->SetVoiceGain(h, 0.01f, 0.012f);
+                seed->RefreshMixGain(h, channels.GetParams()[0]);
+                svms::phasefx::StoreFloat(seed->v, h, s.phase +
+                    static_cast<float>(i & 3u) * 0.03125f);
+            }
+            const uint32_t counted = seed->v.releaseSamplesRemaining[0];
+            Check(counted != UINT32_MAX,
+                  "counted release: the seed voices carry a release count");
+            auto referenceVoices = std::make_unique<svms::VoiceManager>(*seed);
+            auto kernelVoices = std::make_unique<svms::VoiceManager>(*seed);
+            svms::RenderScalar reference;
+            svms::RenderScalar accelerated;
+            Check(accelerated.SetRenderBackend(svms::RenderBackend::AVX2),
+                  "counted release: AVX2 backend selectable");
+            std::vector<float> refL(frames, 0.0f), refR(frames, 0.0f);
+            std::vector<float> outL(frames, 0.0f), outR(frames, 0.0f);
+            reference.RenderBlockReference(*referenceVoices, channels,
+                samples.data(), sampleCount, refL.data(), refR.data(), frames,
+                cfg, nullptr, 0, true, 4000u);
+            accelerated.RenderBlock(*kernelVoices, channels, samples.data(),
+                sampleCount, outL.data(), outR.data(), frames, cfg, nullptr, 0,
+                true, 4000u);
+            bool audio = true;
+            for (uint32_t f = 0; f < frames; ++f)
+                audio = audio && NearlyEqual(refL[f], outL[f], g_waveTol) &&
+                        NearlyEqual(refR[f], outR[f], g_waveTol);
+            Check(audio, "counted release: transient kernel matches the oracle");
+            bool state = true;
+            for (uint32_t h = 0; h < voiceCount; ++h) {
+                state = state &&
+                    NearlyEqual(referenceVoices->v.currentGain[h],
+                                kernelVoices->v.currentGain[h], 1.0e-6f) &&
+                    referenceVoices->v.envelopeStage[h] ==
+                        kernelVoices->v.envelopeStage[h] &&
+                    referenceVoices->v.decaySamplesRemaining[h] ==
+                        kernelVoices->v.decaySamplesRemaining[h] &&
+                    kernelVoices->v.releaseSamplesRemaining[h] == counted &&
+                    referenceVoices->v.releaseSamplesRemaining[h] == counted;
+            }
+            Check(state, "counted release: envelope state and release count match");
+            Check(accelerated.GetWvSegFallback() == 0u,
+                  "counted release: no span went to the scalar fallback");
+        }
+    }
+}
+
 // The sampled stealer serves note-ons from a candidate list that one window
 // scan fills: picks keep every rule of the per-note scan, and the rows read
 // per steal stay small.

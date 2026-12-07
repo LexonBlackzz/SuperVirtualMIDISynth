@@ -2233,7 +2233,10 @@ bool RenderTransientLoopAVX2(const RenderSpanContext& context,
             v.stealFadeInFramesRemaining[handle] != 0u ||
             (v.envelopeStage[handle] != 1u &&
              v.envelopeStage[handle] != 2u) ||
-            v.releaseSamplesRemaining[handle] != UINT32_MAX) {
+            v.state[handle] == static_cast<uint8_t>(VoiceState::Releasing)) {
+            // A voice in attack or decay may already carry its release
+            // length (every SoundFont voice does from launch); only the
+            // release reads it, so that alone does not refuse.
             return false;
         }
     }
@@ -3512,10 +3515,7 @@ uint32_t RenderStealTailSpanAVX2(VoiceSoA& v, uint32_t idx,
 //          per-voice kernels use (FastReleaseLadder / FastDecayChunk, the exact
 //          chain where a decay chunk would clamp), built per lane before the
 //          frame loop.  The caller proved every chunk is whole and stays clear
-//          of the loop end, which is when today's kernels take that path.  A
-//          decay lane with its release countdown set runs the exact chain (the
-//          transient class kernel refuses such a voice, the scalar span renders
-//          it), for any frame count.
+//          of the loop end, which is when today's kernels take that path.
 enum QuietKind { QuietSustained, QuietRelease, QuietDecay };
 
 template <QuietKind Kind, bool Loop, bool Fast = false>
@@ -3584,14 +3584,12 @@ void RenderQuietGroupsAVX2(const RenderSpanContext& c,
                     FastReleaseLadder(v.releaseDecay[handle], ladder);
                 const float slope = v.decaySlope[handle];
                 const float sustain = v.sustainLevel[handle];
-                const bool exactLane = Kind == QuietDecay &&
-                    v.releaseSamplesRemaining[handle] != UINT32_MAX;
                 for (uint32_t f0 = 0u; f0 < frames; f0 += 8u) {
                     float gains[8];
                     if constexpr (Kind == QuietRelease) {
                         for (uint32_t k = 0u; k < 8u; ++k)
                             gains[k] = chunkGain * ladder[k];
-                    } else if (exactLane || !(slope > 0.0f &&
+                    } else if (!(slope > 0.0f &&
                                  FastDecayChunk(chunkGain, slope, sustain,
                                                 gains))) {
                         float x = chunkGain;

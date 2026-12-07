@@ -24,6 +24,19 @@ inline bool RenderScalar::RenderWholeVoiceSegment(
     const VoiceRenderClass classBefore = ClassifyWholeVoiceRow(state, row);
     RenderClassKernel kernel = kernelSet_->kernels[
         static_cast<uint32_t>(classBefore)];
+    // Transient->sustained crossing inside the segment: see the bake comment
+    // at the end.  Every path that renders the row must run it.
+    auto bakeCrossing = [&]() {
+        const VoiceRenderClass classAfter = ClassifyWholeVoiceRow(state, row);
+        if (classAfter != classBefore &&
+            (classAfter == VoiceRenderClass::SustainedLoop ||
+             classAfter == VoiceRenderClass::SustainedOneShot)) {
+            state.renderGainL[row] =
+                state.currentGain[row] * state.mixGainL[row];
+            state.renderGainR[row] =
+                state.currentGain[row] * state.mixGainR[row];
+        }
+    };
     // A muted row (decimation) is never mixed, but a row launched this block
     // always is.
     const bool muted = isReal && wvDecimating_ && wvMuted_[row] != 0u &&
@@ -109,6 +122,7 @@ inline bool RenderScalar::RenderWholeVoiceSegment(
                 if (curve != nullptr)
                     SyncMixFromCurve(state, row, *curve, lastFrame);
             }
+            bakeCrossing();
             if (isReal) {
                 for (uint32_t i = retCountBefore;
                      i < wvJobRetireCounts_[jobIndex * kWvRetireCountStride]; ++i) {
@@ -159,15 +173,7 @@ inline bool RenderScalar::RenderWholeVoiceSegment(
     // field == desired — the launch already configured a sustained class —
     // and early-outs), so the bake must happen here at the crossing vintage.
     // Row-local writes only, so any worker can execute them.
-    const VoiceRenderClass classAfter = ClassifyWholeVoiceRow(state, row);
-    if (classAfter != classBefore &&
-        (classAfter == VoiceRenderClass::SustainedLoop ||
-         classAfter == VoiceRenderClass::SustainedOneShot)) {
-        state.renderGainL[row] =
-            state.currentGain[row] * state.mixGainL[row];
-        state.renderGainR[row] =
-            state.currentGain[row] * state.mixGainR[row];
-    }
+    bakeCrossing();
 #if defined(SVMS_WV_SEGMENT_PROFILE) && defined(_MSC_VER)
     segStats[kWvSegCycles] += __rdtsc() - segBegin;
 #endif
@@ -885,12 +891,8 @@ inline bool RenderScalar::WholeVoiceRowQuiet(const VoiceSoA& v,
             return false;
     }
     if (cls == Cls::SustainedLoop || cls == Cls::SustainedOneShot) return true;
-    // One-shots keep the exact chain under fast chunk math as well, and so
-    // does a looping decay voice whose release countdown is already set: the
-    // transient class kernel refuses it and the scalar span renders it.
-    const bool fast = loop && FastChunkMathEnabled() &&
-        !(cls == Cls::TransientLoop &&
-          v.releaseSamplesRemaining[handle] != UINT32_MAX);
+    // One-shots keep the exact chain under fast chunk math as well.
+    const bool fast = loop && FastChunkMathEnabled();
     if (fast && !QuietChunksStayInLoop(v, handle, frameCount)) return false;
     if (cls == Cls::ReleaseLoop || cls == Cls::ReleaseOneShot) {
         // No retirement inside the block: the countdown outlasts it, or (an

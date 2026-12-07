@@ -10,6 +10,17 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-07 perf(v3): SoundFont voices in attack or decay take the AVX2 transient kernel.
+  Every SoundFont voice carries its release length from launch, and the transient-loop
+  kernel refused any voice with that count set, so 98.5 % of whole-voice segments on
+  Hypernova (gm.sf2) went to the scalar span. The count only matters once the voice
+  releases, so the kernel now refuses only released voices. That exposed a gap I fixed
+  with it: a single-voice kernel span that crossed from decay into sustain never baked
+  the sustained render gain (only the scalar fallback and the batched class runs did),
+  so the next sustained piece played at a stale gain. Hypernova climax, 12 s from 1:44,
+  4 shards, CPU: 17.0 s -> 7.3 s per shard, fallback 98.5 % -> 46.8 %, null vs before
+  121.6 dB.
+
 - 2026-12-07 fix(v3): the render time cap holds a sudden burst to what it can plan.
   After a calm run the cap lifted its note budget completely, so a chord the player
   held back and then sent at once ran unlimited: DYHTM 4:50.5 put 171k note-ons in
