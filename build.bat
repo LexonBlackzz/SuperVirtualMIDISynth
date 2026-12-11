@@ -1,11 +1,12 @@
 @echo off
 setlocal
-rem Usage: build.bat [x64|x86|xp|xp-mingw|player|clean]   (default: x64)
+rem Usage: build.bat [x64|x86|xp|xp-mingw|player|vst|clean]   (default: x64)
 rem   x64        MSVC x64 Release            -> build\V3\bin\winmm.dll
 rem   x86        MSVC x86 Release            -> build\V3-x86\bin\winmm.dll
 rem   xp         MSVC x86, XP-compat + tests -> build\V3_XP
 rem   xp-mingw   MinGW x86, XP-compat        -> build\V3-XP-x86 (set W64DEVKIT_X86, default .\w64devkit-x86)
 rem   player     reference MIDI player       -> build\player-local\svms_player.exe
+rem   vst        VST3 instrument (JUCE)      -> build\vst\SVMS_artefacts\Release\VST3 (build x64 first)
 rem   clean      delete build\V3
 rem Cap build parallelism with: set CMAKE_BUILD_PARALLEL_LEVEL=2
 
@@ -48,6 +49,7 @@ if errorlevel 1 (
 )
 
 if /I "%TARGET%"=="player" goto :player
+if /I "%TARGET%"=="vst" goto :vst
 if /I "%TARGET%"=="x64" ( set "BUILD_DIR=%ROOT%build\V3" & set "OPTS=" )
 if /I "%TARGET%"=="x86" ( set "BUILD_DIR=%ROOT%build\V3-x86" & set "OPTS=-DSVMS_XP_COMPAT=OFF" )
 if /I "%TARGET%"=="xp"  ( set "BUILD_DIR=%ROOT%build\V3_XP" & set "OPTS=-DSVMS_XP_COMPAT=ON" )
@@ -90,4 +92,13 @@ exit /b %errorlevel%
 cd /d "%ROOT%"
 if not exist build\player-local mkdir build\player-local
 cl /nologo /std:c++17 /EHsc /O2 /W3 /Zi /D_CRT_SECURE_NO_WARNINGS /DZ7_ST /DMINIZ_NO_ZLIB_COMPATIBLE_NAMES /DMINIZ_NO_ARCHIVE_WRITING_APIS /I src /I third_party /I third_party\imgui /Fe:build\player-local\svms_player.exe /Fo:build\player-local\ /Fd:build\player-local\ src\player\Player.cpp src\events\MidiStream.cpp src\events\MidiChunkStore.cpp src\events\MidiArchive.cpp third_party\lzma\*.c third_party\miniz\miniz.c third_party\zstd\zstddeclib.c third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp third_party\imgui\backends\imgui_impl_win32.cpp third_party\imgui\backends\imgui_impl_dx11.cpp /link dbghelp.lib user32.lib winmm.lib version.lib d3d11.lib dxgi.lib comdlg32.lib
+exit /b %errorlevel%
+
+:vst
+rem Set JUCE_DIR to a JUCE checkout to skip the download.
+set "JUCE_OPT="
+if defined JUCE_DIR set "JUCE_OPT=-DFETCHCONTENT_SOURCE_DIR_JUCE=%JUCE_DIR%"
+cmake -G Ninja -DCMAKE_BUILD_TYPE=Release %JUCE_OPT% -S "%V3_SRC%\vst" -B "%ROOT%build\vst"
+if errorlevel 1 exit /b 1
+cmake --build "%ROOT%build\vst" --target SVMS_VST3 svms_vst_check
 exit /b %errorlevel%

@@ -1,0 +1,437 @@
+// SuperVirtualMIDISynth as a VST3 instrument.
+//
+// The engine lives in SVMSAPI.dll next to the plugin binary; every plugin
+// instance owns one isolated offline session and pulls audio from it in
+// processBlock, so MIDI lands at its exact sample offset and host exports
+// render faster than realtime. Per-channel automation parameters turn into
+// controller, program and pitch-bend messages at the start of the block.
+
+#include <juce_audio_utils/juce_audio_utils.h>
+
+#include "include/svmsapi.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <mutex>
+#include <vector>
+
+namespace {
+
+constexpr int kChannels = 16;
+
+enum Control { kVolume, kPan, kExpression, kModulation, kSustain, kBend, kBank, kProgram, kControlCount };
+
+struct ControlInfo {
+    const char* id;
+    const char* name;
+    int max;
+    int initial;  // the GM power-on value, so untouched parameters send nothing
+};
+
+constexpr std::array<ControlInfo, kControlCount> kControls{{
+    {"vol", "Volume", 127, 100},
+    {"pan", "Pan", 127, 64},
+    {"expr", "Expression", 127, 127},
+    {"mod", "Modulation", 127, 0},
+    {"sus", "Sustain", 1, 0},
+    {"bend", "Pitch Bend", 16383, 8192},
+    {"bank", "Bank", 127, 0},
+    {"prog", "Program", 127, 0},
+}};
+
+constexpr std::array<uint32_t, 5> kVoiceChoices{1024u, 4096u, 16384u, 65536u, 262144u};
+constexpr std::array<uint32_t, 5> kThreadChoices{1u, 2u, 4u, 8u, 0u};  // 0 = engine picks
+
+juce::String ParamId(int channel, int control) {
+    return "ch" + juce::String(channel + 1) + "_" + kControls[size_t(control)].id;
+}
+
+uint32_t Pack(uint32_t status, uint32_t data1, uint32_t data2 = 0u) {
+    return status | (data1 << 8u) | (data2 << 16u);
+}
+
+class Processor final : public juce::AudioProcessor {
+public:
+    Processor()
+        : AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+          params_(*this, nullptr, "SVMS", Layout()) {
+        for (int c = 0; c < kChannels; ++c)
+            for (int k = 0; k < kControlCount; ++k)
+                values_[size_t(c)][size_t(k)] = params_.getRawParameterValue(ParamId(c, k));
+        events_.reserve(1u << 16u);
+        ForgetSentControls();
+        LoadEngine();
+    }
+
+    ~Processor() override {
+        const SVMS_Session old = session_.exchange(0u);
+        if (old) api_.destroy_session(old);
+    }
+
+    // ── Engine session ──────────────────────────────────────────────────
+
+    void prepareToPlay(double sampleRate, int samplesPerBlock) override {
+        {
+            std::lock_guard<std::mutex> guard(settingsLock_);
+            sampleRate_ = sampleRate;
+            maxBlock_ = std::max(samplesPerBlock, 256);
+        }
+        Rebuild();
+    }
+
+    void releaseResources() override {}
+
+    void reset() override {
+        if (const SVMS_Session s = session_.load()) api_.reset(s);
+        resend_ = true;
+    }
+
+    // Creates a session with the current settings, then swaps it in. The
+    // audio thread may still be inside the old one: the DLL serializes calls
+    // per session, and a render on a destroyed token returns without writing.
+    void Rebuild() {
+        std::lock_guard<std::mutex> guard(settingsLock_);
+        if (!apiReady_ || sampleRate_ <= 0.0) return;
+        SVMS_Session fresh = 0u;
+        if (soundFont_.isEmpty()) {
+            SetStatus("Load a SoundFont");
+        } else {
+            SVMS_OfflineSessionConfig config{};
+            config.struct_size = sizeof(config);
+            config.struct_version = SVMS_STRUCT_VERSION_1;
+            config.session_kind = SVMS_SESSION_OFFLINE_RENDER;
+            config.sample_rate = uint32_t(sampleRate_ + 0.5);
+            config.max_voices = voices_;
+            config.render_threads = threads_;
+            config.max_block_frames = uint32_t(maxBlock_);
+            config.render_backend = SVMS_RENDER_BACKEND_AUTO;
+            config.limiter_enabled = limiter_ ? 1u : 0u;
+            config.limiter_algorithm = SVMS_LIMITER_CLASSIC;
+            config.master_volume = 1.0f;
+            config.limiter_threshold = 0.95f;
+            config.limiter_lookahead_ms = 3.0f;
+            config.limiter_attack_ms = 0.5f;
+            config.limiter_release_ms = 100.0f;
+            // The limiter delays the output by its lookahead; report it so the
+            // host's delay compensation keeps notes on the grid.
+            setLatencySamples(limiter_ ? juce::roundToInt(config.limiter_lookahead_ms * sampleRate_ / 1000.0) : 0);
+            const SVMS_Result result = api_.create_offline_session(
+                &config, soundFont_.toRawUTF8(), &fresh);
+            if (result != SVMS_RESULT_OK) {
+                fresh = 0u;
+                SetStatus("Could not load " + juce::File(soundFont_).getFileName() +
+                          " (error " + juce::String(int(result)) + ")");
+            } else {
+                SetStatus(juce::File(soundFont_).getFileName());
+            }
+        }
+        blockFrames_ = maxBlock_;
+        const SVMS_Session old = session_.exchange(fresh);
+        resend_ = true;
+        if (old) api_.destroy_session(old);
+    }
+
+    // ── Audio ───────────────────────────────────────────────────────────
+
+    bool isBusesLayoutSupported(const BusesLayout& layouts) const override {
+        return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+    }
+
+    void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) override {
+        juce::ScopedNoDenormals noDenormals;
+        buffer.clear();
+        const int frames = buffer.getNumSamples();
+        if (resend_.exchange(false)) ForgetSentControls();
+        const SVMS_Session session = session_.load();
+        if (!session || frames <= 0) return;
+
+        events_.clear();
+        QueueControlChanges();
+        for (const auto meta : midi) {
+            const juce::uint8* data = meta.data;
+            const int size = meta.numBytes;
+            // Channel messages only; the offline session ignores system messages.
+            if (size < 1 || size > 3 || data[0] < 0x80u || data[0] >= 0xf0u) continue;
+            uint32_t packed = data[0];
+            if (size > 1) packed |= uint32_t(data[1]) << 8u;
+            if (size > 2) packed |= uint32_t(data[2]) << 16u;
+            events_.push_back({uint32_t(std::clamp(meta.samplePosition, 0, frames - 1)), packed, {0u, 0u}});
+        }
+
+        float* left = buffer.getWritePointer(0);
+        float* right = buffer.getWritePointer(1);
+        const int chunk = blockFrames_.load();
+        size_t next = 0;
+        for (int start = 0; start < frames; start += chunk) {
+            const int count = std::min(chunk, frames - start);
+            const size_t first = next;
+            while (next < events_.size() && events_[next].frame_offset < uint32_t(start + count))
+                events_[next++].frame_offset -= uint32_t(start);
+            api_.render_offline(session, events_.data() + first, uint32_t(next - first),
+                                left + start, right + start, uint32_t(count));
+        }
+    }
+
+    // ── Settings shown in the editor ────────────────────────────────────
+
+    juce::String SoundFont() { std::lock_guard<std::mutex> g(settingsLock_); return soundFont_; }
+    uint32_t Voices() { std::lock_guard<std::mutex> g(settingsLock_); return voices_; }
+    uint32_t Threads() { std::lock_guard<std::mutex> g(settingsLock_); return threads_; }
+    bool Limiter() { std::lock_guard<std::mutex> g(settingsLock_); return limiter_; }
+
+    void SetSettings(const juce::String& soundFont, uint32_t voices, uint32_t threads, bool limiter) {
+        {
+            std::lock_guard<std::mutex> guard(settingsLock_);
+            soundFont_ = soundFont;
+            voices_ = voices;
+            threads_ = threads;
+            limiter_ = limiter;
+        }
+        Rebuild();
+    }
+
+    juce::String Status() {
+        juce::String text;
+        {
+            const juce::ScopedLock guard(statusLock_);
+            text = status_;
+        }
+        const SVMS_Session s = session_.load();
+        SVMS_OfflineTelemetry t{};
+        t.struct_size = sizeof(t);
+        t.struct_version = SVMS_STRUCT_VERSION_1;
+        if (s && api_.get_offline_telemetry && api_.get_offline_telemetry(s, &t) == SVMS_RESULT_OK)
+            text << "   |   " << int(t.active_voices) << " voices";
+        return text;
+    }
+
+    // ── State ───────────────────────────────────────────────────────────
+
+    void getStateInformation(juce::MemoryBlock& dest) override {
+        juce::ValueTree state = params_.copyState();
+        {
+            std::lock_guard<std::mutex> guard(settingsLock_);
+            state.setProperty("soundfont", soundFont_, nullptr);
+            state.setProperty("voices", int(voices_), nullptr);
+            state.setProperty("threads", int(threads_), nullptr);
+            state.setProperty("limiter", limiter_, nullptr);
+        }
+        if (auto xml = state.createXml()) copyXmlToBinary(*xml, dest);
+    }
+
+    void setStateInformation(const void* data, int size) override {
+        auto xml = getXmlFromBinary(data, size);
+        if (!xml || !xml->hasTagName(params_.state.getType())) return;
+        const juce::ValueTree state = juce::ValueTree::fromXml(*xml);
+        params_.replaceState(state);
+        SetSettings(state.getProperty("soundfont", "").toString(),
+                    uint32_t(int(state.getProperty("voices", 4096))),
+                    uint32_t(int(state.getProperty("threads", 2))),
+                    bool(state.getProperty("limiter", true)));
+    }
+
+    // ── Boilerplate ─────────────────────────────────────────────────────
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+    const juce::String getName() const override { return JucePlugin_Name; }
+    bool acceptsMidi() const override { return true; }
+    bool producesMidi() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram(int) override {}
+    const juce::String getProgramName(int) override { return {}; }
+    void changeProgramName(int, const juce::String&) override {}
+
+private:
+    static juce::AudioProcessorValueTreeState::ParameterLayout Layout() {
+        juce::AudioProcessorValueTreeState::ParameterLayout layout;
+        for (int c = 0; c < kChannels; ++c)
+            for (int k = 0; k < kControlCount; ++k) {
+                const ControlInfo& info = kControls[size_t(k)];
+                layout.add(std::make_unique<juce::AudioParameterInt>(
+                    juce::ParameterID{ParamId(c, k), 1},
+                    "Ch " + juce::String(c + 1) + " " + info.name, 0, info.max, info.initial));
+            }
+        return layout;
+    }
+
+    void LoadEngine() {
+        const juce::File dll = juce::File::getSpecialLocation(juce::File::currentExecutableFile)
+                                   .getSiblingFile("SVMSAPI.dll");
+        if (!engine_.open(dll.getFullPathName())) {
+            SetStatus("SVMSAPI.dll is missing from " + dll.getParentDirectory().getFullPathName());
+            return;
+        }
+        using GetInterfaceFn = SVMS_Result(SVMS_CALL*)(uint32_t, uint32_t, SVMS_Interface*);
+        auto getInterface = reinterpret_cast<GetInterfaceFn>(engine_.getFunction("SVMS_GetInterface"));
+        constexpr uint32_t needed = uint32_t(offsetof(SVMS_Interface, get_offline_telemetry) + sizeof(void*));
+        if (!getInterface || getInterface(SVMS_ABI_VERSION_1, sizeof(api_), &api_) != SVMS_RESULT_OK ||
+            api_.struct_size < needed || !(api_.capabilities & SVMS_CAP_ISOLATED_OFFLINE_SESSIONS)) {
+            SetStatus("SVMSAPI.dll is too old for the plugin");
+            return;
+        }
+        apiReady_ = true;
+        SetStatus("Load a SoundFont");
+    }
+
+    void SetStatus(const juce::String& text) {
+        const juce::ScopedLock guard(statusLock_);
+        status_ = text;
+    }
+
+    // A fresh or reset engine sits at the GM power-on values.
+    void ForgetSentControls() {
+        for (auto& channel : sent_)
+            for (int k = 0; k < kControlCount; ++k) channel[size_t(k)] = kControls[size_t(k)].initial;
+    }
+
+    void QueueControlChanges() {
+        for (uint32_t c = 0; c < uint32_t(kChannels); ++c) {
+            auto& sent = sent_[c];
+            auto& values = values_[c];
+            bool program = false;
+            for (int k = 0; k < kControlCount; ++k) {
+                const int value = juce::roundToInt(values[size_t(k)]->load());
+                if (value == sent[size_t(k)]) continue;
+                sent[size_t(k)] = value;
+                const uint32_t v = uint32_t(value);
+                switch (k) {
+                case kVolume: Queue(Pack(0xb0u | c, 7u, v)); break;
+                case kPan: Queue(Pack(0xb0u | c, 10u, v)); break;
+                case kExpression: Queue(Pack(0xb0u | c, 11u, v)); break;
+                case kModulation: Queue(Pack(0xb0u | c, 1u, v)); break;
+                case kSustain: Queue(Pack(0xb0u | c, 64u, v ? 127u : 0u)); break;
+                case kBend: Queue(Pack(0xe0u | c, v & 127u, v >> 7u)); break;
+                case kBank: Queue(Pack(0xb0u | c, 0u, v)); program = true; break;  // takes effect on the next program change
+                case kProgram: program = true; break;
+                default: break;
+                }
+            }
+            if (program) Queue(Pack(0xc0u | c, uint32_t(sent[kProgram])));
+        }
+    }
+
+    void Queue(uint32_t packed) { events_.push_back({0u, packed, {0u, 0u}}); }
+
+    juce::AudioProcessorValueTreeState params_;
+    std::array<std::array<std::atomic<float>*, kControlCount>, kChannels> values_{};
+    std::array<std::array<int, kControlCount>, kChannels> sent_{};
+    std::vector<SVMS_OfflineEvent> events_;
+    std::atomic<bool> resend_{true};
+
+    juce::DynamicLibrary engine_;  // never closed: SVMSAPI.dll pins itself in the process
+    SVMS_Interface api_{};
+    bool apiReady_ = false;
+    std::atomic<SVMS_Session> session_{0u};
+    std::atomic<int> blockFrames_{256};
+
+    std::mutex settingsLock_;
+    double sampleRate_ = 0.0;
+    int maxBlock_ = 256;
+    juce::String soundFont_;
+    uint32_t voices_ = 4096u;
+    uint32_t threads_ = 2u;
+    bool limiter_ = true;
+
+    juce::CriticalSection statusLock_;
+    juce::String status_;
+};
+
+// ── Editor ──────────────────────────────────────────────────────────────
+
+class Editor final : public juce::AudioProcessorEditor, private juce::Timer {
+public:
+    explicit Editor(Processor& processor) : AudioProcessorEditor(processor), processor_(processor) {
+        addAndMakeVisible(load_);
+        load_.onClick = [this] { ChooseSoundFont(); };
+
+        for (size_t i = 0; i < kVoiceChoices.size(); ++i)
+            voices_.addItem(juce::String(kVoiceChoices[i]) + " voices", int(i) + 1);
+        for (size_t i = 0; i < kThreadChoices.size(); ++i)
+            threads_.addItem(kThreadChoices[i] ? juce::String(kThreadChoices[i]) + " threads"
+                                               : juce::String("Auto threads"), int(i) + 1);
+        SelectChoice(voices_, kVoiceChoices, processor.Voices());
+        SelectChoice(threads_, kThreadChoices, processor.Threads());
+        limiter_.setToggleState(processor.Limiter(), juce::dontSendNotification);
+        voices_.onChange = threads_.onChange = limiter_.onClick = [this] { Apply(processor_.SoundFont()); };
+        addAndMakeVisible(voices_);
+        addAndMakeVisible(threads_);
+        addAndMakeVisible(limiter_);
+
+        status_.setJustificationType(juce::Justification::centredLeft);
+        addAndMakeVisible(status_);
+        hint_.setText("Automate per-channel volume, pan, expression, modulation, sustain, "
+                      "pitch bend, bank and program from the host's parameter list.",
+                      juce::dontSendNotification);
+        hint_.setFont(juce::FontOptions(13.0f));
+        hint_.setColour(juce::Label::textColourId, juce::Colours::grey);
+        addAndMakeVisible(hint_);
+
+        setSize(520, 170);
+        timerCallback();
+        startTimerHz(4);
+    }
+
+    void paint(juce::Graphics& g) override {
+        g.fillAll(getLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId));
+        g.setColour(juce::Colours::white);
+        g.setFont(juce::FontOptions(20.0f, juce::Font::bold));
+        g.drawText("SuperVirtualMIDISynth", 14, 10, 400, 26, juce::Justification::centredLeft);
+    }
+
+    void resized() override {
+        load_.setBounds(14, 46, 150, 28);
+        voices_.setBounds(174, 46, 130, 28);
+        threads_.setBounds(312, 46, 110, 28);
+        limiter_.setBounds(430, 46, 80, 28);
+        status_.setBounds(14, 82, getWidth() - 28, 24);
+        hint_.setBounds(14, 112, getWidth() - 28, 44);
+    }
+
+private:
+    template <size_t N>
+    static void SelectChoice(juce::ComboBox& box, const std::array<uint32_t, N>& choices, uint32_t value) {
+        const auto it = std::find(choices.begin(), choices.end(), value);
+        box.setSelectedId(it == choices.end() ? 1 : int(it - choices.begin()) + 1, juce::dontSendNotification);
+    }
+
+    void ChooseSoundFont() {
+        chooser_ = std::make_unique<juce::FileChooser>("Choose a SoundFont",
+                                                       juce::File(processor_.SoundFont()), "*.sf2;*.sfz");
+        chooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                              [this](const juce::FileChooser& chooser) {
+                                  const juce::File file = chooser.getResult();
+                                  if (file.existsAsFile()) Apply(file.getFullPathName());
+                              });
+    }
+
+    void Apply(const juce::String& soundFont) {
+        status_.setText("Loading...", juce::dontSendNotification);
+        processor_.SetSettings(soundFont,
+                               kVoiceChoices[size_t(std::max(voices_.getSelectedId(), 1) - 1)],
+                               kThreadChoices[size_t(std::max(threads_.getSelectedId(), 1) - 1)],
+                               limiter_.getToggleState());
+        timerCallback();
+    }
+
+    void timerCallback() override { status_.setText(processor_.Status(), juce::dontSendNotification); }
+
+    Processor& processor_;
+    juce::TextButton load_{"Load SoundFont..."};
+    juce::ComboBox voices_;
+    juce::ComboBox threads_;
+    juce::ToggleButton limiter_{"Limiter"};
+    juce::Label status_;
+    juce::Label hint_;
+    std::unique_ptr<juce::FileChooser> chooser_;
+};
+
+juce::AudioProcessorEditor* Processor::createEditor() { return new Editor(*this); }
+
+} // namespace
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new Processor(); }

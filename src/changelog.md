@@ -10,6 +10,11 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-11 feat(v3): SVMS as a VST3 instrument (`build.bat vst`).
+  A JUCE plugin in src/vst drives an SVMSAPI.dll offline session from processBlock, so MIDI
+  lands on its exact sample and host exports render faster than realtime. Per-channel volume,
+  pan, expression, modulation, sustain, pitch bend, bank and program are automatable; the
+  limiter lookahead is reported as latency. svms_vst_check loads the bundle like a host does.
 - 2026-12-11 perf(v3): batch intake takes plain note events without the general prepare call.
   On a DYHTM storm the player's send thread spent most of its time inside SVMS intake,
   and the lag built up from that alone. With note-on coalescing off, a note-on or
