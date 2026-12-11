@@ -2,11 +2,15 @@
 //   svms_vst_check <SuperVirtualMIDISynth.vst3> <soundfont.sf2>
 // A note-on at frame 100 must start sounding at frame 100 plus the reported
 // latency (nothing before it), and channel 2's Volume parameter at 0 must
-// silence a note on channel 2.
+// silence a note on channel 2. A full pitch bend up, from the MIDI pitch wheel
+// and from the channel's Pitch Bend parameter, must raise the pitch 2 semitones.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <vector>
 
 namespace {
 
@@ -31,6 +35,36 @@ Run Play(juce::AudioPluginInstance& plugin, int channel, int blocks) {
         }
     }
     return run;
+}
+
+// Fundamental period in frames of the left channel, by normalized autocorrelation.
+double Period(const std::vector<float>& x) {
+    int best = 0;
+    double bestScore = 0.0;
+    const int window = int(x.size()) - 1200;
+    for (int lag = 40; lag < 1200; ++lag) {
+        double num = 0.0, a = 0.0, b = 0.0;
+        for (int i = 0; i < window; ++i) {
+            num += double(x[size_t(i)]) * x[size_t(i + lag)];
+            a += double(x[size_t(i)]) * x[size_t(i)];
+            b += double(x[size_t(i + lag)]) * x[size_t(i + lag)];
+        }
+        const double score = num / std::sqrt(a * b + 1e-30);
+        if (score > bestScore * 1.02) { bestScore = score; best = lag; }  // first clear peak wins over octave errors
+    }
+    return best;
+}
+
+// Renders `blocks` blocks, returning the left channel of the last `keep`.
+std::vector<float> Capture(juce::AudioPluginInstance& plugin, juce::MidiBuffer first, int blocks, int keep) {
+    juce::AudioBuffer<float> buffer(2, 512);
+    std::vector<float> out;
+    for (int b = 0; b < blocks; ++b) {
+        juce::MidiBuffer none;
+        plugin.processBlock(buffer, b == 0 ? first : none);
+        if (b >= blocks - keep) out.insert(out.end(), buffer.getReadPointer(0), buffer.getReadPointer(0) + 512);
+    }
+    return out;
 }
 
 juce::AudioProcessorParameter* FindParameter(juce::AudioPluginInstance& plugin, const juce::String& name) {
@@ -124,6 +158,29 @@ int main(int argc, char** argv) {
                     test.name, latency, loud.onset, onsetOk ? "ok" : "FAIL",
                     loud.energy, quiet.energy, quietOk ? "ok" : "FAIL");
         ok = ok && onsetOk && quietOk;
+
+        // Pitch: a full bend up (default range 2 semitones) must raise the pitch
+        // by about 2^(2/12) = 1.122, from a MIDI pitch wheel and from the
+        // channel's Pitch Bend parameter.
+        juce::MidiBuffer on;
+        on.addEvent(juce::MidiMessage::noteOn(3, 57, juce::uint8(100)), 0);
+        const double base = Period(Capture(*plugin, on, 12, 8));
+        juce::MidiBuffer wheel;
+        wheel.addEvent(juce::MidiMessage::pitchWheel(3, 16383), 0);
+        const double bentWheel = Period(Capture(*plugin, wheel, 6, 4));
+        juce::MidiBuffer centre;
+        centre.addEvent(juce::MidiMessage::pitchWheel(3, 8192), 0);
+        Capture(*plugin, centre, 2, 1);
+        auto* bendParam = FindParameter(*plugin, "Ch 3 Pitch Bend");
+        if (bendParam) bendParam->setValueNotifyingHost(1.0f);
+        const double bentParam = Period(Capture(*plugin, {}, 6, 4));
+        if (bendParam) bendParam->setValueNotifyingHost(8192.0f / 16383.0f);
+        const double wheelRatio = base / std::max(bentWheel, 1.0);
+        const double paramRatio = base / std::max(bentParam, 1.0);
+        const bool pitchOk = std::abs(wheelRatio - 1.1225) < 0.03 && std::abs(paramRatio - 1.1225) < 0.03;
+        std::printf("%-12s period %.0f, bend ratio wheel %.3f param %.3f (%s)\n", test.name, base,
+                    wheelRatio, paramRatio, pitchOk ? "ok" : "FAIL");
+        ok = ok && pitchOk;
         plugin->releaseResources();
     }
     std::printf(ok ? "PASS\n" : "FAIL\n");

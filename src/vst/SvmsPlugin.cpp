@@ -190,6 +190,7 @@ public:
             if (size > 1) packed |= uint32_t(data[1]) << 8u;
             if (size > 2) packed |= uint32_t(data[2]) << 16u;
             events_.push_back({uint32_t(std::clamp(meta.samplePosition, 0, frames - 1)), packed, {0u, 0u}});
+            if ((data[0] & 0xf0u) >= 0xa0u) Remember(packed);
         }
 
         float* left = buffer.getWritePointer(0);
@@ -222,6 +223,29 @@ public:
             wanted_.limiter = limiter;
         }
         loader_.notify();
+    }
+
+    // The last few controller, bend, program and pressure messages from the
+    // host, newest first, so the editor shows what actually arrives.
+    juce::String RecentControls() {
+        const uint32_t count = recentCount_.load();
+        juce::StringArray lines;
+        for (uint32_t i = 0; i < std::min<uint32_t>(count, uint32_t(kRecent)); ++i) {
+            const uint32_t m = recent_[(count - 1u - i) % kRecent].load(std::memory_order_relaxed);
+            const int status = int(m & 0xf0u), channel = int(m & 15u) + 1;
+            const int d1 = int((m >> 8u) & 127u), d2 = int((m >> 16u) & 127u);
+            const juce::String ch = " ch" + juce::String(channel);
+            switch (status) {
+            case 0xa0: lines.add("Poly AT" + ch); break;
+            case 0xb0: lines.add("CC" + juce::String(d1) + ch + " = " + juce::String(d2)); break;
+            case 0xc0: lines.add("Program" + ch + " = " + juce::String(d1)); break;
+            case 0xd0: lines.add("Pressure" + ch + " = " + juce::String(d1)); break;
+            case 0xe0: lines.add("Bend" + ch + " = " + juce::String(((d2 << 7) | d1) - 8192)); break;
+            default: break;
+            }
+        }
+        return lines.isEmpty() ? juce::String("No controller or pitch bend messages received yet")
+                               : "Received: " + lines.joinIntoString(",  ");
     }
 
     juce::String Status() {
@@ -365,6 +389,14 @@ private:
     std::array<std::array<int, kControlCount>, kChannels> sent_{};
     std::vector<SVMS_OfflineEvent> events_;
     std::atomic<bool> resend_{true};
+    static constexpr int kRecent = 5;
+    std::array<std::atomic<uint32_t>, kRecent> recent_{};
+    std::atomic<uint32_t> recentCount_{0u};
+    void Remember(uint32_t packed) {
+        const uint32_t n = recentCount_.load(std::memory_order_relaxed);
+        recent_[n % kRecent].store(packed, std::memory_order_relaxed);
+        recentCount_.store(n + 1u, std::memory_order_release);
+    }
 
     juce::DynamicLibrary engine_;  // never closed: SVMSAPI.dll pins itself in the process
     SVMS_Interface api_{};
@@ -418,8 +450,10 @@ public:
         hint_.setFont(juce::FontOptions(13.0f));
         hint_.setColour(juce::Label::textColourId, juce::Colours::grey);
         addAndMakeVisible(hint_);
+        controls_.setFont(juce::FontOptions(13.0f));
+        addAndMakeVisible(controls_);
 
-        setSize(520, 170);
+        setSize(520, 196);
         timerCallback();
         startTimerHz(4);
     }
@@ -437,7 +471,8 @@ public:
         threads_.setBounds(312, 46, 110, 28);
         limiter_.setBounds(430, 46, 80, 28);
         status_.setBounds(14, 82, getWidth() - 28, 24);
-        hint_.setBounds(14, 112, getWidth() - 28, 44);
+        controls_.setBounds(14, 108, getWidth() - 28, 22);
+        hint_.setBounds(14, 136, getWidth() - 28, 44);
     }
 
 private:
@@ -466,7 +501,10 @@ private:
         timerCallback();
     }
 
-    void timerCallback() override { status_.setText(processor_.Status(), juce::dontSendNotification); }
+    void timerCallback() override {
+        status_.setText(processor_.Status(), juce::dontSendNotification);
+        controls_.setText(processor_.RecentControls(), juce::dontSendNotification);
+    }
 
     Processor& processor_;
     juce::TextButton load_{"Load SoundFont..."};
@@ -475,6 +513,7 @@ private:
     juce::ToggleButton limiter_{"Limiter"};
     juce::Label status_;
     juce::Label hint_;
+    juce::Label controls_;
     std::unique_ptr<juce::FileChooser> chooser_;
 };
 
