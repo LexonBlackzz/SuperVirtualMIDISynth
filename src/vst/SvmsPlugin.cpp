@@ -198,6 +198,7 @@ public:
             ForgetSentControls();
             events_.clear();
             received_ = rendered_ = 0u;
+            ownBends_ = 0u;
         }
         const SVMS_Session session = session_.load();
         if (!session || frames <= 0 || ringLeft_.empty()) return;
@@ -229,11 +230,17 @@ public:
             const uint32_t at = callBase + uint32_t(std::clamp(meta.samplePosition, 0, frames - 1));
             events_.push_back({at, packed, {0u, 0u}});
             if ((data[0] & 0xf0u) >= 0xa0u) Remember(packed);
+            if ((data[0] & 0xf0u) == 0xe0u && (data[0] & 15u) != 0u) ownBends_ |= 1u << (data[0] & 15u);
             // FL Studio sends its channel Pitch knob, its stop-time All Notes
             // Off and the pitch bend range RPN on MIDI channel 1 only, while
-            // notes arrive on the channel of their piano-roll colour.
-            if (bendAll_.load(std::memory_order_relaxed) && AppliesToAllChannels(packed))
-                for (uint32_t c = 1; c < uint32_t(kChannels); ++c) events_.push_back({at, packed | c, {0u, 0u}});
+            // notes arrive on the channel of their piano-roll colour. A channel
+            // that has sent bends of its own (a MIDI Out channel set to it, say)
+            // keeps them; All Notes Off still reaches every channel.
+            if (bendAll_.load(std::memory_order_relaxed) && AppliesToAllChannels(packed)) {
+                const bool notesOff = (packed & 0xf0u) == 0xb0u && ((packed >> 8u) & 127u) >= 120u;
+                for (uint32_t c = 1; c < uint32_t(kChannels); ++c)
+                    if (notesOff || !(ownBends_ & (1u << c))) events_.push_back({at, packed | c, {0u, 0u}});
+            }
         }
         const uint64_t callStart = received_;
         received_ += uint64_t(frames);
@@ -434,7 +441,10 @@ private:
                 case kExpression: Queue(Pack(0xb0u | c, 11u, v)); break;
                 case kModulation: Queue(Pack(0xb0u | c, 1u, v)); break;
                 case kSustain: Queue(Pack(0xb0u | c, 64u, v ? 127u : 0u)); break;
-                case kBend: Queue(Pack(0xe0u | c, v & 127u, v >> 7u)); break;
+                case kBend:
+                    Queue(Pack(0xe0u | c, v & 127u, v >> 7u));
+                    if (c != 0u) ownBends_ |= 1u << c;
+                    break;
                 case kBank: Queue(Pack(0xb0u | c, 0u, v)); program = true; break;  // takes effect on the next program change
                 case kProgram: program = true; break;
                 default: break;
@@ -454,6 +464,7 @@ private:
     int quantum_ = 512;
     uint64_t received_ = 0, rendered_ = 0;     // host frames taken in / engine frames rendered
     uint32_t queueAt_ = 0;
+    uint32_t ownBends_ = 0;   // channels that have sent their own pitch bends since the last reset
     std::vector<float> ringLeft_, ringRight_, scratchLeft_, scratchRight_;
     std::atomic<bool> resend_{true};
     static constexpr int kRecent = 5;

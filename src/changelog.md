@@ -10,6 +10,10 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-12 fix(v3): channel-1 bends in the VST3 skip channels that send their own.
+  FL's MIDI Out sends its pitch knob on its own channel while colour-mapped notes spread over all 16;
+  copying channel 1's bends everywhere overwrote a channel 3 MIDI Out's bends. A channel that has sent
+  a bend since the last reset now keeps it; All Notes Off still reaches every channel.
 - 2026-12-11 perf(v3): the VST3 renders fixed blocks however the host slices its calls.
   FL Studio starts a new call at every note, so one instance fed by MIDI Out channels rendered all
   its voices hundreds of times per buffer (217 % in FL with 3300 voices). It now renders blocks of
