@@ -41,10 +41,13 @@ target_link_libraries(SVMS PRIVATE
     juce::juce_recommended_warning_flags)
 
 if(EXISTS "${SVMS_API_DLL}")
-    add_custom_command(TARGET SVMS_VST3 POST_BUILD
+    # A target of its own so a rebuilt engine is copied even when the plugin
+    # does not relink; the host check depends on it, so build.bat runs it.
+    add_custom_target(svms_api_copy
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${SVMS_API_DLL}"
                 "$<TARGET_FILE_DIR:SVMS_VST3>/SVMSAPI.dll"
         VERBATIM)
+    add_dependencies(svms_api_copy SVMS_VST3)
 else()
     message(WARNING "SVMSAPI.dll not found at ${SVMS_API_DLL}: build the engine first "
                     "or copy it into the VST3 bundle by hand.")
@@ -55,5 +58,8 @@ juce_add_console_app(svms_vst_check PRODUCT_NAME "svms_vst_check")
 target_sources(svms_vst_check PRIVATE HostCheck.cpp)
 target_compile_definitions(svms_vst_check PRIVATE
     JUCE_PLUGINHOST_VST3=1 JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 NOMINMAX)
+if(TARGET svms_api_copy)
+    add_dependencies(svms_vst_check svms_api_copy)
+endif()
 target_link_libraries(svms_vst_check PRIVATE
     juce::juce_audio_processors juce::juce_recommended_config_flags)
