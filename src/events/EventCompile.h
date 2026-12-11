@@ -56,6 +56,12 @@ inline constexpr bool IsInternalEngineMessage(uint32_t message) noexcept {
         tag == kInternalMasterTransposeTag;
 }
 
+// A note-on or note-off (status 0x8n/0x9n) with nothing in the top byte: no
+// internal engine message and no tag. The batch intake's shortcut.
+inline constexpr bool IsPlainNoteMessage(uint32_t message) noexcept {
+    return (message & 0xff0000e0u) == 0x80u;
+}
+
 // Controllers whose effect is pure channel state — a later value fully
 // replaces an earlier one. Eligible for the opt-in compiler-side collapse of
 // superseded same-(channel,controller) events (CC7/10/11 mix, CC0/32 bank

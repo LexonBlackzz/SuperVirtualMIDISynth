@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -93,6 +94,86 @@ bool CoalescingReachesEveryShard() {
     return true;
 }
 
+struct Counts {
+    uint64_t submitted = 0u, accepted = 0u;
+};
+
+// One send_short_batch call; the telemetry deltas once `expected` events are
+// counted (a controller counts once per core: every core receives it).
+Counts SendBatch(const std::vector<SVMS_ShortEvent>& batch, uint64_t expected) {
+    const SVMS_TelemetryV2 before = Telemetry();
+    g_api.send_short_batch(g_session, batch.data(), static_cast<uint32_t>(batch.size()));
+    Counts c;
+    for (int tries = 0; tries < 400 && c.submitted < expected; ++tries) {
+        Sleep(5);
+        const SVMS_TelemetryV2 now = Telemetry();
+        c.submitted = now.submitted_events - before.submitted_events;
+        c.accepted = now.accepted_events - before.accepted_events;
+    }
+    return c;
+}
+
+// The sharded batch intake on the fast-producer thread: a mixed batch (notes
+// on every channel, note-offs, controllers every core receives) arrives whole
+// on each core, and with coalescing on, a batch of only loud note-ons is still
+// taken whole, as each core's all-loud-notes path always did.
+bool BatchesReachEveryShard() {
+    if (Command(SVMS_COMMAND_SET_FAST_PRODUCER, 1u) != SVMS_RESULT_OK) {
+        std::puts("FAIL: the fast producer command was refused");
+        return false;
+    }
+    std::vector<SVMS_ShortEvent> mixed;
+    uint64_t notes = 0u, controls = 0u;
+    for (uint32_t i = 0u; i < 3u * 4096u + 17u; ++i) {
+        const uint32_t channel = i % 16u, key = (i * 7u) % 128u;
+        uint32_t msg;
+        if (i % 41u == 0u) {
+            msg = 0xB0u | channel | (7u << 8) | (100u << 16);
+            ++controls;
+        } else if (i & 1u) {
+            msg = 0x90u | channel | (key << 8) | ((1u + i % 127u) << 16);
+            ++notes;
+        } else {
+            msg = 0x80u | channel | (key << 8);
+            ++notes;
+        }
+        mixed.push_back({0u, msg, 0u});
+    }
+    const uint64_t expected = notes + 2u * controls;  // two cores
+    const Counts m = SendBatch(mixed, expected);
+    if (m.submitted != expected || m.accepted != expected) {
+        std::printf("FAIL: mixed batch submitted %llu accepted %llu, expected %llu\n",
+                    (unsigned long long)m.submitted, (unsigned long long)m.accepted,
+                    (unsigned long long)expected);
+        return false;
+    }
+
+    if (Command(SVMS_COMMAND_SET_NOTE_ON_REEXCITE, 0u) != SVMS_RESULT_OK ||
+        Command(SVMS_COMMAND_SET_NOTE_ON_COLLAPSE, 32u) != SVMS_RESULT_OK) {
+        std::puts("FAIL: the coalescing commands were refused");
+        return false;
+    }
+    std::vector<SVMS_ShortEvent> loud;
+    for (uint32_t key = 40u; key < 72u; ++key)
+        for (uint32_t hit = 0u; hit < 64u; ++hit)
+            loud.push_back({0u, 0x90u | (key << 8) | (110u << 16), 0u});
+    const Counts l = SendBatch(loud, loud.size());
+    Sleep(30);  // let the 20 ms windows close before coalescing goes off
+    const bool off = Command(SVMS_COMMAND_SET_NOTE_ON_COLLAPSE, 1u) == SVMS_RESULT_OK &&
+                     Command(SVMS_COMMAND_SET_FAST_PRODUCER, 0u) == SVMS_RESULT_OK;
+    if (l.submitted != loud.size() || l.accepted != loud.size()) {
+        std::printf("FAIL: all-loud batch submitted %llu accepted %llu of %zu\n",
+                    (unsigned long long)l.submitted, (unsigned long long)l.accepted,
+                    loud.size());
+        return false;
+    }
+    if (!off) {
+        std::puts("FAIL: restoring coalescing and the fast producer was refused");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -135,7 +216,7 @@ int main(int argc, char** argv) {
         std::puts("FAIL: the session did not start on the test output");
         return 1;
     }
-    const bool ok = CoalescingReachesEveryShard();
+    const bool ok = CoalescingReachesEveryShard() && BatchesReachEveryShard();
     g_api.destroy_session(g_session);
     FreeLibrary(dll);
     if (!ok) return 1;

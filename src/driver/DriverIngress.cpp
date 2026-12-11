@@ -398,6 +398,31 @@ static inline void BumpStat(Counter& counter, bool owner) {
     }
 }
 
+// The ingress lane of an event: note-ons by velocity, everything else State.
+static inline EventLane LaneFor(bool noteOn, uint8_t velocity,
+                                uint32_t loudVelocity) noexcept {
+    if (!noteOn) return EventLane::State;
+    if (velocity >= loudVelocity) return EventLane::Loud;
+    if (velocity >= 64) return EventLane::UpperMedium;
+    if (velocity >= 32) return EventLane::Medium;
+    return EventLane::Quiet;
+}
+
+// The tail of PrepareShortEvent, shared with the batch note shortcut: a note-on
+// below the cutoff is shed in priority mode; everything but a quiet note-on
+// waits for ring space.
+struct IntakeDecision { bool shed; bool lossless; };
+static inline IntakeDecision DecideIntake(bool noteOn, uint8_t velocity,
+                                          uint32_t cutoff,
+                                          uint32_t loudVelocity,
+                                          EventOverflowMode mode) noexcept {
+    // Bitwise on bools: the same answers without a branch per note.
+    return {static_cast<bool>(noteOn & (velocity < cutoff) &
+                              (mode == EventOverflowMode::PriorityVelocity)),
+            static_cast<bool>(!noteOn | (velocity >= loudVelocity) |
+                              (mode == EventOverflowMode::LosslessBackpressure))};
+}
+
 // Everything between sequence assignment and the ring push: termination
 // fences, same-key coalescing, lane choice and the velocity shed.  Returns
 // false when the event is consumed here (coalesced or shed).  Shared by the
@@ -483,13 +508,7 @@ bool Driver::PrepareShortEvent(uint32_t msg, uint64_t qpcTimestamp,
         noteOnCollapse_.ResetAll();
     }
 
-    lane = EventLane::State;
-    if (noteOn) {
-        if (velocity >= highPriorityVelocity_) lane = EventLane::Loud;
-        else if (velocity >= 64) lane = EventLane::UpperMedium;
-        else if (velocity >= 32) lane = EventLane::Medium;
-        else lane = EventLane::Quiet;
-    }
+    lane = LaneFor(noteOn, velocity, highPriorityVelocity_);
 
     // Queue pressure changes much more slowly than MIDI arrives. Sampling it
     // once per 256 global events removes twelve shared atomic loads from the
@@ -501,18 +520,16 @@ bool Driver::PrepareShortEvent(uint32_t msg, uint64_t qpcTimestamp,
         cutoff = RefreshVelocityCutoff(lane);
     }
 
-    const EventOverflowMode overflowMode =
-        overflowMode_.load(std::memory_order_relaxed);
-    if (noteOn && velocity < cutoff &&
-        overflowMode == EventOverflowMode::PriorityVelocity) {
+    const IntakeDecision decision = DecideIntake(
+        noteOn, velocity, cutoff, highPriorityVelocity_,
+        overflowMode_.load(std::memory_order_relaxed));
+    if (decision.shed) {
         BumpStat(shedAtomic_, fastOwner);
         BumpStat(shedByVelocityAtomic_[velocity], fastOwner);
         BumpStat(notAcceptedAtomic_, fastOwner);
         return false;
     }
-
-    lossless = !noteOn || velocity >= highPriorityVelocity_ ||
-                          overflowMode == EventOverflowMode::LosslessBackpressure;
+    lossless = decision.lossless;
     return true;
 }
 
@@ -641,32 +658,39 @@ bool Driver::SubmitShardedBatch(
     uint64_t cancellationToken) {
     constexpr uint32_t kChunk = 4096u;
     constexpr uint32_t kMaxCores = 32u;
+    // A core gets at most every event of a chunk, so each buffer holds one
+    // chunk and is filled by index (push_back cost a call per event).
     static thread_local std::vector<SVMS_ShortEvent> perCore[kMaxCores];
     const uint32_t cores = (std::min)(shardCount_, kMaxCores);
+    uint32_t counts[kMaxCores];
+    SVMS_ShortEvent* buffers[kMaxCores];
+    for (uint32_t core = 0u; core < cores; ++core) {
+        if (perCore[core].size() < kChunk) perCore[core].resize(kChunk);
+        buffers[core] = perCore[core].data();
+    }
     for (uint32_t base = 0u; base < eventCount; base += kChunk) {
         const uint32_t count = (std::min)(kChunk, eventCount - base);
-        for (uint32_t core = 0u; core < cores; ++core) perCore[core].clear();
+        for (uint32_t core = 0u; core < cores; ++core) counts[core] = 0u;
         for (uint32_t i = 0u; i < count; ++i) {
             const SVMS_ShortEvent& event = events[base + i];
             const uint32_t msg = event.packed_message;
             const uint8_t status = static_cast<uint8_t>(msg & 0xffu);
             const uint8_t type = status & 0xf0u;
-            if (!IsInternalEngineMessage(msg) &&
-                (type == 0x80u || type == 0x90u)) {
-                perCore[ShardFor(status & 0x0fu,
-                                 static_cast<uint8_t>((msg >> 8u) & 0x7fu))]
-                    .push_back(event);
+            if ((type == 0x80u || type == 0x90u) &&
+                !IsInternalEngineMessage(msg)) {
+                const uint32_t core = ShardFor(
+                    status & 0x0fu, static_cast<uint8_t>((msg >> 8u) & 0x7fu));
+                buffers[core][counts[core]++] = event;
             } else {
                 for (uint32_t core = 0u; core < cores; ++core)
-                    perCore[core].push_back(event);
+                    buffers[core][counts[core]++] = event;
             }
         }
         for (uint32_t core = 0u; core < cores; ++core) {
-            if (perCore[core].empty()) continue;
+            if (counts[core] == 0u) continue;
             Driver* target = core == 0u ? this : shards_[core - 1u];
             if (!target->SubmitShortBatchCore(
-                    perCore[core].data(),
-                    static_cast<uint32_t>(perCore[core].size()),
+                    buffers[core], counts[core],
                     immediateQpc, externalCancellation, cancellationToken))
                 return false;
         }
@@ -699,6 +723,17 @@ bool Driver::SubmitMixedBatchFast(
             return false;
         }
         uint32_t prepCount = 0u;
+        // This thread is the only writer of fastSubmitted_: count locally and
+        // publish once per chunk.
+        uint64_t submitted = fastSubmitted_.load(std::memory_order_relaxed);
+        // Read once per chunk: with note-on coalescing off, a plain note-on or
+        // note-off has no fence, no coalescing state and no velocity change in
+        // PrepareShortEvent, so only its shed and lossless decisions remain.
+        // The shortcut below makes those two inline, without the call.
+        const bool plainNotes = !noteOnCollapse_.Enabled();
+        const EventOverflowMode overflowMode =
+            overflowMode_.load(std::memory_order_relaxed);
+        const uint32_t loudVelocity = highPriorityVelocity_;
         for (; cursor < eventCount && prepCount < kChunk; ++cursor) {
             const SVMS_ShortEvent& source = events[cursor];
             TimestampedMidiEvent evt{};
@@ -712,11 +747,33 @@ bool Driver::SubmitMixedBatchFast(
                                   std::memory_order_relaxed);
             }
             evt.sequence = static_cast<uint32_t>(fastSequenceNext_++);
-            const uint64_t cadenceCounter =
-                fastSubmitted_.load(std::memory_order_relaxed) + 1u;
-            fastSubmitted_.store(cadenceCounter, std::memory_order_relaxed);
+            const uint64_t cadenceCounter = ++submitted;
             evt.qpcTimestamp = source.timestamp_qpc != 0u
                 ? source.timestamp_qpc : immediateQpc;
+            const uint32_t msg = source.packed_message;
+            if (plainNotes && IsPlainNoteMessage(msg)) {
+                const uint8_t noteVelocity =
+                    static_cast<uint8_t>((msg >> 16u) & 0x7fu);
+                const bool noteOn = (msg & 0x10u) != 0u && noteVelocity != 0u;
+                uint32_t cutoff = currentVelocityCutoffAtomic_.load(
+                    std::memory_order_relaxed);
+                if ((cadenceCounter & 0xffu) == 0u)
+                    cutoff = RefreshVelocityCutoff(
+                        LaneFor(noteOn, noteVelocity, loudVelocity));
+                const IntakeDecision decision = DecideIntake(
+                    noteOn, noteVelocity, cutoff, loudVelocity, overflowMode);
+                if (decision.shed) {
+                    BumpStat(shedAtomic_, true);
+                    BumpStat(shedByVelocityAtomic_[noteVelocity], true);
+                    BumpStat(notAcceptedAtomic_, true);
+                    continue;
+                }
+                prepared[prepCount] = evt;
+                lossless[prepCount] = decision.lossless ? 1u : 0u;
+                velocities[prepCount] = noteVelocity;
+                ++prepCount;
+                continue;
+            }
             EventLane lane;
             bool isLossless;
             uint8_t velocity;
@@ -729,6 +786,7 @@ bool Driver::SubmitMixedBatchFast(
             velocities[prepCount] = velocity;
             ++prepCount;
         }
+        fastSubmitted_.store(submitted, std::memory_order_relaxed);
         if (prepCount == 0u) continue;
         if (!midiIngress_.TryPushFastBatch(prepared, prepCount)) {
             for (uint32_t i = 0u; i < prepCount; ++i) {

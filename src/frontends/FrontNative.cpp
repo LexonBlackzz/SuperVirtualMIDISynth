@@ -134,9 +134,10 @@ static SVMS_Result SVMS_CALL NativeSendShortBatch(
     if (!cancellation) return SVMS_RESULT_NOT_INITIALIZED;
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!events && eventCount != 0u) return SVMS_RESULT_INVALID_ARGUMENT;
-    for (uint32_t i = 0u; i < eventCount; ++i) {
-        if (events[i].reserved != 0u) return SVMS_RESULT_INVALID_ARGUMENT;
-    }
+    // OR-accumulated without an early exit, so the check vectorizes.
+    uint32_t reservedBits = 0u;
+    for (uint32_t i = 0u; i < eventCount; ++i) reservedBits |= events[i].reserved;
+    if (reservedBits != 0u) return SVMS_RESULT_INVALID_ARGUMENT;
     // A batch is one submission boundary. Timestamp its immediate records
     // once, just like NativeSendTimedShortBatch, rather than crossing into
     // QueryPerformanceCounter for every packed MIDI message. Explicit QPC

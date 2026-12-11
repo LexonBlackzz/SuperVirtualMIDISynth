@@ -969,3 +969,21 @@ void TestXGSystemExclusiveTranslation() {
               scheduled.data1 == 52u && scheduled.targetFrame == 91,
           "internal XG tuning commands retain exact output-frame placement");
 }
+
+// The batch intake's note shortcut: every status byte under every top byte the
+// engine gives meaning to (none, the re-excite tag, each internal tag).
+void TestPlainNoteMessage() {
+    const uint32_t tops[] = {0x00u, 0x01u, 0xFBu, 0xFCu, 0xFDu, 0xFEu, 0xFFu};
+    for (uint32_t top : tops) {
+        for (uint32_t status = 0u; status < 256u; ++status) {
+            for (uint32_t data : {0x0000u, 0x7f3cu, 0x0001u}) {
+                const uint32_t msg = (top << 24u) | (data << 8u) | status;
+                const uint32_t type = status & 0xf0u;
+                const bool expected = top == 0u && !svms::IsInternalEngineMessage(msg) &&
+                                      (type == 0x80u || type == 0x90u);
+                Check(svms::IsPlainNoteMessage(msg) == expected, "plain note classification");
+            }
+        }
+    }
+    Check(!svms::IsPlainNoteMessage(svms::kInternalResetMessage), "reset is not a plain note");
+}

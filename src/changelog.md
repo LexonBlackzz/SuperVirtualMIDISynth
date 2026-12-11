@@ -10,6 +10,18 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-11 perf(v3): batch intake takes plain note events without the general prepare call.
+  On a DYHTM storm the player's send thread spent most of its time inside SVMS intake,
+  and the lag built up from that alone. With note-on coalescing off, a note-on or
+  note-off has no fence, no coalescing state and no velocity change, so the batch path
+  now makes its shed and lossless decisions inline (one helper shared with the general
+  path) instead of calling the general prepare for it; the unpredictable note-on/off and
+  velocity-lane branches went with the call. The shard split looks up each key's shard
+  in a table instead of dividing per event and fills fixed buffers instead of
+  push_back. Sending thread, cycles per message: 1 shard 35.5 -> 23, 4 shards 47 -> 31.
+  Live DYHTM 4:40-5:05 in Kimrashi (4 shards, render cap 85 %): 16.6 -> 14.9 ns per message
+  on the player's thread, max lag 7.2 -> 3.7 s. Routing and preparing in one pass was
+  slower (each event reached its core's state through memory), so the split stays.
 - 2026-12-07 perf(v3): SoundFont voices in attack or decay take the AVX2 transient kernel.
   Every SoundFont voice carries its release length from launch, and the transient-loop
   kernel refused any voice with that count set, so 98.5 % of whole-voice segments on

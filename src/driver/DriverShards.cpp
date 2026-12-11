@@ -5,13 +5,6 @@
 
 namespace svms {
 
-uint32_t Driver::ShardFor(uint8_t channel, uint8_t note) const noexcept {
-    // Multiplicative hash: a plain modulo of (channel,key) sent the whole
-    // synthetic stream to one shard in the bench.
-    const uint32_t key = static_cast<uint32_t>(channel) * 128u + note;
-    return ((key * 2654435761u) >> 16u) % shardCount_;
-}
-
 // Public entry. On a sharded master, note events go to the shard that owns
 // their (channel,key); everything else (controllers, program, bend, SysEx,
 // reset, internal messages) is delivered to every core in the same order.
@@ -43,6 +36,11 @@ bool Driver::SubmitShortMsgAtQpcCancellable(
 }
 
 bool Driver::CreateShards() {
+    // Multiplicative hash: a plain modulo of (channel,key) sent the whole
+    // synthetic stream to one shard in the bench.
+    for (uint32_t key = 0u; key < 16u * 128u; ++key)
+        shardOfKey_[key] = static_cast<uint8_t>(
+            ((key * 2654435761u) >> 16u) % shardCount_);
     for (uint32_t index = 1u; index < shardCount_; ++index) {
         Driver* core = new (std::nothrow) Driver();
         if (!core) return false;

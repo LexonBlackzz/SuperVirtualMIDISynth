@@ -155,6 +155,7 @@ int main() {
     TestBulkAdmission();
     TestRenderCap();
     TestSampledStealList();
+    TestPlainNoteMessage();
     TestTransientKernelTakesCountedRelease();
     TestStepBreakKernels();
     TestBendFusionIdentity();

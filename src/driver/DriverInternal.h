@@ -1225,7 +1225,12 @@ private:
     float* shardOutput_ = nullptr;      // interleaved raw mix of this shard
     uint32_t shardFrames_ = 0u;
     uint32_t shardSyncedSeq_ = 0u;      // master mailbox seq last pushed here
-    uint32_t ShardFor(uint8_t channel, uint8_t note) const noexcept;
+    uint32_t ShardFor(uint8_t channel, uint8_t note) const noexcept {
+        return shardOfKey_[(channel & 0x0fu) * 128u + (note & 0x7fu)];
+    }
+    // The shard of every (channel, key), filled by CreateShards: the hash
+    // with its modulo, looked up instead of divided per event.
+    uint8_t shardOfKey_[16u * 128u] = {};
     bool CreateShards();
     void StopShards();
     void KickShards(uint32_t numFrames);
