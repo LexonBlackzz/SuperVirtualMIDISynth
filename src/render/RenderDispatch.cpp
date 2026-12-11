@@ -1,5 +1,7 @@
 #include "render/RenderKernels.h"
 
+#include <cstdlib>
+
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
@@ -75,7 +77,16 @@ const RenderKernelSet* SelectRenderKernelSet(RenderBackend backend) {
         case RenderBackend::Scalar: return &GetScalarRenderKernelSet();
         case RenderBackend::SSE2: return &GetSSE2RenderKernelSet();
 #if !defined(SVMS_XP_COMPAT)
-        case RenderBackend::AVX2: return &GetAVX2RenderKernelSet();
+        case RenderBackend::AVX2: {
+            // Test switch: SVMS_TEST_AVX2_AS_SSE2=1 hands out the SSE2 set
+            // (the same kernels built from SSE2), so every AVX2 differential
+            // also checks the SSE2 build of the kernels.
+            static const bool sse2Instead = [] {
+                const char* value = std::getenv("SVMS_TEST_AVX2_AS_SSE2");
+                return value != nullptr && value[0] == '1';
+            }();
+            return sse2Instead ? &GetSSE2RenderKernelSet() : &GetAVX2RenderKernelSet();
+        }
 #endif
         default: return nullptr;
     }

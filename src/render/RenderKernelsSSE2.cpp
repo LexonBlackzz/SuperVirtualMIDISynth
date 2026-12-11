@@ -1,4 +1,43 @@
+// SSE2 render kernels.
+//
+// CPUs without AVX2 run the AVX2 kernel file itself, built a second time from
+// SSE2 intrinsics (Avx2OnSse2.h): each 8-lane operation becomes two 4-lane
+// ones, so these kernels produce what the AVX2 kernels produce. The XP build
+// keeps the older SSE2 set below, which renders on the scalar path.
+
 #include "render/RenderKernels.h"
+
+#if !defined(SVMS_XP_COMPAT)
+
+#include "render/Envelope.h"
+#include "render/VoiceFilter.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <immintrin.h>
+#include <vector>
+
+#include "render/Avx2OnSse2.h"
+#define SVMS_AVX2_ON_SSE2 1
+#include "render/RenderKernelsAVX2.cpp"
+
+namespace svms {
+
+const RenderKernelSet& GetSSE2RenderKernelSet() {
+    static const RenderKernelSet set = [] {
+        RenderKernelSet result = sse2wide::GetAVX2RenderKernelSet();
+        result.backend = RenderBackend::SSE2;
+        result.name = "sse2";
+        return result;
+    }();
+    return set;
+}
+
+} // namespace svms
+
+#else
 
 #include <algorithm>
 #include <cmath>
@@ -134,3 +173,5 @@ const RenderKernelSet& GetSSE2RenderKernelSet() {
 }
 
 } // namespace svms
+
+#endif

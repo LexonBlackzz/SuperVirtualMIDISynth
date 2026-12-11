@@ -373,7 +373,7 @@ inline void RenderScalar::BuildWholeVoiceMixCurves(uint32_t numFrames) {
     }
     wvMixOpStart_[kChannelCount + 1] = 0u;
     const uint32_t total = wvChanOpStart_[kChannelCount];
-    if (!bendFusion_ || kernelSet_->backend != RenderBackend::AVX2 ||
+    if (!bendFusion_ || !kernelSet_->avx2Kernels ||
         total == 0u || wvChanOps_ == nullptr || numFrames == 0u)
         return;
     wvNextNonMix_.resize(total);
@@ -657,7 +657,7 @@ inline void RenderScalar::RenderWholeVoiceRow(
             };
             const uint32_t firstOp = relevant(opIdx);
             if (bendFusion_ && !lfoActive &&
-                kernelSet_->backend == RenderBackend::AVX2 &&
+                kernelSet_->avx2Kernels &&
                 firstOp < opEnd && wvChanOps_[firstOp].kind == 0u &&
                 wvChanOps_[firstOp].frame > cursor &&
                 !(!wvScalarVibrato_ && !wvScalarNoVibrato_ &&
@@ -993,7 +993,7 @@ inline void RenderScalar::WholeVoiceJobThunk(uint32_t jobIndex,
         v.rot == nullptr && !renderer->wvScalarVibrato_ &&
         ctx->sampleData != nullptr && frameCount >= 8u &&
         frameCount <= kLeanMaxFrames &&
-        renderer->kernelSet_->backend == RenderBackend::AVX2;
+        renderer->kernelSet_->avx2Kernels;
     uint32_t* quiet = renderer->wvJobQuiet_ +
         static_cast<size_t>(jobIndex) * renderer->scratchCapacity_;
     uint8_t* quietClass = renderer->wvJobQuietClass_ +

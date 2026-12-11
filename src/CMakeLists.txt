@@ -1545,6 +1545,9 @@ if(SVMS_BUILD_TESTS)
     target_link_libraries(svms_v3_tests PRIVATE shell32)
     target_include_directories(svms_v3_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
     add_test(NAME svms_v3_correctness COMMAND svms_v3_tests)
+    # The same suite with the SSE2 build of the AVX2 kernels standing in for AVX2.
+    add_test(NAME svms_v3_correctness_sse2 COMMAND svms_v3_tests)
+    set_tests_properties(svms_v3_correctness_sse2 PROPERTIES ENVIRONMENT "SVMS_TEST_AVX2_AS_SSE2=1")
 
     add_executable(svms_v3_voice_growth_tests
         tests/VoiceGrowthRegression.cpp

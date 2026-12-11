@@ -373,9 +373,9 @@ inline void RenderScalar::RenderBlockStretch(
         // loop's exact LFO windows: every event frame and every 64 frames
         // inside a gap is a window boundary (kVibratoUpdateFrames).
         wvScalarNoVibrato_ = !vibratoActive &&
-            kernelSet_->backend != RenderBackend::AVX2;
+            !kernelSet_->avx2Kernels;
         wvScalarVibrato_ = vibratoActive &&
-            kernelSet_->backend != RenderBackend::AVX2;
+            !kernelSet_->avx2Kernels;
         if (wvScalarVibrato_) {
             wvLfoBounds_.clear();
             uint32_t windowCursor = 0u;

@@ -167,6 +167,10 @@ struct RenderKernelSet {
     const char* name;
     StealTailSpanFn stealTailSpan;
     QuietVoicesFn quietVoices;
+    // The AVX2 kernel code, natively or built from SSE2 (RenderKernelsSSE2.cpp):
+    // the renderer gives these sets the vibrato windows, bend fusion and the
+    // lean path it gives AVX2.
+    bool avx2Kernels;
 };
 
 const RenderKernelSet& GetScalarRenderKernelSet();

@@ -44,6 +44,9 @@
 #endif
 
 namespace svms {
+#if defined(SVMS_AVX2_ON_SSE2)
+namespace sse2wide {  // RenderKernelsSSE2.cpp builds this file again from SSE2
+#endif
 namespace {
 // Opt-in (quality.fast_chunk_math): sustained, transient and release-loop
 // 8-frame chunks take their gain ladder and phase advance in closed form
@@ -411,6 +414,44 @@ inline void FxAdd8(__m256i& idx, __m256i& frac, __m256i stepIdx,
 // beyond the last validated frame; every store is therefore allocated
 // with eight zero elements of trailing padding.
 // ════════════════════════════════════════════════════════════════════════
+#if defined(SVMS_AVX2_ON_SSE2)
+// Built from SSE2 there are no gathers or byte shuffles to win with: the eight
+// indices are read out and the samples loaded one by one. Same values and
+// scale as the AVX2 helpers below, so the kernels' results do not change.
+inline __m256 Int16Lanes8(const int16_t* data, const int32_t* idx, int offset) {
+    alignas(16) float r[8];
+    for (int k = 0; k < 8; ++k)
+        r[k] = static_cast<float>(data[idx[k] + offset]) * (1.0f / 32768.0f);
+    return _mm256_load_ps(r);
+}
+
+inline __m256 GatherSampleAVX2(const int16_t* data, __m256i elem) {
+    alignas(16) int32_t idx[8];
+    ::svms::avx2emu::Store8(elem, idx);
+    return Int16Lanes8(data, idx, 0);
+}
+
+inline void GatherSamplePairAVX2(const int16_t* data, __m256i elem,
+                                 __m256& first, __m256& second) {
+    alignas(16) int32_t idx[8];
+    ::svms::avx2emu::Store8(elem, idx);
+    first = Int16Lanes8(data, idx, 0);
+    second = Int16Lanes8(data, idx, 1);
+}
+
+inline void GatherSamplePairSeqAtAVX2(const int16_t* data, uint32_t,
+                                      __m256i bases, uint32_t, uint32_t,
+                                      __m256& first, __m256& second) {
+    GatherSamplePairAVX2(data, bases, first, second);
+}
+
+inline void GatherSamplePairSeqAVX2(const int16_t* data, uint32_t,
+                                    __m256i bases, __m256& first,
+                                    __m256& second) {
+    GatherSamplePairAVX2(data, bases, first, second);
+}
+
+#else
 inline __m256 GatherSampleAVX2(const int16_t* data, __m256i elem) {
     const __m256i one = _mm256_set1_epi32(1);
     const __m256i word = _mm256_srai_epi32(elem, 1);
@@ -527,6 +568,8 @@ inline void GatherSamplePairSeqAVX2(const int16_t* data, uint32_t readable,
     const uint32_t hi = static_cast<uint32_t>(_mm256_extract_epi32(bases, 7));
     GatherSamplePairSeqAtAVX2(data, readable, bases, lo, hi, first, second);
 }
+
+#endif  // SVMS_AVX2_ON_SSE2
 
 // ════════════════════════════════════════════════════════════════════════
 // 3. Steal tails
@@ -3753,9 +3796,13 @@ const RenderKernelSet& GetAVX2RenderKernelSet() {
         result.stealTailSpan = RenderStealTailSpanAVX2;
         result.quietVoices = RenderQuietVoicesAVX2;
         result.name = "avx2";
+        result.avx2Kernels = true;
         return result;
     }();
     return set;
 }
 
+#if defined(SVMS_AVX2_ON_SSE2)
+} // namespace sse2wide
+#endif
 } // namespace svms

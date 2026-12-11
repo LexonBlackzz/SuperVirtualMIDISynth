@@ -10,6 +10,14 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-12 perf(v3): CPUs without AVX2 run the AVX2 kernels built from SSE2.
+  The SSE2 backend rendered release and attack/decay voices one at a time. `RenderKernelsSSE2.cpp` now
+  compiles `RenderKernelsAVX2.cpp` a second time over `Avx2OnSse2.h`, which builds each 256-bit
+  intrinsic from two SSE2 halves (the sample fetch reads its eight indices directly instead). @1024
+  voices, 2 threads, cycles per voice-sample: release 6.4 -> 2.7, envelope 6.7 -> 3.0, sustained
+  2.5 -> 2.4. SSE2 output now matches the AVX2 kernels instead of the scalar path (within the same
+  2e-5 tolerance); the scalar backend is unchanged. `svms_v3_correctness_sse2` runs the correctness
+  suite with the SSE2 set standing in for AVX2. The XP build keeps the old SSE2 set.
 - 2026-12-12 feat(v3): the VST3 offers 128-, 256- and 512-voice pools.
   For slow two-core machines, where 1024 voices was the smallest choice.
 - 2026-12-12 feat(v3): the VST3 offers 524288- and 1048576-voice pools.
