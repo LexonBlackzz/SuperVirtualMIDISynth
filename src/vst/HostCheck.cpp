@@ -83,7 +83,8 @@ juce::AudioProcessorParameter* FindParameter(juce::AudioPluginInstance& plugin, 
 // Creates an instance with the given settings, waits until its SoundFont
 // sounds, then lets the probe note die out.
 std::unique_ptr<juce::AudioPluginInstance> Load(juce::VST3PluginFormat& format, const juce::PluginDescription& type,
-                                                const juce::String& soundFont, bool limiter, const char* name) {
+                                                const juce::String& soundFont, bool limiter, const char* name,
+                                                uint32_t gpu = 0) {
     juce::String error;
     auto plugin = format.createInstanceFromDescription(type, 48000.0, 512, error);
     if (!plugin) {
@@ -95,6 +96,7 @@ std::unique_ptr<juce::AudioPluginInstance> Load(juce::VST3PluginFormat& format, 
     state.setAttribute("voices", 4096);
     state.setAttribute("threads", 2);
     state.setAttribute("limiter", limiter ? 1 : 0);
+    state.setAttribute("gpu", int(gpu));
     juce::MemoryBlock component;
     juce::AudioProcessor::copyXmlToBinary(state, component);
     // The JUCE VST3 host wraps the plugin's own state block like this.
@@ -294,6 +296,8 @@ int main(int argc, char** argv) {
         plugin->releaseResources();
     }
     ok = SlicedCallsMatch(format, *types[0], juce::String::fromUTF8(argv[2])) && ok;
+    // The GPU setting must still play (a machine without a usable GPU stays on the CPU).
+    ok = Load(format, *types[0], juce::String::fromUTF8(argv[2]), true, "gpu auto", 1u) != nullptr && ok;
     std::printf(ok ? "PASS\n" : "FAIL\n");
     return ok ? 0 : 1;
 }

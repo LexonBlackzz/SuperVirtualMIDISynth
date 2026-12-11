@@ -45,6 +45,11 @@ constexpr std::array<ControlInfo, kControlCount> kControls{{
 
 constexpr std::array<uint32_t, 5> kVoiceChoices{1024u, 4096u, 16384u, 65536u, 262144u};
 constexpr std::array<uint32_t, 5> kThreadChoices{1u, 2u, 4u, 8u, 0u};  // 0 = engine picks
+// GPU render stage (the engine's gpu_api values). It only pays off with tens of
+// thousands of voices; below that the round trip costs more than it saves.
+constexpr std::array<uint32_t, 6> kGpuChoices{0u, 1u, 3u, 5u, 4u, 2u};
+constexpr std::array<const char*, 6> kGpuNames{"CPU only", "GPU: auto", "GPU: Vulkan", "GPU: CUDA",
+                                               "GPU: Direct3D 11", "GPU: OpenGL"};
 
 juce::String ParamId(int channel, int control) {
     return "ch" + juce::String(channel + 1) + "_" + kControls[size_t(control)].id;
@@ -161,6 +166,7 @@ public:
             config.sample_rate = uint32_t(wanted.sampleRate + 0.5);
             config.max_voices = wanted.voices;
             config.render_threads = wanted.threads;
+            config.gpu_api = wanted.gpu;
             config.max_block_frames = uint32_t(kBlockFrames);
             config.render_backend = SVMS_RENDER_BACKEND_AUTO;
             config.limiter_enabled = wanted.limiter ? 1u : 0u;
@@ -279,15 +285,17 @@ public:
     uint32_t Voices() { std::lock_guard<std::mutex> g(settingsLock_); return wanted_.voices; }
     uint32_t Threads() { std::lock_guard<std::mutex> g(settingsLock_); return wanted_.threads; }
     bool Limiter() { std::lock_guard<std::mutex> g(settingsLock_); return wanted_.limiter; }
+    uint32_t Gpu() { std::lock_guard<std::mutex> g(settingsLock_); return wanted_.gpu; }
 
     // An empty SoundFont means "the one set in the SVMS configurator".
-    void SetSettings(const juce::String& soundFont, uint32_t voices, uint32_t threads, bool limiter) {
+    void SetSettings(const juce::String& soundFont, uint32_t voices, uint32_t threads, bool limiter, uint32_t gpu) {
         {
             std::lock_guard<std::mutex> guard(settingsLock_);
             wanted_.soundFont = soundFont;
             wanted_.voices = voices;
             wanted_.threads = threads;
             wanted_.limiter = limiter;
+            wanted_.gpu = gpu;
         }
         loader_.notify();
     }
@@ -340,6 +348,7 @@ public:
             state.setProperty("voices", int(wanted_.voices), nullptr);
             state.setProperty("threads", int(wanted_.threads), nullptr);
             state.setProperty("limiter", wanted_.limiter, nullptr);
+            state.setProperty("gpu", int(wanted_.gpu), nullptr);
             state.setProperty("bend_all", bendAll_.load(), nullptr);
         }
         if (auto xml = state.createXml()) copyXmlToBinary(*xml, dest);
@@ -354,7 +363,8 @@ public:
         SetSettings(state.getProperty("soundfont", "").toString(),
                     uint32_t(int(state.getProperty("voices", 4096))),
                     uint32_t(int(state.getProperty("threads", 2))),
-                    bool(state.getProperty("limiter", true)));
+                    bool(state.getProperty("limiter", true)),
+                    uint32_t(int(state.getProperty("gpu", 0))));
     }
 
     // ── Boilerplate ─────────────────────────────────────────────────────
@@ -500,6 +510,7 @@ private:
         uint32_t voices = 4096u;
         uint32_t threads = 2u;
         bool limiter = true;
+        uint32_t gpu = 0u;   // off
         double sampleRate = 0.0;
         bool operator==(const Settings&) const = default;
     };
@@ -528,8 +539,12 @@ public:
                                                : juce::String("Auto threads"), int(i) + 1);
         SelectChoice(voices_, kVoiceChoices, processor.Voices());
         SelectChoice(threads_, kThreadChoices, processor.Threads());
+        for (size_t i = 0; i < kGpuChoices.size(); ++i) gpu_.addItem(kGpuNames[i], int(i) + 1);
+        SelectChoice(gpu_, kGpuChoices, processor.Gpu());
+        gpu_.setTooltip("Worth it with tens of thousands of voices; a GPU that cannot start leaves it on the CPU.");
         limiter_.setToggleState(processor.Limiter(), juce::dontSendNotification);
-        voices_.onChange = threads_.onChange = limiter_.onClick = [this] { Apply(processor_.SoundFont()); };
+        voices_.onChange = threads_.onChange = gpu_.onChange = limiter_.onClick = [this] { Apply(processor_.SoundFont()); };
+        addAndMakeVisible(gpu_);
         addAndMakeVisible(voices_);
         addAndMakeVisible(threads_);
         addAndMakeVisible(limiter_);
@@ -548,7 +563,7 @@ public:
         controls_.setFont(juce::FontOptions(13.0f));
         addAndMakeVisible(controls_);
 
-        setSize(520, 226);
+        setSize(520, 256);
         timerCallback();
         startTimerHz(4);
     }
@@ -565,10 +580,11 @@ public:
         voices_.setBounds(174, 46, 130, 28);
         threads_.setBounds(312, 46, 110, 28);
         limiter_.setBounds(430, 46, 80, 28);
-        status_.setBounds(14, 82, getWidth() - 28, 24);
-        bendAll_.setBounds(10, 106, 440, 24);
-        controls_.setBounds(14, 136, getWidth() - 28, 22);
-        hint_.setBounds(14, 164, getWidth() - 28, 44);
+        gpu_.setBounds(14, 82, 150, 26);
+        status_.setBounds(14, 112, getWidth() - 28, 24);
+        bendAll_.setBounds(10, 136, 440, 24);
+        controls_.setBounds(14, 166, getWidth() - 28, 22);
+        hint_.setBounds(14, 194, getWidth() - 28, 44);
     }
 
 private:
@@ -593,7 +609,8 @@ private:
         processor_.SetSettings(soundFont,
                                kVoiceChoices[size_t(std::max(voices_.getSelectedId(), 1) - 1)],
                                kThreadChoices[size_t(std::max(threads_.getSelectedId(), 1) - 1)],
-                               limiter_.getToggleState());
+                               limiter_.getToggleState(),
+                               kGpuChoices[size_t(std::max(gpu_.getSelectedId(), 1) - 1)]);
         timerCallback();
     }
 
@@ -606,6 +623,8 @@ private:
     juce::TextButton load_{"Load SoundFont..."};
     juce::ComboBox voices_;
     juce::ComboBox threads_;
+    juce::ComboBox gpu_;
+    juce::TooltipWindow tooltips_{this};
     juce::ToggleButton limiter_{"Limiter"};
     juce::ToggleButton bendAll_{"Channel 1 pitch bend and all-notes-off reach all 16 channels"};
     juce::Label status_;

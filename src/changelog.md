@@ -10,6 +10,10 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-12 feat(v3): the VST3 can render on the GPU.
+  A new dropdown (CPU only by default) passes the engine's GPU render stage to the plugin's session:
+  auto, Vulkan, CUDA, Direct3D 11 or OpenGL. It is meant for pools of tens of thousands of voices;
+  a GPU that cannot start leaves the render on the CPU.
 - 2026-12-12 fix(v3): channel-1 bends in the VST3 skip channels that send their own.
   FL's MIDI Out sends its pitch knob on its own channel while colour-mapped notes spread over all 16;
   copying channel 1's bends everywhere overwrote a channel 3 MIDI Out's bends. A channel that has sent
