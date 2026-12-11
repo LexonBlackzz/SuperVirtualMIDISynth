@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-12 feat(v3): the VST3 offers 128-, 256- and 512-voice pools.
+  For slow two-core machines, where 1024 voices was the smallest choice.
 - 2026-12-12 feat(v3): the VST3 offers 524288- and 1048576-voice pools.
   One engine core holds at most 524288 voices, so a bigger pool runs on two cores that split the
   notes by channel and key. The offline session API now checks the pool against the cap times the
