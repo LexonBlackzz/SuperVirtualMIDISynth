@@ -54,6 +54,6 @@ endif()
 juce_add_console_app(svms_vst_check PRODUCT_NAME "svms_vst_check")
 target_sources(svms_vst_check PRIVATE HostCheck.cpp)
 target_compile_definitions(svms_vst_check PRIVATE
-    JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 NOMINMAX)
+    JUCE_PLUGINHOST_VST3=1 JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 NOMINMAX)
 target_link_libraries(svms_vst_check PRIVATE
     juce::juce_audio_processors juce::juce_recommended_config_flags)

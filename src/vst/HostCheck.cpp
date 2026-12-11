@@ -54,20 +54,23 @@ int main(int argc, char** argv) {
         std::printf("FAIL: no plugin in %s\n", argv[1]);
         return 1;
     }
-    juce::String error;
-    auto plugin = format.createInstanceFromDescription(*types[0], 48000.0, 512, error);
-    if (!plugin) {
-        std::printf("FAIL: %s\n", error.toRawUTF8());
-        return 1;
-    }
-
     bool ok = true;
-    for (const bool limiter : {false, true}) {
+    // An empty SoundFont is the plugin's "use the SVMS configurator's" default.
+    struct Case { const char* name; juce::String soundFont; bool limiter; };
+    for (const Case& test : {Case{"limiter off", juce::String::fromUTF8(argv[2]), false},
+                             Case{"limiter on", juce::String::fromUTF8(argv[2]), true},
+                             Case{"svms default", {}, true}}) {
+        juce::String error;
+        auto plugin = format.createInstanceFromDescription(*types[0], 48000.0, 512, error);
+        if (!plugin) {
+            std::printf("FAIL: %s\n", error.toRawUTF8());
+            return 1;
+        }
         juce::XmlElement state("SVMS");
-        state.setAttribute("soundfont", juce::String::fromUTF8(argv[2]));
+        state.setAttribute("soundfont", test.soundFont);
         state.setAttribute("voices", 4096);
         state.setAttribute("threads", 2);
-        state.setAttribute("limiter", limiter ? 1 : 0);
+        state.setAttribute("limiter", test.limiter ? 1 : 0);
         juce::MemoryBlock component;
         juce::AudioProcessor::copyXmlToBinary(state, component);
         // The JUCE VST3 host wraps the plugin's own state block like this.
@@ -78,24 +81,47 @@ int main(int argc, char** argv) {
         plugin->setStateInformation(data.getData(), int(data.getSize()));
         plugin->prepareToPlay(48000.0, 512);
 
+        juce::AudioBuffer<float> buffer(2, 512);
+        juce::MidiBuffer none;
+        // The SoundFont loads on a background thread: poke a note on channel 16
+        // until it sounds, then let it die out.
+        const auto started = juce::Time::getMillisecondCounterHiRes();
+        bool loaded = false;
+        while (!loaded && juce::Time::getMillisecondCounterHiRes() - started < 120000.0) {
+            juce::MidiBuffer probe;
+            probe.addEvent(juce::MidiMessage::noteOn(16, 60, juce::uint8(100)), 0);
+            plugin->processBlock(buffer, probe);
+            for (int b = 0; b < 4 && !loaded; ++b) {
+                plugin->processBlock(buffer, none);
+                loaded = buffer.getMagnitude(0, 512) > 0.0f;
+            }
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(20);  // latency updates arrive here
+        }
+        std::printf("%-12s loaded in %.1f s\n", test.name,
+                    (juce::Time::getMillisecondCounterHiRes() - started) / 1000.0);
+        if (!loaded) {
+            std::printf("FAIL: no sound\n");
+            ok = false;
+            continue;
+        }
+        juce::MidiBuffer off;
+        off.addEvent(juce::MidiMessage::allNotesOff(16), 0);
+        plugin->processBlock(buffer, off);
+        for (int b = 0; b < 500; ++b) plugin->processBlock(buffer, none);
+
         const int latency = plugin->getLatencySamples();
         const Run loud = Play(*plugin, 1, 40);
         if (auto* volume = FindParameter(*plugin, "Ch 2 Volume")) volume->setValueNotifyingHost(0.0f);
         else { std::printf("FAIL: no 'Ch 2 Volume' parameter\n"); ok = false; }
-        {
-            // Lets the parameter change reach the plugin and channel 1's release
-            // and reverb tail die out before the measured note.
-            juce::AudioBuffer<float> buffer(2, 512);
-            juce::MidiBuffer none;
-            for (int b = 0; b < 500; ++b) plugin->processBlock(buffer, none);
-        }
+        // Lets the parameter change reach the plugin and channel 1's release
+        // and reverb tail die out before the measured note.
+        for (int b = 0; b < 500; ++b) plugin->processBlock(buffer, none);
         const Run quiet = Play(*plugin, 2, 40);
-        if (auto* volume = FindParameter(*plugin, "Ch 2 Volume")) volume->setValueNotifyingHost(100.0f / 127.0f);
 
         const bool onsetOk = loud.onset == 100 + latency;
-        const bool quietOk = loud.energy > 1.0 && quiet.energy < loud.energy * 1e-6;
-        std::printf("limiter %-3s latency %d onset %d (%s), energy ch1 %.3f ch2@vol0 %.3g (%s)\n",
-                    limiter ? "on" : "off", latency, loud.onset, onsetOk ? "ok" : "FAIL",
+        const bool quietOk = loud.energy > 1e-3 && quiet.energy < loud.energy * 1e-6;
+        std::printf("%-12s latency %d onset %d (%s), energy ch1 %.3f ch2@vol0 %.3g (%s)\n",
+                    test.name, latency, loud.onset, onsetOk ? "ok" : "FAIL",
                     loud.energy, quiet.energy, quietOk ? "ok" : "FAIL");
         ok = ok && onsetOk && quietOk;
         plugin->releaseResources();

@@ -14,7 +14,9 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -52,6 +54,22 @@ uint32_t Pack(uint32_t status, uint32_t data1, uint32_t data2 = 0u) {
     return status | (data1 << 8u) | (data2 << 16u);
 }
 
+constexpr int kBlockFrames = 2048;  // longer host blocks render in chunks
+
+class Loader final : public juce::Thread {
+public:
+    explicit Loader(std::function<void()> work) : Thread("SVMS SoundFont loader"), work_(std::move(work)) {}
+    void run() override {
+        while (!threadShouldExit()) {
+            wait(-1);
+            if (!threadShouldExit()) work_();
+        }
+    }
+
+private:
+    std::function<void()> work_;
+};
+
 class Processor final : public juce::AudioProcessor {
 public:
     Processor()
@@ -63,22 +81,25 @@ public:
         events_.reserve(1u << 16u);
         ForgetSentControls();
         LoadEngine();
+        loader_.startThread();
     }
 
     ~Processor() override {
+        loader_.signalThreadShouldExit();
+        loader_.notify();
+        loader_.stopThread(60000);  // a large SoundFont may be mid-load
         const SVMS_Session old = session_.exchange(0u);
         if (old) api_.destroy_session(old);
     }
 
     // ── Engine session ──────────────────────────────────────────────────
 
-    void prepareToPlay(double sampleRate, int samplesPerBlock) override {
+    void prepareToPlay(double sampleRate, int) override {
         {
             std::lock_guard<std::mutex> guard(settingsLock_);
-            sampleRate_ = sampleRate;
-            maxBlock_ = std::max(samplesPerBlock, 256);
+            wanted_.sampleRate = sampleRate;
         }
-        Rebuild();
+        loader_.notify();
     }
 
     void releaseResources() override {}
@@ -88,46 +109,57 @@ public:
         resend_ = true;
     }
 
-    // Creates a session with the current settings, then swaps it in. The
-    // audio thread may still be inside the old one: the DLL serializes calls
-    // per session, and a render on a destroyed token returns without writing.
-    void Rebuild() {
-        std::lock_guard<std::mutex> guard(settingsLock_);
-        if (!apiReady_ || sampleRate_ <= 0.0) return;
+    // Loader thread: builds a session for the wanted settings when they
+    // differ from the live one, then swaps it in. Loading a big SoundFont
+    // takes seconds, so it never runs on the host's threads; the plugin is
+    // silent until the session is ready. The audio thread may still be inside
+    // the old session: the DLL serializes calls per session, and a render on a
+    // destroyed token returns without writing.
+    void LoadWanted() {
+        Settings wanted;
+        {
+            std::lock_guard<std::mutex> guard(settingsLock_);
+            wanted = wanted_;
+        }
+        if (!apiReady_ || wanted.sampleRate <= 0.0 || (built_ && wanted == *built_)) return;
+        built_ = wanted;
+
         SVMS_Session fresh = 0u;
-        if (soundFont_.isEmpty()) {
-            SetStatus("Load a SoundFont");
+        const bool fromConfig = wanted.soundFont.isEmpty();
+        const juce::String path = fromConfig ? ConfiguredSoundFont() : wanted.soundFont;
+        const juce::String name = juce::File(path).getFileName() + (fromConfig ? " (SVMS default)" : "");
+        if (path.isEmpty()) {
+            SetStatus("Load a SoundFont (none is set in the SVMS configurator)");
         } else {
+            SetStatus("Loading " + name + "...");
             SVMS_OfflineSessionConfig config{};
             config.struct_size = sizeof(config);
             config.struct_version = SVMS_STRUCT_VERSION_1;
             config.session_kind = SVMS_SESSION_OFFLINE_RENDER;
-            config.sample_rate = uint32_t(sampleRate_ + 0.5);
-            config.max_voices = voices_;
-            config.render_threads = threads_;
-            config.max_block_frames = uint32_t(maxBlock_);
+            config.sample_rate = uint32_t(wanted.sampleRate + 0.5);
+            config.max_voices = wanted.voices;
+            config.render_threads = wanted.threads;
+            config.max_block_frames = uint32_t(kBlockFrames);
             config.render_backend = SVMS_RENDER_BACKEND_AUTO;
-            config.limiter_enabled = limiter_ ? 1u : 0u;
+            config.limiter_enabled = wanted.limiter ? 1u : 0u;
             config.limiter_algorithm = SVMS_LIMITER_CLASSIC;
             config.master_volume = 1.0f;
             config.limiter_threshold = 0.95f;
             config.limiter_lookahead_ms = 3.0f;
             config.limiter_attack_ms = 0.5f;
             config.limiter_release_ms = 100.0f;
-            // The limiter delays the output by its lookahead; report it so the
-            // host's delay compensation keeps notes on the grid.
-            setLatencySamples(limiter_ ? juce::roundToInt(config.limiter_lookahead_ms * sampleRate_ / 1000.0) : 0);
-            const SVMS_Result result = api_.create_offline_session(
-                &config, soundFont_.toRawUTF8(), &fresh);
+            const SVMS_Result result = api_.create_offline_session(&config, path.toRawUTF8(), &fresh);
             if (result != SVMS_RESULT_OK) {
                 fresh = 0u;
-                SetStatus("Could not load " + juce::File(soundFont_).getFileName() +
-                          " (error " + juce::String(int(result)) + ")");
+                SetStatus("Could not load " + name + " (error " + juce::String(int(result)) + ")");
             } else {
-                SetStatus(juce::File(soundFont_).getFileName());
+                SetStatus(name);
+                // The limiter delays the output by its lookahead; report it so
+                // the host's delay compensation keeps notes on the grid.
+                setLatencySamples(wanted.limiter
+                    ? juce::roundToInt(config.limiter_lookahead_ms * wanted.sampleRate / 1000.0) : 0);
             }
         }
-        blockFrames_ = maxBlock_;
         const SVMS_Session old = session_.exchange(fresh);
         resend_ = true;
         if (old) api_.destroy_session(old);
@@ -162,10 +194,9 @@ public:
 
         float* left = buffer.getWritePointer(0);
         float* right = buffer.getWritePointer(1);
-        const int chunk = blockFrames_.load();
         size_t next = 0;
-        for (int start = 0; start < frames; start += chunk) {
-            const int count = std::min(chunk, frames - start);
+        for (int start = 0; start < frames; start += kBlockFrames) {
+            const int count = std::min(kBlockFrames, frames - start);
             const size_t first = next;
             while (next < events_.size() && events_[next].frame_offset < uint32_t(start + count))
                 events_[next++].frame_offset -= uint32_t(start);
@@ -176,20 +207,21 @@ public:
 
     // ── Settings shown in the editor ────────────────────────────────────
 
-    juce::String SoundFont() { std::lock_guard<std::mutex> g(settingsLock_); return soundFont_; }
-    uint32_t Voices() { std::lock_guard<std::mutex> g(settingsLock_); return voices_; }
-    uint32_t Threads() { std::lock_guard<std::mutex> g(settingsLock_); return threads_; }
-    bool Limiter() { std::lock_guard<std::mutex> g(settingsLock_); return limiter_; }
+    juce::String SoundFont() { std::lock_guard<std::mutex> g(settingsLock_); return wanted_.soundFont; }
+    uint32_t Voices() { std::lock_guard<std::mutex> g(settingsLock_); return wanted_.voices; }
+    uint32_t Threads() { std::lock_guard<std::mutex> g(settingsLock_); return wanted_.threads; }
+    bool Limiter() { std::lock_guard<std::mutex> g(settingsLock_); return wanted_.limiter; }
 
+    // An empty SoundFont means "the one set in the SVMS configurator".
     void SetSettings(const juce::String& soundFont, uint32_t voices, uint32_t threads, bool limiter) {
         {
             std::lock_guard<std::mutex> guard(settingsLock_);
-            soundFont_ = soundFont;
-            voices_ = voices;
-            threads_ = threads;
-            limiter_ = limiter;
+            wanted_.soundFont = soundFont;
+            wanted_.voices = voices;
+            wanted_.threads = threads;
+            wanted_.limiter = limiter;
         }
-        Rebuild();
+        loader_.notify();
     }
 
     juce::String Status() {
@@ -213,10 +245,10 @@ public:
         juce::ValueTree state = params_.copyState();
         {
             std::lock_guard<std::mutex> guard(settingsLock_);
-            state.setProperty("soundfont", soundFont_, nullptr);
-            state.setProperty("voices", int(voices_), nullptr);
-            state.setProperty("threads", int(threads_), nullptr);
-            state.setProperty("limiter", limiter_, nullptr);
+            state.setProperty("soundfont", wanted_.soundFont, nullptr);
+            state.setProperty("voices", int(wanted_.voices), nullptr);
+            state.setProperty("threads", int(wanted_.threads), nullptr);
+            state.setProperty("limiter", wanted_.limiter, nullptr);
         }
         if (auto xml = state.createXml()) copyXmlToBinary(*xml, dest);
     }
@@ -275,7 +307,18 @@ private:
             return;
         }
         apiReady_ = true;
-        SetStatus("Load a SoundFont");
+        SetStatus("Waiting for the host to start audio");
+    }
+
+    // synth.soundfont from the SVMS configurator's config.json, else the
+    // first entry of its SoundFont stack.
+    static juce::String ConfiguredSoundFont() {
+        const juce::File file = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                                    .getChildFile("SuperVirtualMIDISynth").getChildFile("config.json");
+        const juce::var synth = juce::JSON::parse(file)["synth"];
+        juce::String path = synth["soundfont"].toString();
+        if (path.isEmpty() && synth["soundfonts"].size() > 0) path = synth["soundfonts"][0].toString();
+        return juce::File::isAbsolutePath(path) && juce::File(path).existsAsFile() ? path : juce::String();
     }
 
     void SetStatus(const juce::String& text) {
@@ -327,18 +370,23 @@ private:
     SVMS_Interface api_{};
     bool apiReady_ = false;
     std::atomic<SVMS_Session> session_{0u};
-    std::atomic<int> blockFrames_{256};
 
+    struct Settings {
+        juce::String soundFont;
+        uint32_t voices = 4096u;
+        uint32_t threads = 2u;
+        bool limiter = true;
+        double sampleRate = 0.0;
+        bool operator==(const Settings&) const = default;
+    };
     std::mutex settingsLock_;
-    double sampleRate_ = 0.0;
-    int maxBlock_ = 256;
-    juce::String soundFont_;
-    uint32_t voices_ = 4096u;
-    uint32_t threads_ = 2u;
-    bool limiter_ = true;
+    Settings wanted_;
+    std::optional<Settings> built_;  // loader thread only
 
     juce::CriticalSection statusLock_;
     juce::String status_;
+
+    Loader loader_{[this] { LoadWanted(); }};
 };
 
 // ── Editor ──────────────────────────────────────────────────────────────
