@@ -54,7 +54,13 @@ uint32_t Pack(uint32_t status, uint32_t data1, uint32_t data2 = 0u) {
     return status | (data1 << 8u) | (data2 << 16u);
 }
 
-constexpr int kBlockFrames = 2048;  // longer host blocks render in chunks
+// The engine renders fixed blocks of one host buffer (clamped to this range)
+// and the plugin plays them one block late. FL Studio starts a new plugin
+// call at every note, so a dense song arrives as hundreds of calls a few
+// frames long; rendering each one would pay the engine's per-call cost for
+// every voice hundreds of times per buffer.
+constexpr int kMinQuantum = 128;
+constexpr int kBlockFrames = 2048;
 
 class Loader final : public juce::Thread {
 public:
@@ -94,12 +100,28 @@ public:
 
     // ── Engine session ──────────────────────────────────────────────────
 
-    void prepareToPlay(double sampleRate, int) override {
+    void prepareToPlay(double sampleRate, int maximumBlock) override {
+        quantum_ = std::clamp(maximumBlock, kMinQuantum, kBlockFrames);
+        // The ring holds what one call reads (a block back) plus what it renders.
+        size_t size = 1;
+        while (size < size_t(quantum_ + std::max(maximumBlock, 8192))) size <<= 1u;
+        ringLeft_.assign(size, 0.0f);
+        ringRight_.assign(size, 0.0f);
+        scratchLeft_.assign(size_t(kBlockFrames), 0.0f);
+        scratchRight_.assign(size_t(kBlockFrames), 0.0f);
+        resend_ = true;
         {
             std::lock_guard<std::mutex> guard(settingsLock_);
             wanted_.sampleRate = sampleRate;
+            ReportLatency(wanted_.limiter, sampleRate);
         }
         loader_.notify();
+    }
+
+    // One block of delay, plus the limiter's lookahead; the host's delay
+    // compensation keeps notes on the grid.
+    void ReportLatency(bool limiter, double sampleRate) {
+        setLatencySamples(quantum_ + (limiter ? juce::roundToInt(kLookaheadMs * sampleRate / 1000.0) : 0));
     }
 
     void releaseResources() override {}
@@ -145,7 +167,7 @@ public:
             config.limiter_algorithm = SVMS_LIMITER_CLASSIC;
             config.master_volume = 1.0f;
             config.limiter_threshold = 0.95f;
-            config.limiter_lookahead_ms = 3.0f;
+            config.limiter_lookahead_ms = kLookaheadMs;
             config.limiter_attack_ms = 0.5f;
             config.limiter_release_ms = 100.0f;
             const SVMS_Result result = api_.create_offline_session(&config, path.toRawUTF8(), &fresh);
@@ -154,10 +176,7 @@ public:
                 SetStatus("Could not load " + name + " (error " + juce::String(int(result)) + ")");
             } else {
                 SetStatus(name);
-                // The limiter delays the output by its lookahead; report it so
-                // the host's delay compensation keeps notes on the grid.
-                setLatencySamples(wanted.limiter
-                    ? juce::roundToInt(config.limiter_lookahead_ms * wanted.sampleRate / 1000.0) : 0);
+                ReportLatency(wanted.limiter, wanted.sampleRate);
             }
         }
         const SVMS_Session old = session_.exchange(fresh);
@@ -175,11 +194,29 @@ public:
         juce::ScopedNoDenormals noDenormals;
         buffer.clear();
         const int frames = buffer.getNumSamples();
-        if (resend_.exchange(false)) ForgetSentControls();
+        if (resend_.exchange(false)) {
+            ForgetSentControls();
+            events_.clear();
+            received_ = rendered_ = 0u;
+        }
         const SVMS_Session session = session_.load();
-        if (!session || frames <= 0) return;
+        if (!session || frames <= 0 || ringLeft_.empty()) return;
+        const uint64_t quantum = uint64_t(quantum_);
+        if (size_t(quantum + uint64_t(frames)) > ringLeft_.size()) {   // a call longer than announced
+            size_t size = ringLeft_.size();
+            while (size < size_t(quantum + uint64_t(frames))) size <<= 1u;
+            std::vector<float> left(size), right(size);
+            for (uint64_t f = received_ > quantum ? received_ - quantum : 0u; f < rendered_; ++f) {
+                left[f & (size - 1u)] = ringLeft_[f & (ringLeft_.size() - 1u)];
+                right[f & (size - 1u)] = ringRight_[f & (ringRight_.size() - 1u)];
+            }
+            ringLeft_.swap(left);
+            ringRight_.swap(right);
+        }
 
-        events_.clear();
+        // Event offsets count from the first frame not yet rendered.
+        const uint32_t callBase = uint32_t(received_ - rendered_);
+        queueAt_ = callBase;
         QueueControlChanges();
         for (const auto meta : midi) {
             const juce::uint8* data = meta.data;
@@ -189,7 +226,7 @@ public:
             uint32_t packed = data[0];
             if (size > 1) packed |= uint32_t(data[1]) << 8u;
             if (size > 2) packed |= uint32_t(data[2]) << 16u;
-            const uint32_t at = uint32_t(std::clamp(meta.samplePosition, 0, frames - 1));
+            const uint32_t at = callBase + uint32_t(std::clamp(meta.samplePosition, 0, frames - 1));
             events_.push_back({at, packed, {0u, 0u}});
             if ((data[0] & 0xf0u) >= 0xa0u) Remember(packed);
             // FL Studio sends its channel Pitch knob, its stop-time All Notes
@@ -198,17 +235,34 @@ public:
             if (bendAll_.load(std::memory_order_relaxed) && AppliesToAllChannels(packed))
                 for (uint32_t c = 1; c < uint32_t(kChannels); ++c) events_.push_back({at, packed | c, {0u, 0u}});
         }
+        const uint64_t callStart = received_;
+        received_ += uint64_t(frames);
 
+        // Render every whole block whose events have all arrived.
+        const size_t mask = ringLeft_.size() - 1u;
+        size_t next = 0;
+        while (rendered_ + quantum <= received_) {
+            const size_t first = next;
+            while (next < events_.size() && events_[next].frame_offset < uint32_t(quantum)) ++next;
+            api_.render_offline(session, events_.data() + first, uint32_t(next - first),
+                                scratchLeft_.data(), scratchRight_.data(), uint32_t(quantum));
+            for (size_t i = next; i < events_.size(); ++i) events_[i].frame_offset -= uint32_t(quantum);
+            for (uint64_t i = 0; i < quantum; ++i) {
+                ringLeft_[(rendered_ + i) & mask] = scratchLeft_[size_t(i)];
+                ringRight_[(rendered_ + i) & mask] = scratchRight_[size_t(i)];
+            }
+            rendered_ += quantum;
+        }
+        events_.erase(events_.begin(), events_.begin() + std::ptrdiff_t(next));
+
+        // Output lags the input by one block.
         float* left = buffer.getWritePointer(0);
         float* right = buffer.getWritePointer(1);
-        size_t next = 0;
-        for (int start = 0; start < frames; start += kBlockFrames) {
-            const int count = std::min(kBlockFrames, frames - start);
-            const size_t first = next;
-            while (next < events_.size() && events_[next].frame_offset < uint32_t(start + count))
-                events_[next++].frame_offset -= uint32_t(start);
-            api_.render_offline(session, events_.data() + first, uint32_t(next - first),
-                                left + start, right + start, uint32_t(count));
+        for (int i = 0; i < frames; ++i) {
+            const uint64_t f = callStart + uint64_t(i);
+            if (f < quantum) continue;
+            left[i] = ringLeft_[(f - quantum) & mask];
+            right[i] = ringRight_[(f - quantum) & mask];
         }
     }
 
@@ -390,12 +444,17 @@ private:
         }
     }
 
-    void Queue(uint32_t packed) { events_.push_back({0u, packed, {0u, 0u}}); }
+    void Queue(uint32_t packed) { events_.push_back({queueAt_, packed, {0u, 0u}}); }
 
     juce::AudioProcessorValueTreeState params_;
     std::array<std::array<std::atomic<float>*, kControlCount>, kChannels> values_{};
     std::array<std::array<int, kControlCount>, kChannels> sent_{};
-    std::vector<SVMS_OfflineEvent> events_;
+    std::vector<SVMS_OfflineEvent> events_;   // offsets from rendered_
+    static constexpr float kLookaheadMs = 3.0f;
+    int quantum_ = 512;
+    uint64_t received_ = 0, rendered_ = 0;     // host frames taken in / engine frames rendered
+    uint32_t queueAt_ = 0;
+    std::vector<float> ringLeft_, ringRight_, scratchLeft_, scratchRight_;
     std::atomic<bool> resend_{true};
     static constexpr int kRecent = 5;
     std::array<std::atomic<uint32_t>, kRecent> recent_{};

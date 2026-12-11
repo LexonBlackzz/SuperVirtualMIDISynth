@@ -10,6 +10,11 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-11 perf(v3): the VST3 renders fixed blocks however the host slices its calls.
+  FL Studio starts a new call at every note, so one instance fed by MIDI Out channels rendered all
+  its voices hundreds of times per buffer (217 % in FL with 3300 voices). It now renders blocks of
+  one host buffer and plays them a block late, reported as latency: 32-frame calls with a note at
+  each went from 37 % to 7 % of the buffer, and the output is bit-identical to whole calls.
 - 2026-12-11 perf(v3): a silent block with no events skips the whole-voice plan.
   The plan cleared a record per voice handle every call, which was all an idle VST3 instance did; in FL
   Studio that showed as 9-14% per stopped instance.
