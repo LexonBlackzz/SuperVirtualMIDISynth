@@ -39,6 +39,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <thread>
@@ -204,7 +205,7 @@ public:
 #if !defined(SVMS_XP_COMPAT) && defined(_WIN32)
         if (config.backend == RenderBackend::GPU && !uniformHalf_) {
             std::string gpuError;
-            if (!gpuSynth_.Initialize(sampleData_.data(),
+            if (!gpuSynth_.Initialize(sampleData_,
                                       sampleFrames_,
                                       config.maxVoices, config.maxBlockFrames,
                                       gpuError)) {
@@ -258,7 +259,7 @@ public:
         if (config.blipLaneVoices != 0u && !uniformHalf_ && voices_.v.rot == nullptr) {
             std::string blipError;
             if (blipScratch_->Initialize(512u, engineRate_) &&
-                blipLane_->Init(config.blipLaneVoices, config.maxBlockFrames, sampleData_.data(),
+                blipLane_->Init(config.blipLaneVoices, config.maxBlockFrames, sampleData_,
                                sampleFrames_, config.gpuDeviceIndex, blipError)) {
                 blipOn_ = true;
                 blipKeys_.assign(kChannelCount * kNoteCount, {});
@@ -382,7 +383,7 @@ public:
         const SFSampleRegion& region = bank.data->regions[localRegion];
         const PreparedRegion& p = prepared_[index];
         out = bus::KernelSource{};
-        out.samples = sampleData_.data();
+        out.samples = sampleData_;
         out.sampleFrames = sampleFrames_;
         out.sampleStart = bank.sampleBase + uint32_t(region.startOffset);
         out.sampleEnd = bank.sampleBase + uint32_t(region.endOffset);
@@ -548,7 +549,6 @@ public:
                          b.packNs / 1e6, b.uploadNs / 1e6, b.waitNs / 1e6, b.readNs / 1e6);
         }
 #endif
-        for (Bank& bank : banks_) sf2_free(bank.data.get());
     }
 
     StandaloneSynth() = default;
@@ -603,8 +603,8 @@ public:
                 for (uint32_t pos = tailCount; pos > 0u; --pos) {
                     const uint32_t slot = tailHandles[pos - 1u];
                     RenderStealTailSample(
-                        voices_.v, slot, sampleData_.data(),
-                        hilbertData_.empty() ? nullptr : hilbertData_.data(),
+                        voices_.v, slot, sampleData_,
+                        hilbertData_,
                         sampleFrames_,
                                           oL, oR);
                     voices_.RefreshStealTail(
@@ -624,8 +624,8 @@ public:
             if (busOn_) BusRetire(absoluteFrame, frameCount);
             BeginBlips(absoluteFrame);
             renderer_.RenderBlock(
-                voices_, channels_, sampleData_.data(),
-                hilbertData_.empty() ? nullptr : hilbertData_.data(),
+                voices_, channels_, sampleData_,
+                hilbertData_,
                                   sampleFrames_, left, right,
                                   frameCount, cfg_, nullptr, 0, true,
                                   absoluteFrame);
@@ -809,8 +809,8 @@ private:
         BeginBlips(absoluteFrame);
         renderer_.LendEvents(writable);
         renderer_.RenderBlock(
-                voices_, channels_, sampleData_.data(),
-                hilbertData_.empty() ? nullptr : hilbertData_.data(),
+                voices_, channels_, sampleData_,
+                hilbertData_,
                               sampleFrames_, left, right, frameCount, cfg_,
                               events, eventCount, false, absoluteFrame);
         renderer_.LendEvents(nullptr);
@@ -885,8 +885,8 @@ public:
             }
             renderer_.LendEvents(run);
             renderer_.RenderBlock(
-                voices_, channels_, sampleData_.data(),
-                hilbertData_.empty() ? nullptr : hilbertData_.data(),
+                voices_, channels_, sampleData_,
+                hilbertData_,
                 sampleFrames_, bodyL, bodyR, half, cfg_, run, runCount, false,
                 k0);
             renderer_.LendEvents(nullptr);
@@ -1293,7 +1293,99 @@ private:
         }
     }
 
-    // Parses a whole stack, then swaps it in; the old one survives a failure.
+    // A parsed SoundFont stack. Every synth in the process that loads the same
+    // files with the same load options shares one copy; it is freed with the
+    // last synth that uses it.
+    struct LoadedStack {
+        std::vector<std::shared_ptr<const SF2Data>> fonts;
+        std::vector<uint32_t> sampleBase, regionBase;
+        std::vector<int16_t> samples, hilbert;
+        uint64_t frames = 0, regions = 0;
+    };
+
+    static std::shared_ptr<const LoadedStack> AcquireStack(
+        const std::vector<std::wstring>& paths, uint32_t oversample,
+        bool hilbert, std::string& error) {
+        // Note: one lock for every load, so two different stacks load one
+        // after the other; a file changed on disk is only read again once no
+        // synth holds the old copy.
+        static std::mutex mutex;
+        static std::map<std::pair<std::vector<std::wstring>, uint32_t>,
+                        std::weak_ptr<const LoadedStack>> cache;
+        std::lock_guard<std::mutex> guard(mutex);
+        for (auto it = cache.begin(); it != cache.end();)
+            it = it->second.expired() ? cache.erase(it) : std::next(it);
+        const auto key = std::make_pair(paths, oversample * 2u + (hilbert ? 1u : 0u));
+        const auto found = cache.find(key);
+        if (found != cache.end())
+            if (auto shared = found->second.lock()) return shared;
+
+        auto stack = std::make_shared<LoadedStack>();
+        for (const std::wstring& path : paths) {
+            // () not {}: SF2Data holds 65536 SFSampleRegions with member
+            // initializers; brace-init costs cl.exe ~3 s and far more memory
+            // in every TU that sees it.
+            std::shared_ptr<SF2Data> font(new SF2Data(), [](SF2Data* d) {
+                sf2_free(d);
+                delete d;
+            });
+            if (!soundfont_load(path.c_str(), font.get())) {
+                error = "failed to load SoundFont";
+                return nullptr;
+            }
+            sf2_build_regions(font.get());
+            if (oversample > 1u && !font->regionOverflow &&
+                !OversampleSF2(*font, oversample,
+                               (std::max)(1u, std::thread::hardware_concurrency()))) {
+                error = "cannot oversample the SoundFont";
+                return nullptr;
+            }
+            if (font->regionOverflow || font->regionCount == 0) {
+                error = "SoundFont has no usable compiled regions";
+                return nullptr;
+            }
+            stack->sampleBase.push_back(uint32_t(stack->frames));
+            stack->regionBase.push_back(uint32_t(stack->regions));
+            stack->frames += font->sampleDataFrames;
+            stack->regions += font->regionCount;
+            stack->fonts.push_back(std::move(font));
+            if (stack->frames >= UINT32_MAX - 8u) {
+                error = "SoundFont stack is too large";
+                return nullptr;
+            }
+        }
+        try {
+            stack->samples.assign(size_t(stack->frames) + 8u, int16_t{0});
+            for (size_t i = 0; i < stack->fonts.size(); ++i)
+                std::memcpy(stack->samples.data() + stack->sampleBase[i],
+                            stack->fonts[i]->sampleData,
+                            size_t(stack->fonts[i]->sampleDataFrames) * sizeof(int16_t));
+            // Standalone/offline must mean the same thing by "Analytic" as the
+            // realtime driver: build the exact companion before rotation is
+            // enabled; no allpass fallback for modes 1/2/4.
+            if (hilbert) {
+                stack->hilbert.assign(size_t(stack->frames) + 8u, int16_t{0});
+#if defined(SVMS_XP_COMPAT)
+                const uint32_t buildThreads = 1u;
+#else
+                const uint32_t buildThreads = (std::min)(
+                    16u, (std::max)(1u, std::thread::hardware_concurrency()));
+#endif
+                for (size_t i = 0; i < stack->fonts.size(); ++i)
+                    BuildHilbertCompanion(*stack->fonts[i],
+                                          stack->samples.data() + stack->sampleBase[i],
+                                          stack->hilbert.data() + stack->sampleBase[i],
+                                          buildThreads);
+            }
+        } catch (...) {
+            error = "cannot allocate the SoundFont sample store";
+            return nullptr;
+        }
+        cache[key] = stack;
+        return stack;
+    }
+
+    // Takes a whole stack, then swaps it in; the old one survives a failure.
     bool LoadBanks(const std::vector<std::wstring>& paths, std::string& error,
                    const std::vector<std::pair<int32_t, int32_t>>* filters =
                        nullptr) {
@@ -1301,91 +1393,31 @@ private:
             error = "SoundFont stack must hold 1..16 entries";
             return false;
         }
-        std::vector<Bank> banks;
-        const auto freeAll = [&] {
-            for (Bank& b : banks) sf2_free(b.data.get());
-        };
         if (filters && filters->size() != paths.size()) {
             error = "one filter per SoundFont is required";
             return false;
         }
-        uint64_t frames = 0, regions = 0;
+        std::shared_ptr<const LoadedStack> stack = AcquireStack(
+            paths, oversample_,
+            rotationMode_ == 1u || rotationMode_ == 2u || rotationMode_ == 4u, error);
+        if (!stack) return false;
+        std::vector<Bank> banks(paths.size());
         for (size_t entry = 0; entry < paths.size(); ++entry) {
-            const std::wstring& path = paths[entry];
-            Bank bank;
+            Bank& bank = banks[entry];
+            bank.data = stack->fonts[entry];
+            bank.sampleBase = stack->sampleBase[entry];
+            bank.regionBase = stack->regionBase[entry];
             if (filters) {
                 bank.filterBank = (*filters)[entry].first;
                 bank.filterProgram = (*filters)[entry].second;
             }
-            // () not {}: SF2Data holds 65536 SFSampleRegions with member
-            // initializers; brace-init costs cl.exe ~3 s and far more memory
-            // in every TU that sees it.
-            bank.data.reset(new SF2Data());
-            if (!soundfont_load(path.c_str(), bank.data.get())) {
-                sf2_free(bank.data.get());
-                freeAll();
-                error = "failed to load SoundFont";
-                return false;
-            }
-            sf2_build_regions(bank.data.get());
-            if (oversample_ > 1u && !bank.data->regionOverflow &&
-                !OversampleSF2(*bank.data, oversample_,
-                               (std::max)(1u, std::thread::hardware_concurrency()))) {
-                sf2_free(bank.data.get());
-                freeAll();
-                error = "cannot oversample the SoundFont";
-                return false;
-            }
-            if (bank.data->regionOverflow || bank.data->regionCount == 0) {
-                sf2_free(bank.data.get());
-                freeAll();
-                error = "SoundFont has no usable compiled regions";
-                return false;
-            }
-            bank.sampleBase = uint32_t(frames);
-            bank.regionBase = uint32_t(regions);
-            frames += bank.data->sampleDataFrames;
-            regions += bank.data->regionCount;
-            banks.push_back(std::move(bank));
-            if (frames >= UINT32_MAX - 8u) {
-                freeAll();
-                error = "SoundFont stack is too large";
-                return false;
-            }
         }
-        std::vector<int16_t> samples, hilbert;
-        try {
-            samples.assign(size_t(frames) + 8u, int16_t{0});
-            for (const Bank& b : banks)
-                std::memcpy(samples.data() + b.sampleBase, b.data->sampleData,
-                            size_t(b.data->sampleDataFrames) * sizeof(int16_t));
-            // Standalone/offline must mean the same thing by "Analytic" as the
-            // realtime driver: build the exact companion before rotation is
-            // enabled; no allpass fallback for modes 1/2/4.
-            if (rotationMode_ == 1u || rotationMode_ == 2u || rotationMode_ == 4u) {
-                hilbert.assign(size_t(frames) + 8u, int16_t{0});
-#if defined(SVMS_XP_COMPAT)
-                const uint32_t buildThreads = 1u;
-#else
-                const uint32_t buildThreads = (std::min)(
-                    16u, (std::max)(1u, std::thread::hardware_concurrency()));
-#endif
-                for (const Bank& b : banks)
-                    BuildHilbertCompanion(*b.data, samples.data() + b.sampleBase,
-                                          hilbert.data() + b.sampleBase,
-                                          buildThreads);
-            }
-        } catch (...) {
-            freeAll();
-            error = "cannot allocate the SoundFont sample store";
-            return false;
-        }
-        for (Bank& b : banks_) sf2_free(b.data.get());
         banks_ = std::move(banks);
-        sampleData_ = std::move(samples);
-        hilbertData_ = std::move(hilbert);
-        sampleFrames_ = uint32_t(frames);
-        prepared_.assign(size_t(regions), PreparedRegion{});
+        sampleData_ = stack->samples.data();
+        hilbertData_ = stack->hilbert.empty() ? nullptr : stack->hilbert.data();
+        sampleFrames_ = uint32_t(stack->frames);
+        prepared_.assign(size_t(stack->regions), PreparedRegion{});
+        stack_ = std::move(stack);
         ++levelEpoch_;
         for (RegionCacheEntry& e : regionCache_) e = RegionCacheEntry{};
         for (uint8_t& f : selFont_) f = 0;
@@ -1408,7 +1440,7 @@ private:
                     codes[si] = smp.end > smp.start &&
                                 smp.end <= b.data->sampleDataFrames
                         ? int16_t(MeasureSampleBandCode(
-                              sampleData_.data() + b.sampleBase + smp.start,
+                              sampleData_ + b.sampleBase + smp.start,
                               smp.end - smp.start))
                         : int16_t(0);
                 }
@@ -2414,7 +2446,7 @@ private:
     uint64_t missingPresets_ = 0;
     uint64_t missingRegions_ = 0, invalidRegions_ = 0, fallbackRegions_ = 0;
     struct Bank {
-        std::unique_ptr<SF2Data> data;
+        std::shared_ptr<const SF2Data> data;
         uint32_t sampleBase = 0;   // offset into the concatenated sample store
         uint32_t regionBase = 0;   // offset into prepared_
         int32_t filterBank = -1;     // -1 = any, 128 = percussion
@@ -2424,8 +2456,9 @@ private:
     uint8_t channelFont_[kChannelCount]{};  // 0 = automatic, N = banks_[N-1]
     uint8_t selFont_[kChannelCount]{};      // bank the channel's preset is in
     uint32_t rotationMode_ = 0;
-    std::vector<int16_t> sampleData_;
-    std::vector<int16_t> hilbertData_;
+    std::shared_ptr<const LoadedStack> stack_;   // owns sampleData_/hilbertData_
+    const int16_t* sampleData_ = nullptr;
+    const int16_t* hilbertData_ = nullptr;   // null without rotation
     // Release bus state (see StartBus). keyHeld_ counts note-ons not yet matched by a note-off per channel and
     // key; busOff_ is a bus note's note-off frame; busPlan_ the current call's note pairs.
     bool busOn_ = false;

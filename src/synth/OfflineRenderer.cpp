@@ -948,7 +948,7 @@ private:
 // cores; cores render raw mixes in parallel, then the sum gets reverb and
 // the limiter once. The serial plan loop (note launch/steal) is what bounds
 // Black MIDI speed, and this splits it. Voices are divided between cores.
-// Note: each core loads its own SoundFont copy; share one bundle if RAM bites.
+// Cores loading the same SoundFont share one copy (StandaloneSynth::AcquireStack).
 class ShardedOfflineSession final : public OfflineSessionSynth {
 public:
     ~ShardedOfflineSession() override {
@@ -1597,7 +1597,7 @@ bool OpenMidiFile(svms::MappedMidiFile& midi, const std::wstring& path, std::str
 // Stem rendering: finds the note-bearing tracks, renders each in its own synth
 // instance (up to --render-threads at once, the threads split between them),
 // then writes per-track WAVs, a merged sum, or both.
-// Note: every instance loads its own SoundFont copy; share one bundle if RAM bites.
+// Instances loading the same SoundFont share one copy (StandaloneSynth::AcquireStack).
 int RunStems(const svms::Options& o, const svms::EngineConfig& cfg) {
     using namespace svms;
     std::string error;

@@ -10,6 +10,9 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-11 perf(v3): synths in one process share a loaded SoundFont.
+  Several VST3 instances, offline sessions or shard cores on the same files now hold one parsed copy and one
+  sample store instead of one each; a different SoundFont picked in one instance still loads on its own.
 - 2026-12-11 fix(v3): FL Studio's channel Pitch knob bends notes of every colour in the VST3.
   FL sends the knob (and its stop-time All Notes Off) on MIDI channel 1 only while colour-mapped notes
   play on channels 1-16; channel-1 pitch bend, bend-range RPN and CC120/123 now reach all 16 channels

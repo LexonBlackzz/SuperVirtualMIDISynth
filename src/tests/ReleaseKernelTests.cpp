@@ -160,6 +160,14 @@ void RunBackend(const std::wstring& sf2, RenderBackend backend, const char* name
     bus::KernelSource src;
     const uint8_t key = 67;
     Check(synth.ReleaseKernelSource(0, 0, key, src), "the region has a kernel source");
+    {
+        // A second synth on the same SoundFont reads the first one's samples.
+        auto twin = std::make_unique<StandaloneSynth>();   // heap: one synth fills most of the stack
+        bus::KernelSource twinSrc;
+        Check(twin->Initialize(cfg, error) && twin->ReleaseKernelSource(0, 0, key, twinSrc) &&
+                  twinSrc.samples == src.samples,
+              "two synths on one SoundFont share its sample store");
+    }
     Check(bus::KernelRefusal(src) == nullptr, "a one-shot with a flat envelope is a bus region");
     const uint32_t frames = 48000;
 
