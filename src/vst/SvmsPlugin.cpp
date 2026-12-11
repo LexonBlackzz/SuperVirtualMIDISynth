@@ -189,8 +189,14 @@ public:
             uint32_t packed = data[0];
             if (size > 1) packed |= uint32_t(data[1]) << 8u;
             if (size > 2) packed |= uint32_t(data[2]) << 16u;
-            events_.push_back({uint32_t(std::clamp(meta.samplePosition, 0, frames - 1)), packed, {0u, 0u}});
+            const uint32_t at = uint32_t(std::clamp(meta.samplePosition, 0, frames - 1));
+            events_.push_back({at, packed, {0u, 0u}});
             if ((data[0] & 0xf0u) >= 0xa0u) Remember(packed);
+            // FL Studio sends its channel Pitch knob, its stop-time All Notes
+            // Off and the pitch bend range RPN on MIDI channel 1 only, while
+            // notes arrive on the channel of their piano-roll colour.
+            if (bendAll_.load(std::memory_order_relaxed) && AppliesToAllChannels(packed))
+                for (uint32_t c = 1; c < uint32_t(kChannels); ++c) events_.push_back({at, packed | c, {0u, 0u}});
         }
 
         float* left = buffer.getWritePointer(0);
@@ -273,6 +279,7 @@ public:
             state.setProperty("voices", int(wanted_.voices), nullptr);
             state.setProperty("threads", int(wanted_.threads), nullptr);
             state.setProperty("limiter", wanted_.limiter, nullptr);
+            state.setProperty("bend_all", bendAll_.load(), nullptr);
         }
         if (auto xml = state.createXml()) copyXmlToBinary(*xml, dest);
     }
@@ -282,6 +289,7 @@ public:
         if (!xml || !xml->hasTagName(params_.state.getType())) return;
         const juce::ValueTree state = juce::ValueTree::fromXml(*xml);
         params_.replaceState(state);
+        bendAll_ = bool(state.getProperty("bend_all", true));
         SetSettings(state.getProperty("soundfont", "").toString(),
                     uint32_t(int(state.getProperty("voices", 4096))),
                     uint32_t(int(state.getProperty("threads", 2))),
@@ -403,6 +411,20 @@ private:
     bool apiReady_ = false;
     std::atomic<SVMS_Session> session_{0u};
 
+public:
+    std::atomic<bool> bendAll_{true};
+
+private:
+    // Channel-1 pitch bend, the RPN controllers that set its range, and All
+    // Sound Off / All Notes Off.
+    static bool AppliesToAllChannels(uint32_t packed) {
+        if ((packed & 0xffu) == 0xe0u) return true;
+        if ((packed & 0xffu) != 0xb0u) return false;
+        const uint32_t controller = (packed >> 8u) & 127u;
+        return controller == 101u || controller == 100u || controller == 6u || controller == 38u ||
+               controller == 120u || controller == 123u;
+    }
+
     struct Settings {
         juce::String soundFont;
         uint32_t voices = 4096u;
@@ -441,6 +463,9 @@ public:
         addAndMakeVisible(voices_);
         addAndMakeVisible(threads_);
         addAndMakeVisible(limiter_);
+        bendAll_.setToggleState(processor.bendAll_.load(), juce::dontSendNotification);
+        bendAll_.onClick = [this] { processor_.bendAll_ = bendAll_.getToggleState(); };
+        addAndMakeVisible(bendAll_);
 
         status_.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(status_);
@@ -453,7 +478,7 @@ public:
         controls_.setFont(juce::FontOptions(13.0f));
         addAndMakeVisible(controls_);
 
-        setSize(520, 196);
+        setSize(520, 226);
         timerCallback();
         startTimerHz(4);
     }
@@ -471,8 +496,9 @@ public:
         threads_.setBounds(312, 46, 110, 28);
         limiter_.setBounds(430, 46, 80, 28);
         status_.setBounds(14, 82, getWidth() - 28, 24);
-        controls_.setBounds(14, 108, getWidth() - 28, 22);
-        hint_.setBounds(14, 136, getWidth() - 28, 44);
+        bendAll_.setBounds(10, 106, 440, 24);
+        controls_.setBounds(14, 136, getWidth() - 28, 22);
+        hint_.setBounds(14, 164, getWidth() - 28, 44);
     }
 
 private:
@@ -511,6 +537,7 @@ private:
     juce::ComboBox voices_;
     juce::ComboBox threads_;
     juce::ToggleButton limiter_{"Limiter"};
+    juce::ToggleButton bendAll_{"Channel 1 pitch bend and all-notes-off reach all 16 channels"};
     juce::Label status_;
     juce::Label hint_;
     juce::Label controls_;

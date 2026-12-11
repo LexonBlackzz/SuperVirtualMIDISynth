@@ -10,6 +10,10 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-11 fix(v3): FL Studio's channel Pitch knob bends notes of every colour in the VST3.
+  FL sends the knob (and its stop-time All Notes Off) on MIDI channel 1 only while colour-mapped notes
+  play on channels 1-16; channel-1 pitch bend, bend-range RPN and CC120/123 now reach all 16 channels
+  (option in the plugin window, on by default, saved with the project).
 - 2026-12-11 feat(v3): the VST3 window lists the controller and pitch-bend messages it receives.
   Shows whether a host sends pitch at all; the host check now also measures a full bend from the
   pitch wheel and from the Pitch Bend parameter (2 semitones, ratio 1.12).

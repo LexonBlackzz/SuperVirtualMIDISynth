@@ -3,7 +3,9 @@
 // A note-on at frame 100 must start sounding at frame 100 plus the reported
 // latency (nothing before it), and channel 2's Volume parameter at 0 must
 // silence a note on channel 2. A full pitch bend up, from the MIDI pitch wheel
-// and from the channel's Pitch Bend parameter, must raise the pitch 2 semitones.
+// and from the channel's Pitch Bend parameter, must raise the pitch 2 semitones,
+// also for a note started under the bend and for a channel-1 bend (FL's channel
+// Pitch knob) on a channel-3 note.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
@@ -175,6 +177,43 @@ int main(int argc, char** argv) {
         if (bendParam) bendParam->setValueNotifyingHost(1.0f);
         const double bentParam = Period(Capture(*plugin, {}, 6, 4));
         if (bendParam) bendParam->setValueNotifyingHost(8192.0f / 16383.0f);
+        // A note that starts while the wheel is already bent must start bent too.
+        juce::MidiBuffer before;
+        before.addEvent(juce::MidiMessage::noteOff(3, 57), 0);
+        before.addEvent(juce::MidiMessage::pitchWheel(3, 16383), 0);
+        Capture(*plugin, before, 200, 1);
+        juce::MidiBuffer late;
+        late.addEvent(juce::MidiMessage::noteOn(3, 57, juce::uint8(100)), 0);
+        const double bentLate = Period(Capture(*plugin, late, 12, 8));
+        juce::MidiBuffer reset;
+        reset.addEvent(juce::MidiMessage::pitchWheel(3, 8192), 0);
+        Capture(*plugin, reset, 2, 1);
+        // FL's channel Pitch knob arrives on MIDI channel 1; it must bend a
+        // channel-3 note too (the plugin's default).
+        juce::MidiBuffer knob;
+        knob.addEvent(juce::MidiMessage::pitchWheel(1, 16383), 0);
+        const double bentKnob = Period(Capture(*plugin, knob, 6, 4));
+        juce::MidiBuffer knobBack;
+        knobBack.addEvent(juce::MidiMessage::pitchWheel(1, 8192), 0);
+        Capture(*plugin, knobBack, 2, 1);
+        const double knobRatio = base / std::max(bentKnob, 1.0);
+        std::printf("%-12s channel-1 bend on a channel-3 note: ratio %.3f (%s)\n", test.name, knobRatio,
+                    std::abs(knobRatio - 1.1225) < 0.03 ? "ok" : "FAIL");
+        ok = ok && std::abs(knobRatio - 1.1225) < 0.03;
+        // FL's stop-time All Notes Off arrives on channel 1; it must release the
+        // channel-3 note as well.
+        juce::MidiBuffer stop;
+        stop.addEvent(juce::MidiMessage::allNotesOff(1), 0);
+        const std::vector<float> after = Capture(*plugin, stop, 600, 4);
+        float tail = 0.0f;
+        for (float v : after) tail = std::max(tail, std::abs(v));
+        std::printf("%-12s channel-1 all-notes-off releases a channel-3 note: peak %.3g (%s)\n", test.name, tail,
+                    tail < 1e-4f ? "ok" : "FAIL");
+        ok = ok && tail < 1e-4f;
+        const double lateRatio = base / std::max(bentLate, 1.0);
+        std::printf("%-12s note started under a full bend: ratio %.3f (%s)\n", test.name, lateRatio,
+                    std::abs(lateRatio - 1.1225) < 0.03 ? "ok" : "FAIL");
+        ok = ok && std::abs(lateRatio - 1.1225) < 0.03;
         const double wheelRatio = base / std::max(bentWheel, 1.0);
         const double paramRatio = base / std::max(bentParam, 1.0);
         const bool pitchOk = std::abs(wheelRatio - 1.1225) < 0.03 && std::abs(paramRatio - 1.1225) < 0.03;
