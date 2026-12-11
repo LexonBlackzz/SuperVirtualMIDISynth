@@ -10,6 +10,9 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-11 perf(v3): a silent block with no events skips the whole-voice plan.
+  The plan cleared a record per voice handle every call, which was all an idle VST3 instance did; in FL
+  Studio that showed as 9-14% per stopped instance.
 - 2026-12-11 perf(v3): synths in one process share a loaded SoundFont.
   Several VST3 instances, offline sessions or shard cores on the same files now hold one parsed copy and one
   sample store instead of one each; a different SoundFont picked in one instance still loads on its own.

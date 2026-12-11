@@ -339,6 +339,11 @@ inline void RenderScalar::RenderBlockStretch(
     uint32_t numFrames, const RenderEvent* events, uint32_t eventCount,
     bool correctnessMode, uint64_t blockStartFrame,
     float* const* channelBusLeft, float* const* channelBusRight) {
+    // Nothing sounds and nothing arrives: the stretch adds silence. Skipping
+    // it spares the per-handle plan reset, which costs the whole pool every
+    // call and is all an idle plugin instance would otherwise do.
+    if (eventCount == 0u && voices.activeCount_ == 0u &&
+        voices.GetStealTailCount() == 0u) return;
     if (voices.activeCount_ > scratchCapacity_ &&
         !ReserveVoiceCapacity(voices.activeCount_)) return;
     if (!classChanges_ || !retirements_) return;
