@@ -10,6 +10,10 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-12 feat(v3): the VST3 offers 524288- and 1048576-voice pools.
+  One engine core holds at most 524288 voices, so a bigger pool runs on two cores that split the
+  notes by channel and key. The offline session API now checks the pool against the cap times the
+  shard count, as its own comment already described, instead of rejecting it.
 - 2026-12-12 feat(v3): the VST3 can render on the GPU.
   A new dropdown (CPU only by default) passes the engine's GPU render stage to the plugin's session:
   auto, Vulkan, CUDA, Direct3D 11 or OpenGL. It is meant for pools of tens of thousands of voices;

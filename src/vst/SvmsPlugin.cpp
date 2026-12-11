@@ -43,7 +43,10 @@ constexpr std::array<ControlInfo, kControlCount> kControls{{
     {"prog", "Program", 127, 0},
 }};
 
-constexpr std::array<uint32_t, 5> kVoiceChoices{1024u, 4096u, 16384u, 65536u, 262144u};
+constexpr std::array<uint32_t, 7> kVoiceChoices{1024u, 4096u, 16384u, 65536u, 262144u, 524288u, 1048576u};
+// One engine core holds at most this many voices; bigger pools run on several
+// cores that split the notes by channel and key.
+constexpr uint32_t kVoicesPerCore = 524288u;
 constexpr std::array<uint32_t, 5> kThreadChoices{1u, 2u, 4u, 8u, 0u};  // 0 = engine picks
 // GPU render stage (the engine's gpu_api values). It only pays off with tens of
 // thousands of voices; below that the round trip costs more than it saves.
@@ -167,6 +170,7 @@ public:
             config.max_voices = wanted.voices;
             config.render_threads = wanted.threads;
             config.gpu_api = wanted.gpu;
+            config.shards = (wanted.voices + kVoicesPerCore - 1u) / kVoicesPerCore;
             config.max_block_frames = uint32_t(kBlockFrames);
             config.render_backend = SVMS_RENDER_BACKEND_AUTO;
             config.limiter_enabled = wanted.limiter ? 1u : 0u;

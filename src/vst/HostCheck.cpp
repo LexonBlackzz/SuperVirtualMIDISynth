@@ -84,7 +84,7 @@ juce::AudioProcessorParameter* FindParameter(juce::AudioPluginInstance& plugin, 
 // sounds, then lets the probe note die out.
 std::unique_ptr<juce::AudioPluginInstance> Load(juce::VST3PluginFormat& format, const juce::PluginDescription& type,
                                                 const juce::String& soundFont, bool limiter, const char* name,
-                                                uint32_t gpu = 0) {
+                                                uint32_t gpu = 0, int voices = 4096) {
     juce::String error;
     auto plugin = format.createInstanceFromDescription(type, 48000.0, 512, error);
     if (!plugin) {
@@ -93,7 +93,7 @@ std::unique_ptr<juce::AudioPluginInstance> Load(juce::VST3PluginFormat& format, 
     }
     juce::XmlElement state("SVMS");
     state.setAttribute("soundfont", soundFont);
-    state.setAttribute("voices", 4096);
+    state.setAttribute("voices", voices);
     state.setAttribute("threads", 2);
     state.setAttribute("limiter", limiter ? 1 : 0);
     state.setAttribute("gpu", int(gpu));
@@ -298,6 +298,8 @@ int main(int argc, char** argv) {
     ok = SlicedCallsMatch(format, *types[0], juce::String::fromUTF8(argv[2])) && ok;
     // The GPU setting must still play (a machine without a usable GPU stays on the CPU).
     ok = Load(format, *types[0], juce::String::fromUTF8(argv[2]), true, "gpu auto", 1u) != nullptr && ok;
+    // A pool bigger than one engine core runs on two.
+    ok = Load(format, *types[0], juce::String::fromUTF8(argv[2]), true, "1M voices", 0u, 1048576) != nullptr && ok;
     std::printf(ok ? "PASS\n" : "FAIL\n");
     return ok ? 0 : 1;
 }

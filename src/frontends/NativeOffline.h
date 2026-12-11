@@ -387,7 +387,8 @@ private:
              config.session_kind != SVMS_SESSION_SILENT_ANALYSIS) ||
             config.flags != 0u || config.sample_rate < 8000u ||
             config.sample_rate > 384000u || config.max_voices == 0u ||
-            config.max_voices > kMaxPolyphony || config.render_threads > 64u || config.shards > 64u ||
+            uint64_t(config.max_voices) > uint64_t(kMaxPolyphony) * (std::max)(1u, config.shards) ||  // split across shards
+            config.render_threads > 64u || config.shards > 64u ||
             config.max_block_frames < 16u ||
             config.max_block_frames > 1048576u ||
             config.render_backend > SVMS_RENDER_BACKEND_AVX2 ||
