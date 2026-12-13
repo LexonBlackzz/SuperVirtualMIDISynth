@@ -10,6 +10,10 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-13 fix(v3): channel-1 volume and pan in the VST3 reach channels that send none of their own.
+  FL Studio's MIDI Out sends its channel volume and pan on its own channel while "Map note color to MIDI
+  channel" spreads the notes over the others, so a volume automation (a sidechain, say) only ducked the
+  notes of one colour. Channel-1 CC7 and CC10 now follow the same rule as its pitch bends.
 - 2026-12-12 perf(v3): CPUs without AVX2 run the AVX2 kernels built from SSE2.
   The SSE2 backend rendered release and attack/decay voices one at a time. `RenderKernelsSSE2.cpp` now
   compiles `RenderKernelsAVX2.cpp` a second time over `Avx2OnSse2.h`, which builds each 256-bit

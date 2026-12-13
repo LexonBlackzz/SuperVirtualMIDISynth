@@ -6,6 +6,7 @@
 // and from the channel's Pitch Bend parameter, must raise the pitch 2 semitones,
 // also for a note started under the bend and for a channel-1 bend (FL's channel
 // Pitch knob) on a channel-5 note; a channel that sent its own bends ignores it.
+// Channel 1's volume reaches the other channels the same way.
 // The same notes sent in calls a few frames long (FL Studio starts a call at
 // every note) must give exactly the output of 512-frame calls.
 
@@ -293,6 +294,34 @@ int main(int argc, char** argv) {
         std::printf("%-12s period %.0f, bend ratio wheel %.3f param %.3f (%s)\n", test.name, base,
                     wheelRatio, paramRatio, pitchOk ? "ok" : "FAIL");
         ok = ok && pitchOk;
+        // Volume: a channel-1 CC7 (FL's channel volume) reaches a channel-6
+        // note (down 50 dB or more; the reverb tail is still fading), while channel 2,
+        // whose own Volume is 0, stays silent at 127.
+        auto energyOf = [](const std::vector<float>& x) {
+            double e = 0.0;
+            for (float v : x) e += double(v) * v;
+            return e;
+        };
+        juce::MidiBuffer six;
+        six.addEvent(juce::MidiMessage::noteOn(6, 57, juce::uint8(100)), 0);
+        const double sixLoud = energyOf(Capture(*plugin, six, 12, 8));
+        juce::MidiBuffer duck;
+        duck.addEvent(juce::MidiMessage::controllerEvent(1, 7, 0), 0);
+        const double sixDucked = energyOf(Capture(*plugin, duck, 20, 8));
+        juce::MidiBuffer up;
+        up.addEvent(juce::MidiMessage::noteOff(6, 57), 0);
+        up.addEvent(juce::MidiMessage::controllerEvent(1, 7, 127), 0);
+        Capture(*plugin, up, 600, 1);
+        juce::MidiBuffer two;
+        two.addEvent(juce::MidiMessage::noteOn(2, 57, juce::uint8(100)), 0);
+        const double twoOwn = energyOf(Capture(*plugin, two, 12, 8));
+        juce::MidiBuffer twoOff;
+        twoOff.addEvent(juce::MidiMessage::noteOff(2, 57), 0);
+        Capture(*plugin, twoOff, 600, 1);
+        const bool volumeOk = sixLoud > 1e-3 && sixDucked < sixLoud * 1e-5 && twoOwn < sixLoud * 1e-6;
+        std::printf("%-12s channel-1 volume: ch6 %.3g -> %.3g, ch2 with own volume %.3g (%s)\n", test.name,
+                    sixLoud, sixDucked, twoOwn, volumeOk ? "ok" : "FAIL");
+        ok = ok && volumeOk;
         plugin->releaseResources();
     }
     ok = SlicedCallsMatch(format, *types[0], juce::String::fromUTF8(argv[2])) && ok;

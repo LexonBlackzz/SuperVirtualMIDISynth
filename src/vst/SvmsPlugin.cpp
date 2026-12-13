@@ -208,7 +208,7 @@ public:
             ForgetSentControls();
             events_.clear();
             received_ = rendered_ = 0u;
-            ownBends_ = 0u;
+            own_ = {};
         }
         const SVMS_Session session = session_.load();
         if (!session || frames <= 0 || ringLeft_.empty()) return;
@@ -240,16 +240,18 @@ public:
             const uint32_t at = callBase + uint32_t(std::clamp(meta.samplePosition, 0, frames - 1));
             events_.push_back({at, packed, {0u, 0u}});
             if ((data[0] & 0xf0u) >= 0xa0u) Remember(packed);
-            if ((data[0] & 0xf0u) == 0xe0u && (data[0] & 15u) != 0u) ownBends_ |= 1u << (data[0] & 15u);
-            // FL Studio sends its channel Pitch knob, its stop-time All Notes
-            // Off and the pitch bend range RPN on MIDI channel 1 only, while
-            // notes arrive on the channel of their piano-roll colour. A channel
-            // that has sent bends of its own (a MIDI Out channel set to it, say)
-            // keeps them; All Notes Off still reaches every channel.
-            if (bendAll_.load(std::memory_order_relaxed) && AppliesToAllChannels(packed)) {
-                const bool notesOff = (packed & 0xf0u) == 0xb0u && ((packed >> 8u) & 127u) >= 120u;
+            const int kind = OwnKind(packed);
+            if (kind >= 0 && (data[0] & 15u) != 0u) own_[size_t(kind)] |= 1u << (data[0] & 15u);
+            // FL Studio sends its channel Pitch knob, volume and pan, its
+            // stop-time All Notes Off and the pitch bend range RPN on MIDI
+            // channel 1 only, while notes arrive on the channel of their
+            // piano-roll colour. A channel that has sent its own bends, volume
+            // or pan (a MIDI Out channel set to it, say) keeps them; All Notes
+            // Off still reaches every channel.
+            if (bendAll_.load(std::memory_order_relaxed) && (packed & 15u) == 0u &&
+                (kind >= 0 || IsNotesOff(packed))) {
                 for (uint32_t c = 1; c < uint32_t(kChannels); ++c)
-                    if (notesOff || !(ownBends_ & (1u << c))) events_.push_back({at, packed | c, {0u, 0u}});
+                    if (kind < 0 || !(own_[size_t(kind)] & (1u << c))) events_.push_back({at, packed | c, {0u, 0u}});
             }
         }
         const uint64_t callStart = received_;
@@ -450,14 +452,20 @@ private:
                 sent[size_t(k)] = value;
                 const uint32_t v = uint32_t(value);
                 switch (k) {
-                case kVolume: Queue(Pack(0xb0u | c, 7u, v)); break;
-                case kPan: Queue(Pack(0xb0u | c, 10u, v)); break;
+                case kVolume:
+                    Queue(Pack(0xb0u | c, 7u, v));
+                    if (c != 0u) own_[kOwnVolume] |= 1u << c;
+                    break;
+                case kPan:
+                    Queue(Pack(0xb0u | c, 10u, v));
+                    if (c != 0u) own_[kOwnPan] |= 1u << c;
+                    break;
                 case kExpression: Queue(Pack(0xb0u | c, 11u, v)); break;
                 case kModulation: Queue(Pack(0xb0u | c, 1u, v)); break;
                 case kSustain: Queue(Pack(0xb0u | c, 64u, v ? 127u : 0u)); break;
                 case kBend:
                     Queue(Pack(0xe0u | c, v & 127u, v >> 7u));
-                    if (c != 0u) ownBends_ |= 1u << c;
+                    if (c != 0u) own_[kOwnBend] |= 1u << c;
                     break;
                 case kBank: Queue(Pack(0xb0u | c, 0u, v)); program = true; break;  // takes effect on the next program change
                 case kProgram: program = true; break;
@@ -478,7 +486,9 @@ private:
     int quantum_ = 512;
     uint64_t received_ = 0, rendered_ = 0;     // host frames taken in / engine frames rendered
     uint32_t queueAt_ = 0;
-    uint32_t ownBends_ = 0;   // channels that have sent their own pitch bends since the last reset
+    // Channels that have sent their own bends / volume / pan since the last reset.
+    enum { kOwnBend, kOwnVolume, kOwnPan };
+    std::array<uint32_t, 3> own_{};
     std::vector<float> ringLeft_, ringRight_, scratchLeft_, scratchRight_;
     std::atomic<bool> resend_{true};
     static constexpr int kRecent = 5;
@@ -501,12 +511,20 @@ public:
 private:
     // Channel-1 pitch bend, the RPN controllers that set its range, and All
     // Sound Off / All Notes Off.
-    static bool AppliesToAllChannels(uint32_t packed) {
-        if ((packed & 0xffu) == 0xe0u) return true;
-        if ((packed & 0xffu) != 0xb0u) return false;
+    // Which channel-1 message kind is copied to the other channels: -1 for none.
+    static int OwnKind(uint32_t packed) {
+        if ((packed & 0xf0u) == 0xe0u) return kOwnBend;
+        if ((packed & 0xf0u) != 0xb0u) return -1;
+        switch ((packed >> 8u) & 127u) {
+        case 101u: case 100u: case 6u: case 38u: return kOwnBend;  // pitch bend range RPN
+        case 7u: return kOwnVolume;
+        case 10u: return kOwnPan;
+        default: return -1;
+        }
+    }
+    static bool IsNotesOff(uint32_t packed) {
         const uint32_t controller = (packed >> 8u) & 127u;
-        return controller == 101u || controller == 100u || controller == 6u || controller == 38u ||
-               controller == 120u || controller == 123u;
+        return (packed & 0xf0u) == 0xb0u && (controller == 120u || controller == 123u);
     }
 
     struct Settings {
@@ -630,7 +648,7 @@ private:
     juce::ComboBox gpu_;
     juce::TooltipWindow tooltips_{this};
     juce::ToggleButton limiter_{"Limiter"};
-    juce::ToggleButton bendAll_{"Channel 1 pitch bend and all-notes-off reach all 16 channels"};
+    juce::ToggleButton bendAll_{"Channel 1 pitch bend, volume, pan and all-notes-off reach all 16 channels"};
     juce::Label status_;
     juce::Label hint_;
     juce::Label controls_;
