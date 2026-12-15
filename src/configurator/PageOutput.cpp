@@ -681,7 +681,9 @@ static void ChannelsCard(ConfigDocument& doc) {
 
 static void BlocksCard(ConfigDocument& doc) {
     ConfigValues& w = doc.Working();
+#ifdef _WIN32
     if (IsAsio(w)) return;   // ASIO renders the driver's block size
+#endif
     const float s = ui::Scale();
     ui::BeginCard("##blocks", "Render blocks", nullptr, 0.0f, "largeBlk");
     ui::BeginRow("largeBlocks", "Large render blocks",
