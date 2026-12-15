@@ -180,9 +180,22 @@ private:
 
 }  // namespace
 
+static bool ToFloat(const CoreFonts& f, std::vector<float>& out) {
+    try {
+        out.assign(size_t(f.frames) + 8u, 0.0f);
+    } catch (...) {
+        return false;
+    }
+    for (size_t i = 0u; f.samples && i < f.frames; ++i) out[i] = float(f.samples[i]) * (1.0f / 32768.0f);
+    return true;
+}
+
 struct Core::Impl {
     CoreConfig cfg;
     CoreFonts fonts, pendingFonts;
+    // The sample store as floats (exact: x 1/32768) with 8 frames of zero
+    // padding: the kernels read it without converting per sample.
+    std::vector<float> store, pendingStore;
     bool fontsPending = false;
     uint32_t pendingVoices = 0u;
     RuntimeConfigSnapshot live{}, pendingLive{};
@@ -828,7 +841,7 @@ struct Core::Impl {
         size_t op = 0u;
         while (op < list.size() && list[op].ordinal < startOrd) st = list[op++].state;
         RunArgs a;
-        a.samples = fonts.samples;
+        a.samples = store.data();
         a.hilbert = r ? fonts.hilbert : nullptr;
         a.rot = r;
         a.floor = floorGain;
@@ -1071,6 +1084,7 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     if (m.cfg.sampleRate == 0u) m.cfg.sampleRate = 48000u;
     if (m.cfg.maxFrames == 0u) m.cfg.maxFrames = 4096u;
     m.fonts = fonts;
+    if (!ToFloat(fonts, m.store)) return false;
     m.live = config.live;
     m.floorGain = VoiceRetireThreshold();
     m.fastReleaseFrames = MakeReleaseSamples(kMinReleaseSeconds, m.cfg.sampleRate);
@@ -1103,7 +1117,13 @@ void Core::SetAdmit(NoteOnAdmit admit, void* user) { impl_->admit = admit; impl_
 void Core::ApplyLive(const RuntimeConfigSnapshot& live) { impl_->pendingLive = live; impl_->livePending = true; }
 void Core::SetRenderCap(uint32_t percent) { impl_->pendingCap = percent; }
 void Core::SetDecimation(bool on) { impl_->pendingDecimation = on ? 1 : 0; }
-void Core::SetFonts(const CoreFonts& fonts) { impl_->pendingFonts = fonts; impl_->fontsPending = true; }
+void Core::SetFonts(const CoreFonts& fonts) {
+    // Converted here, on the caller's thread, so the swap at the next block
+    // only moves the result.  Out of memory: the swap does not happen.
+    if (!ToFloat(fonts, impl_->pendingStore)) return;
+    impl_->pendingFonts = fonts;
+    impl_->fontsPending = true;
+}
 void Core::Resize(uint32_t maxVoices) { impl_->pendingVoices = maxVoices; }
 
 void Core::Render(const RenderEvent* events, uint32_t count, float* left, float* right,
@@ -1136,6 +1156,8 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
         m.ghosts.clear();
         if (m.fontsPending) {
             m.fonts = m.pendingFonts;
+            m.store.swap(m.pendingStore);
+            std::vector<float>().swap(m.pendingStore);
             m.launched.clear();
             m.launchedLayers.clear();
         }

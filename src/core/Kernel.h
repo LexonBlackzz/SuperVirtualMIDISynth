@@ -15,7 +15,7 @@
 namespace svms::core {
 
 struct RunArgs {
-    const int16_t* samples = nullptr;
+    const float* samples = nullptr;     // the store as floats (x 1/32768), 8 frames padded
     const int16_t* hilbert = nullptr;   // non-null only for rotating voices
     VoiceRotationState* rot = nullptr;
     float* outL = nullptr;

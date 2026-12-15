@@ -10,6 +10,7 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-15 perf(v4): the v4 core keeps its own float copy of the sample store (the exact x 1/32768 values, 8 frames padded), so the kernels read floats instead of converting every sample; same output bit for bit. DYHTM 1:05-1:15 mixing 8.35 -> 7.76 s (median of 3, alternating builds); the store takes twice the memory. A font swap converts on the caller's thread.
 - 2026-12-15 perf(v4): the AVX2 kernel fetches a chunk's samples with one load and two shuffles instead of a gather whenever they sit within 16 neighbouring samples (pitches up to about an octave over the root); same output bit for bit. Synthetic 8192 voices 2.02 -> 1.84 cycles per voice-sample; DYHTM about 3 %.
 - 2026-12-15 fix(v4): v4 renders are identical run to run and with any thread count: jobs are dealt round-robin to 64 fixed groups, each summed into its own plane, and the planes add up in group order. Before, threads summed in whatever order they finished (differences up to -104 dBFS). The round-robin deal also balances better: DYHTM 1:05-1:15 mixes in 8.1 s.
 - 2026-12-15 perf(v4): the v4 core builds a note's launch values once per (font, preset, key, velocity) and reuses them; channels with CC71-74/NRPN sound edits still build afresh, and a font swap or velocity curve change rebuilds. DYHTM 1:05-1:40: note handling 176 s -> 12.4 s, the whole 35 s render 223 s -> 63 s.

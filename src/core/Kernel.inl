@@ -52,8 +52,8 @@ inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, bool& don
     if (v.loop && next >= v.loopEnd) next = v.loopStart;
     if (next >= v.end) next = v.end - 1u;
     const float w = Weight(v.pos);
-    const float s0 = float(a.samples[v.start + idx]) * (1.0f / 32768.0f);
-    const float s1 = float(a.samples[v.start + next]) * (1.0f / 32768.0f);
+    const float s0 = a.samples[v.start + idx];
+    const float s1 = a.samples[v.start + next];
     float s = s0 + (s1 - s0) * w;
     if (v.flags & kFilter) {
         const float y = s * v.fa0 + v.z1;

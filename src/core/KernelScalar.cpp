@@ -16,10 +16,10 @@ inline F Min(F a, F b) { return a < b ? a : b; }
 inline F Max(F a, F b) { return a > b ? a : b; }
 inline float Last(F a) { return a; }
 
-inline F Fetch(const int16_t* s, uint64_t pos, const uint64_t*) {
+inline F Fetch(const float* s, uint64_t pos, const uint64_t*) {
     const uint32_t i = uint32_t(pos >> 32);
     const float w = float(uint32_t(pos) >> 8) * (1.0f / 16777216.0f);
-    const float s0 = float(s[i]) * (1.0f / 32768.0f), s1 = float(s[i + 1u]) * (1.0f / 32768.0f);
+    const float s0 = s[i], s1 = s[i + 1u];
     return s0 + (s1 - s0) * w;
 }
 
