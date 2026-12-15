@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-15 `refactor(v3): the master limiter is a third of its old size, output unchanged` - Limiter.h went from 761 to 357 lines: one router runs Classic and Adaptive per frame (no scratch copy), the threshold glide is shared, and the duplicated Process/ProcessPlanar/Configure/clamp helpers are gone. A new golden test hashes the output and meters of 16 runs (bursts, steady tones, silence, live algorithm switches mid-crossfade, threshold/lookahead/attack/release changes, enable toggles, Reset, mono/stereo/3-channel/planar, 44.1/48 kHz); the hashes were recorded before the rewrite and match bit for bit.
+
 ## 0.13.0 (2026-12-15)
 
 - 2026-12-15 fix(v3): the configurator's Output page builds on Linux again.

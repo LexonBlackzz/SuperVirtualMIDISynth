@@ -32,7 +32,7 @@ namespace svms {
 //   applied gain ramps down over 0.5 ms and follows release recovery
 //   bus  *= gain, and the gained bus accumulates into the master mix
 //
-// The envelope recurrence mirrors ClassicLimiterState's detector exactly
+// The envelope recurrence mirrors the Classic master limiter's detector exactly
 // (instant attack, release-coefficient recovery toward the running peak).
 // The detector still catches peaks immediately, but the applied gain ramps
 // down over 0.5 ms instead of jumping in one sample. That removes the click
