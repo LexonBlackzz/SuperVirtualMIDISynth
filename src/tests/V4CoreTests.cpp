@@ -293,13 +293,18 @@ static void ThreadsAgree() {
     for (uint32_t i = 0u; i < 2000u; ++i) ev.push_back(On(uint8_t(30 + i % 60), i % 300u, uint8_t(i % 8u), 90));
     std::stable_sort(ev.begin(), ev.end(),
                      [](const RenderEvent& a, const RenderEvent& b) { return a.frameOffset < b.frameOffset; });
-    Core one, four;
+    // The sum order does not depend on the thread count: renders are
+    // identical with any number of threads.
+    Core one, three, four;
     CHECK(one.Init(Config(2048u, RenderBackend::AVX2, 1u), font.fonts));
+    CHECK(three.Init(Config(2048u, RenderBackend::AVX2, 3u), font.fonts));
     CHECK(four.Init(Config(2048u, RenderBackend::AVX2, 4u), font.fonts));
     const Out a = Play(one, ev, 2048, 512);
     const Out b = Play(four, ev, 2048, 512);
+    const Out c = Play(three, ev, 2048, 512);
     CHECK(one.Stats().active == 2000u);
-    CHECK(MaxDiff(a, b) <= 1e-5f * 2000.0f * 0.125f);
+    CHECK(MaxDiff(a, b) == 0.0f);
+    CHECK(MaxDiff(a, c) == 0.0f);
 }
 
 static void VibratoModulates() {

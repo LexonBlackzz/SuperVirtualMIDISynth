@@ -80,16 +80,21 @@ struct Retire { uint32_t slot; };
 
 // Persistent render threads.  The caller runs jobs too; every thread mixes
 // into its own planes, summed into the output in thread order afterwards.
+// Jobs are dealt to kGroups fixed groups (job j to group j % groups, which
+// spreads clusters of costly voices evenly); each group sums into
+// its own plane and the planes add up in group order, so the output does not
+// depend on the thread count or on which thread took which group.
 class Pool {
 public:
+    static constexpr uint32_t kGroups = 64u;
     using Job = void (*)(uint32_t job, float* l, float* r, float* const* bl, float* const* br, void* user);
     ~Pool() { Stop(); }
     bool Start(uint32_t threads, uint32_t maxFrames) {
         Stop();
         frames_ = maxFrames;
         try {
-            planes_.assign(size_t(threads) * (2u + 2u * kChannelCount) * maxFrames, 0.0f);
-            for (uint32_t t = 1u; t < threads; ++t) workers_.emplace_back([this, t] { Loop(t); });
+            planes_.assign(size_t(kGroups) * 2u * maxFrames, 0.0f);
+            for (uint32_t t = 1u; t < threads; ++t) workers_.emplace_back([this] { Loop(); });
         } catch (...) {
             Stop();
             return false;
@@ -105,38 +110,49 @@ public:
         quit_ = false;
         threads_ = 0u;
     }
-    uint32_t Threads() const { return threads_; }
     void Run(uint32_t jobs, uint32_t frames, Job job, void* user, float* L, float* R,
              float* const* busL, float* const* busR) {
-        job_ = job; user_ = user; jobs_ = jobs; count_ = frames; bus_ = busL && busR;
+        bus_ = busL && busR;
+        if (bus_ && busPlanes_.empty()) {
+            try { busPlanes_.assign(size_t(kGroups) * 2u * kChannelCount * frames_, 0.0f); }
+            catch (...) { bus_ = false; }   // out of memory: the buses stay silent
+        }
+        job_ = job; user_ = user; jobs_ = jobs; count_ = frames;
+        groups_ = (std::min)(jobs, kGroups);
         next_.store(0u);
-        { std::lock_guard<std::mutex> lock(mutex_); pending_ = threads_ - 1u; ++generation_; }
+        { std::lock_guard<std::mutex> lock(mutex_); pending_ = uint32_t(workers_.size()); ++generation_; }
         wake_.notify_all();
-        Work(0u);
+        Work();
         { std::unique_lock<std::mutex> lock(mutex_); done_.wait(lock, [this] { return pending_ == 0u; }); }
-        for (uint32_t t = 0u; t < threads_; ++t) {
-            float* p = Plane(t, 0u);
+        for (uint32_t g = 0u; g < groups_; ++g) {
+            const float* p = Plane(g);
             for (uint32_t i = 0u; i < frames; ++i) { L[i] += p[i]; R[i] += p[frames_ + i]; }
             if (bus_)
                 for (uint32_t c = 0u; c < kChannelCount; ++c) {
-                    const float* bl = Plane(t, 2u + 2u * c);
+                    const float* bl = BusPlane(g, c);
                     const float* br = bl + frames_;
                     for (uint32_t i = 0u; i < frames; ++i) { busL[c][i] += bl[i]; busR[c][i] += br[i]; }
                 }
         }
     }
 private:
-    float* Plane(uint32_t t, uint32_t k) { return planes_.data() + (size_t(t) * (2u + 2u * kChannelCount) + k) * frames_; }
-    void Work(uint32_t t) {
-        float* l = Plane(t, 0u);
-        float* bl[kChannelCount];
-        float* br[kChannelCount];
-        std::memset(l, 0, sizeof(float) * frames_ * (bus_ ? 2u + 2u * kChannelCount : 2u));
-        for (uint32_t c = 0u; c < kChannelCount; ++c) { bl[c] = Plane(t, 2u + 2u * c); br[c] = bl[c] + frames_; }
-        for (uint32_t j; (j = next_.fetch_add(1u)) < jobs_;)
-            job_(j, l, l + frames_, bus_ ? bl : nullptr, bus_ ? br : nullptr, user_);
+    float* Plane(uint32_t g) { return planes_.data() + size_t(g) * 2u * frames_; }
+    float* BusPlane(uint32_t g, uint32_t c) { return busPlanes_.data() + (size_t(g) * kChannelCount + c) * 2u * frames_; }
+    void Work() {
+        for (uint32_t g; (g = next_.fetch_add(1u)) < groups_;) {
+            float* l = Plane(g);
+            float* bl[kChannelCount];
+            float* br[kChannelCount];
+            std::memset(l, 0, sizeof(float) * frames_ * 2u);
+            if (bus_) {
+                std::memset(BusPlane(g, 0u), 0, sizeof(float) * frames_ * 2u * kChannelCount);
+                for (uint32_t c = 0u; c < kChannelCount; ++c) { bl[c] = BusPlane(g, c); br[c] = bl[c] + frames_; }
+            }
+            for (uint32_t j = g; j < jobs_; j += groups_)
+                job_(j, l, l + frames_, bus_ ? bl : nullptr, bus_ ? br : nullptr, user_);
+        }
     }
-    void Loop(uint32_t t) {
+    void Loop() {
         uint64_t seen = 0u;
         for (;;) {
             {
@@ -145,17 +161,17 @@ private:
                 seen = generation_;
                 if (quit_) return;
             }
-            Work(t);
+            Work();
             std::lock_guard<std::mutex> lock(mutex_);
             if (--pending_ == 0u) done_.notify_one();
         }
     }
     std::vector<std::thread> workers_;
-    std::vector<float> planes_;
+    std::vector<float> planes_, busPlanes_;
     std::mutex mutex_;
     std::condition_variable wake_, done_;
     uint64_t generation_ = 0u;
-    uint32_t pending_ = 0u, threads_ = 0u, frames_ = 0u, jobs_ = 0u, count_ = 0u;
+    uint32_t pending_ = 0u, threads_ = 0u, frames_ = 0u, jobs_ = 0u, count_ = 0u, groups_ = 0u;
     bool quit_ = false, bus_ = false;
     std::atomic<uint32_t> next_{0u};
     Job job_ = nullptr;
@@ -218,7 +234,6 @@ struct Core::Impl {
 
     // Render.
     Pool workers;
-    bool workersOn = false;
     uint32_t threads = 1u;
     std::vector<uint32_t> items;                    // active slots, then ghosts | 0x80000000
     std::vector<std::vector<uint32_t>> retired;     // per job
@@ -993,10 +1008,7 @@ struct Core::Impl {
         for (uint32_t g = 0u; g < ghosts.size(); ++g) items.push_back(g | 0x80000000u);
         const uint32_t jobs = uint32_t((items.size() + kJobVoices - 1u) / kJobVoices);
         if (retired.size() < (std::max)(jobs, 1u)) retired.resize((std::max)(jobs, 1u));
-        if (workersOn && jobs > 1u)
-            workers.Run(jobs, frames, &JobThunk, this, L, R, busL, busR);
-        else
-            for (uint32_t j = 0u; j < jobs; ++j) RenderJob(j, L, R, busL, busR);
+        if (jobs) workers.Run(jobs, frames, &JobThunk, this, L, R, busL, busR);
 
         const auto rendered = std::chrono::steady_clock::now();
         stats.renderSeconds += std::chrono::duration<double>(rendered - planned).count();
@@ -1083,7 +1095,7 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     uint32_t threads = config.renderThreads;
     if (threads == 0u) threads = (std::min)(16u, (std::max)(1u, std::thread::hardware_concurrency()));
     m.threads = threads;
-    m.workersOn = threads > 1u && m.workers.Start(threads, m.cfg.maxFrames);
+    if (!m.workers.Start(threads, m.cfg.maxFrames) && !m.workers.Start(1u, m.cfg.maxFrames)) return false;
     return true;
 }
 
