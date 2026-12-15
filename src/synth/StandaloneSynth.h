@@ -944,6 +944,13 @@ public:
     uint32_t VoiceCount(uint8_t channel, uint8_t note) const {
         return voices_.VoiceCountOfKey(channel, note);
     }
+    // The loaded SoundFont stack, for a host that renders it with another core.
+    uint32_t FontCount() const { return uint32_t(banks_.size()); }
+    const SF2Data* Font(uint32_t i) const { return banks_[i].data.get(); }
+    uint32_t FontSampleBase(uint32_t i) const { return banks_[i].sampleBase; }
+    const int16_t* SampleData() const { return sampleData_; }
+    const int16_t* HilbertData() const { return hilbertData_; }
+    uint32_t SampleFrames() const { return sampleFrames_; }
     void PostProcess(float* left, float* right, uint32_t frameCount) {
         ApplyReverb(left, right, frameCount);
         ApplyMono(left, right, frameCount);

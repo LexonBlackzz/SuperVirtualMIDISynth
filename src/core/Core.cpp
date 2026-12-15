@@ -50,11 +50,12 @@ bool CpuHasAvx2() {
     if (r[0] < 7) return false;
     __cpuid(r, 1);
     const bool osxsave = (r[2] & (1 << 27)) != 0, avx = (r[2] & (1 << 28)) != 0;
-    if (!osxsave || !avx || (_xgetbv(0) & 6u) != 6u) return false;
+    const bool fma = (r[2] & (1 << 12)) != 0;   // the AVX2 kernel uses FMA too
+    if (!osxsave || !avx || !fma || (_xgetbv(0) & 6u) != 6u) return false;
     __cpuidex(r, 7, 0);
     return (r[1] & (1 << 5)) != 0;
 #elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
-    return __builtin_cpu_supports("avx2");
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
     return false;
 #endif
@@ -724,21 +725,19 @@ struct Core::Impl {
         if (v.flags & kReleaseKillsLoop) v.loop = 0u;
     }
 
-    // The step for this vibrato window (advance-then-use, SF2 triangle).
-    static float VibratoStep(float base, float ratio, float depth, float cents, float lfoStep,
-                             float& phase, uint32_t& delay, uint32_t frames) {
-        if (lfoStep == 0.0f) return base * ratio;
-        if (delay) {
-            if (delay >= frames) { delay -= frames; return base * ratio; }
-            frames -= delay;
-            delay = 0u;
-        }
-        phase += lfoStep * float(frames);
-        phase -= std::floor(phase);
-        if (!(depth > 0.0f) || !(cents > 0.0f)) return base * ratio;
+    // The step at the LFO's current point (SF2 triangle, starts at 0 going up).
+    static float VibratoStep(float step, float cents, float phase, uint32_t delay) {
+        if (delay) return step;
         const float t = phase * 4.0f;
         const float tri = t < 1.0f ? t : (t < 3.0f ? 2.0f - t : t - 4.0f);
-        return base * ratio * std::pow(2.0f, cents * depth * tri / 1200.0f);
+        return step * std::exp2(cents * tri / 1200.0f);
+    }
+    static void AdvanceLfo(float& phase, uint32_t& delay, float lfoStep, uint32_t frames) {
+        if (delay >= frames) { delay -= frames; return; }
+        frames -= delay;
+        delay = 0u;
+        phase += lfoStep * float(frames);
+        phase -= std::floor(phase);
     }
 
     // Renders one voice or ghost over the stretch.  Returns false when it
@@ -779,13 +778,17 @@ struct Core::Impl {
             uint32_t next = stop;
             if (!released && release < next) next = release;
             if (op < list.size() && list[op].frame < next) next = list[op].frame;
-            if (vib) {
+            // Vibrato steps the pitch once per 64-frame window while the
+            // channel's depth is up; the LFO runs on either way.
+            if (vib && st.depth > 0.0f) {
                 if (window == 0u) {
                     window = kVibratoWindow;
-                    v.step = VibratoStep(v.baseStep, ratio, st.depth, vibCents, vibStep, vibPhase,
-                                         vibDelay, kVibratoWindow);
+                    v.step = VibratoStep(v.baseStep * ratio, st.depth * vibCents, vibPhase, vibDelay);
                 }
                 if (cursor + window < next) next = cursor + window;
+            } else if (window != 0u) {
+                window = 0u;
+                v.step = v.baseStep * ratio;
             }
             a.outL = L + cursor;
             a.outR = R + cursor;
@@ -793,7 +796,12 @@ struct Core::Impl {
             a.mixR = v.gainR * st.mixR;
             const uint32_t want = next - cursor;
             const uint32_t got = run(v, a, want);
-            if (vib) window -= want < window ? want : window;
+            counted += got;
+            ++segs;
+            if (vib) {
+                AdvanceLfo(vibPhase, vibDelay, vibStep, want);
+                window -= want < window ? want : window;
+            }
             if (v.stage == kDone) return false;
             (void)got;
             cursor = next;
@@ -813,7 +821,10 @@ struct Core::Impl {
         return got == n && v.stage != kDone && fadeLeft > n;
     }
 
+    std::atomic<uint64_t> voiceSamples{0u}, segments{0u};
+    static inline thread_local uint64_t counted = 0u, segs = 0u;
     void RenderJob(uint32_t job, float* outL, float* outR, float* const* busL, float* const* busR) {
+        counted = segs = 0u;
         const size_t first = size_t(job) * kJobVoices;
         const size_t last = (std::min)(items.size(), first + kJobVoices);
         std::vector<uint32_t>& gone = retired[job];
@@ -842,6 +853,8 @@ struct Core::Impl {
                                           touched && mute[s], outL, outR, busL, busR);
             if (!alive) gone.push_back(s);
         }
+        voiceSamples += counted;
+        segments += segs;
     }
 
     static void JobThunk(uint32_t job, float* l, float* r, float* const* bl, float* const* br, void* user) {
@@ -851,6 +864,7 @@ struct Core::Impl {
     // Plans and renders one stretch of `frames` frames (no Reset inside).
     void Stretch(const RenderEvent* ev, uint32_t n, uint32_t base, float* L, float* R,
                  uint32_t frames, float* const* busL, float* const* busR) {
+        const auto stretchBegan = std::chrono::steady_clock::now();
         ++block;
         if (block == 0u) { std::fill(stamp.begin(), stamp.end(), 0u); block = 1u; }
         stretchFrames = frames;
@@ -912,6 +926,8 @@ struct Core::Impl {
         }
 
         // Render.
+        const auto planned = std::chrono::steady_clock::now();
+        stats.planSeconds += std::chrono::duration<double>(planned - stretchBegan).count();
         Compact();
         items.clear();
         items.insert(items.end(), active.begin(), active.end());
@@ -923,6 +939,8 @@ struct Core::Impl {
         else
             for (uint32_t j = 0u; j < jobs; ++j) RenderJob(j, L, R, busL, busR);
 
+        const auto rendered = std::chrono::steady_clock::now();
+        stats.renderSeconds += std::chrono::duration<double>(rendered - planned).count();
         // Post: retire, drop finished ghosts, carry fades on.
         for (uint32_t j = 0u; j < jobs; ++j)
             for (uint32_t s : retired[j]) Free(s);
@@ -950,6 +968,7 @@ struct Core::Impl {
         lastOffered = offered;
         lastAdmitted = admitted;
         lastOthers = others;
+        stats.postSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - rendered).count();
     }
     uint64_t lastOffered = 0u, lastAdmitted = 0u, lastOthers = 0u;
 
@@ -1077,7 +1096,12 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
                  m.active.size(), m.lastOthers);
 }
 
-CoreStats Core::Stats() const { return impl_->stats; }
+CoreStats Core::Stats() const {
+    CoreStats s = impl_->stats;
+    s.voiceSamples = impl_->voiceSamples.load();
+    s.segments = impl_->segments.load();
+    return s;
+}
 const char* Core::BackendName() const { return impl_->backendName; }
 
 }  // namespace svms::core

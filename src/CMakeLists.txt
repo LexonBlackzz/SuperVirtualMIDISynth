@@ -360,13 +360,15 @@ if(NOT SVMS_XP_COMPAT)
     if(MSVC)
         set_source_files_properties(core/KernelAVX2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     else()
-        set_source_files_properties(core/KernelAVX2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mno-fma")
+        set_source_files_properties(core/KernelAVX2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
         set_source_files_properties(core/KernelSSE2.cpp PROPERTIES COMPILE_OPTIONS "-msse2;-mno-avx")
         target_link_libraries(svms_core PUBLIC pthread)
     endif()
     add_executable(svms_v4_core_tests tests/V4CoreTests.cpp)
     target_link_libraries(svms_v4_core_tests PRIVATE svms_core)
     add_test(NAME svms_v4_core COMMAND svms_v4_core_tests)
+    add_executable(svms_v4_core_bench tests/V4CoreBench.cpp)
+    target_link_libraries(svms_v4_core_bench PRIVATE svms_core)
 endif()
 
 if(NOT WIN32)
@@ -411,7 +413,7 @@ if(NOT WIN32)
     target_compile_options(svms_v3_render PRIVATE
         -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(svms_v3_render PRIVATE Threads::Threads)
-    target_link_libraries(svms_v3_render PRIVATE svms_canonical_engine)
+    target_link_libraries(svms_v3_render PRIVATE svms_canonical_engine svms_core)
 
     add_executable(svmsd
         frontends/LinuxDaemon.cpp
@@ -795,7 +797,7 @@ if(NOT SVMS_XP_COMPAT AND SVMS_BASS_SHIM)
     add_library(svmsbass SHARED frontends/FrontWinMM.cpp
         $<TARGET_OBJECTS:svms_offline_render>
         "${SVMS_GENERATED_DIR}/SVMSDriverVersion.rc")
-    target_link_libraries(svmsbass PRIVATE svms_canonical_engine)
+    target_link_libraries(svmsbass PRIVATE svms_canonical_engine svms_core)
     list(APPEND SVMS_DLL_TARGETS svmsbass)
 endif()
 
@@ -1206,7 +1208,7 @@ if(NOT SVMS_XP_COMPAT)
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
     target_link_libraries(svms_v3_render PRIVATE shell32 d3d11 dxgi d3dcompiler)
-    target_link_libraries(svms_v3_render PRIVATE svms_canonical_engine)
+    target_link_libraries(svms_v3_render PRIVATE svms_canonical_engine svms_core)
     set_target_properties(svms_v3_render PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 

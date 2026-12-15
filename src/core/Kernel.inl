@@ -1,6 +1,7 @@
 // The v4 voice kernel body.  Included by Kernel{Scalar,SSE2,AVX2}.cpp inside
-// a namespace of their own, after they define kW (frames per chunk) and
-// Fetch(), which turns kW sample positions into kW interpolated samples.
+// a namespace of their own, after they define kW (frames per chunk), a float
+// vector F of kW lanes (Set1/Load/Store/Add/Mul/MulAdd/Min/Max/Last; Load/Store
+// unaligned) and Fetch(), which interpolates the samples at kW positions.
 // Every helper here is local to that namespace on purpose (see Kernel.h).
 
 inline uint32_t Index(uint64_t p) { return uint32_t(p >> 32); }
@@ -90,7 +91,7 @@ inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, bool& don
 // Frames the voice can run as whole chunks: no wrap, no sample end, no stage
 // change, no filter state carried between lanes by the vector part.
 inline uint32_t ChunkRun(const Voice& v, uint64_t step, uint32_t frames) {
-    if (kW == 1 || v.stage == kDelay || v.stage == kHold) return 0u;
+    if (v.stage == kDelay || v.stage == kHold) return 0u;
     const uint64_t limit = uint64_t(Limit(v) - 1u) << 32;  // idx + 1 < Limit
     if (v.pos >= limit || step == 0u) return 0u;
     uint64_t fit = (limit - v.pos - 1u) / step + 1u;        // frames with idx < Limit - 1
@@ -104,10 +105,20 @@ inline uint32_t ChunkRun(const Voice& v, uint64_t step, uint32_t frames) {
 
 inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
     const uint64_t step = uint64_t(double(v.step) * 4294967296.0);
+    // Per-lane offsets and gain ladders for whole chunks: lane k advances
+    // k steps, and its gain is the stage's recurrence applied k + 1 times.
+    alignas(32) uint64_t stepK[kW];
+    alignas(32) float decayK[kW], releaseK[kW], attackK[kW];
+    float d = 1.0f, r = 1.0f;
+    for (int k = 0; k < kW; ++k) {
+        stepK[k] = step * uint64_t(k);
+        decayK[k] = d *= v.decaySlope;
+        releaseK[k] = r *= v.releaseDecay;
+        attackK[k] = v.attackStep * float(k + 1);
+    }
+    const F mixL = Set1(a.mixL), mixR = Set1(a.mixR);
     float fade = a.fade;
     uint32_t n = 0u;
-    alignas(32) uint32_t idx[kW];
-    alignas(32) float w[kW], x[kW], g[kW];
     while (n < frames) {
         const uint32_t run = a.rot || a.fadeStep != 0.0f ? 0u : ChunkRun(v, step, frames - n);
         if (run == 0u) {
@@ -124,45 +135,44 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             continue;
         }
         for (const uint32_t end = n + run; n < end; n += kW) {
-            uint64_t p = v.pos;
-            for (int k = 0; k < kW; ++k, p += step) { idx[k] = v.start + Index(p); w[k] = Weight(p); }
-            v.pos = p;
-            Fetch(a.samples, idx, w, x);
+            // Sample data streams from memory: ask for it a few chunks ahead.
+            Prefetch(a.samples + v.start + Index(v.pos + (step << 6)));
+            F x = Fetch(a.samples + v.start, v.pos, stepK);
+            v.pos += step * kW;
             if (v.flags & kFilter) {
+                alignas(32) float t[kW];
+                Store(t, x);
                 for (int k = 0; k < kW; ++k) {
-                    const float y = x[k] * v.fa0 + v.z1;
-                    v.z1 = x[k] * (2.0f * v.fa0) + v.z2 - v.fb1 * y;
-                    v.z2 = x[k] * v.fa0 - v.fb2 * y;
-                    x[k] = y;
+                    const float y = t[k] * v.fa0 + v.z1;
+                    v.z1 = t[k] * (2.0f * v.fa0) + v.z2 - v.fb1 * y;
+                    v.z2 = t[k] * v.fa0 - v.fb2 * y;
+                    t[k] = y;
                 }
+                x = Load(t);
             }
-            float gain = v.gain;
+            F g;
             switch (v.stage) {
             case kAttack:
-                for (int k = 0; k < kW; ++k) { gain += v.attackStep; if (gain > v.target) gain = v.target; g[k] = gain; }
+                g = Min(Set1(v.target), Add(Set1(v.gain), Load(attackK)));
                 v.left -= kW;
                 break;
             case kDecay:
-                for (int k = 0; k < kW; ++k) { gain *= v.decaySlope; if (gain < v.sustain) gain = v.sustain; g[k] = gain; }
+                g = Max(Set1(v.sustain), Mul(Set1(v.gain), Load(decayK)));
                 v.left -= kW;
                 break;
             case kRelease:
-                for (int k = 0; k < kW; ++k) { gain *= v.releaseDecay; g[k] = gain; }
+                g = Mul(Set1(v.gain), Load(releaseK));
                 if (v.relLeft != UINT32_MAX) v.relLeft -= kW;
                 break;
             default:
-                for (int k = 0; k < kW; ++k) g[k] = gain;
+                g = Set1(v.gain);
                 break;
             }
-            v.gain = gain;
+            v.gain = Last(g);
             if (!a.mute) {
-                float* outL = a.outL + n;
-                float* outR = a.outR + n;
-                for (int k = 0; k < kW; ++k) {
-                    const float s = x[k] * g[k];
-                    outL[k] += s * a.mixL;
-                    outR[k] += s * a.mixR;
-                }
+                const F y = Mul(x, g);
+                Store(a.outL + n, MulAdd(y, mixL, Load(a.outL + n)));
+                Store(a.outR + n, MulAdd(y, mixR, Load(a.outR + n)));
             }
             if (v.stage == kRelease && v.relLeft == UINT32_MAX && v.gain < a.floor) {
                 v.stage = kDone;

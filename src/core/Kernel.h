@@ -8,6 +8,9 @@
 #include "synth/Types.h"
 
 #include <cstdint>
+#if defined(_MSC_VER)
+#include <xmmintrin.h>
+#endif
 
 namespace svms::core {
 
@@ -27,6 +30,16 @@ struct RunArgs {
 // frames consumed.  A voice that finished is left in stage kDone (its last
 // audible frame is counted).
 using RunFn = uint32_t (*)(Voice& v, const RunArgs& args, uint32_t frames);
+
+static inline void Prefetch(const void* p) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#elif defined(__GNUC__)
+    __builtin_prefetch(p);
+#else
+    (void)p;
+#endif
+}
 
 RunFn ScalarRun();
 RunFn Sse2Run();

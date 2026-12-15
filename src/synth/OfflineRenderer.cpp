@@ -19,6 +19,7 @@
 #include "synth/StandaloneSynth.h"
 #include "render/RealtimeBlock.h"
 #include "canonical/CanonicalEngine.h"
+#include "core/Core.h"
 #if !defined(SVMS_XP_COMPAT) && defined(_WIN32)
 #include "render/GpuSynth.h"
 #endif
@@ -100,6 +101,7 @@ struct Options {
     uint32_t maxSeconds = 0u;          // --max-seconds: stop the MIDI after N s (0 = all)
     uint32_t fromSeconds = 0u;         // --from: start at this point of the MIDI (s)
     bool canonicalSynth = false;
+    bool v4Core = false;               // --synth v4 / SVMS_CORE=v4
     std::wstring cancelEvent;
     std::vector<uint32_t> stemTracks;  // --tracks: keep notes of these tracks only
     std::wstring stems;                // --stems separate|merge|both: one instance per track
@@ -338,7 +340,7 @@ void Usage() {
            L"  --sample-rate N       Output rate (default: V3 config)\n"
            L"  --max-voices N        Voice limit, 1-524288 or the build's SVMS_MAX_POLYPHONY (default: V3 config)\n"
            L"  --render-threads N     Total voice-render threads, 0-64 (default: V3 config)\n"
-           L"  --synth legacy|canonical  Temporary offline synthesis selector\n"
+           L"  --synth legacy|canonical|v4  Offline synthesis core (SVMS_CORE=v4 also picks v4)\n"
            L"  --event-buffer-mb N   Parsed-event ring (default 128 MiB)\n"
            L"  --block-frames N      Render block size (default 8192)\n"
            L"  --tail-seconds N      Maximum natural-release tail (default 30)\n"
@@ -437,6 +439,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& o) {
             const std::wstring name=p;
             if (name == L"legacy") o.canonicalSynth=false;
             else if (name == L"canonical") o.canonicalSynth=true;
+            else if (name == L"v4") o.v4Core=true;
             else return false;
         }
         else if (arg == L"--tuning-edo") { const auto p=value(); if (!p || !ParseU32(p,12,31,o.tuningEdo) || (o.tuningEdo!=12 && o.tuningEdo!=31)) return false; }
@@ -1297,6 +1300,151 @@ private:
     float* outR_ = nullptr;
 };
 
+// Session backed by the v4 core (--synth v4).  A StandaloneSynth with a
+// one-voice pool loads the SoundFont stack and runs the post chain (reverb,
+// mono, limiter); the core does everything between.
+class V4OfflineSession final : public OfflineSessionSynth {
+public:
+    bool Initialize(const Options& o, std::string& error) override {
+        StandaloneSynthConfig config{};
+        config.soundfont = o.soundfont;
+        config.sampleRate = o.sampleRate;
+        config.maxVoices = 1u;
+        config.renderThreads = 1u;
+        config.maxBlockFrames = o.blockFrames;
+        config.masterVolume = o.masterVolume;
+        config.limiterEnabled = o.limiterEnabled;
+        config.limiterAlgorithm = o.limiterAlgorithm;
+        config.limiterThreshold = o.limiterThreshold;
+        config.limiterLookaheadMs = o.limiterLookaheadMs;
+        config.limiterAttackMs = o.limiterAttackMs;
+        config.limiterReleaseMs = o.limiterReleaseMs;
+        config.phaseRotationMode = o.phaseRotationMode;
+        if (!host_.Initialize(config, error)) return false;
+        core::CoreFonts fonts;
+        fonts.count = (std::min)(host_.FontCount(), uint32_t(kMaxSoundFontStackEntries));
+        for (uint32_t i = 0u; i < fonts.count; ++i) {
+            fonts.data[i] = host_.Font(i);
+            fonts.sampleBase[i] = host_.FontSampleBase(i);
+        }
+        fonts.samples = host_.SampleData();
+        fonts.hilbert = host_.HilbertData();
+        fonts.frames = host_.SampleFrames();
+        core::CoreConfig c;
+        c.maxVoices = o.maxVoices;
+        c.maxFrames = (std::max)(o.blockFrames, 1u);
+        c.sampleRate = o.sampleRate;
+        c.renderThreads = o.renderThreads;
+        c.backend = o.backend;
+        c.rotationMode = o.phaseRotationMode;
+        c.live.masterVolume = 1.0f;   // the host applies master volume after
+        if (const char* cap = std::getenv("SVMS_RENDER_CAP")) c.renderCapPercent = uint32_t(std::strtoul(cap, nullptr, 10));
+        if (!core_.Init(c, fonts)) { error = "v4 core: out of memory"; return false; }
+        maxFrames_ = c.maxFrames;
+        return true;
+    }
+    void Dispatch(uint32_t message, uint64_t frame) override {
+        RealtimeEvent e{};
+        e.message = message;
+        e.targetFrame = frame;
+        e.reset = message == kInternalResetMessage;
+        pending_.push_back(e);
+    }
+    void Render(float* left, float* right, uint32_t frames, uint64_t frame) override {
+        RenderEvents(pending_.data(), pending_.size(), left, right, frames, frame);
+        pending_.clear();
+    }
+    void ReleaseAll() override {
+        for (uint8_t c = 0; c < kChannelCount; ++c) Dispatch(0xb0u | c | (123u << 8), 0u);
+    }
+    bool RenderEvents(const RealtimeEvent* events, size_t count, float* left, float* right,
+                      uint32_t frames, uint64_t frame) override {
+        batch_.clear();
+        for (size_t i = 0u; i < count; ++i) {
+            RenderEvent ev{};
+            if (Convert(events[i], ev)) {
+                const uint64_t at = (std::max)(events[i].targetFrame, frame) - frame;
+                ev.frameOffset = uint32_t((std::min)(at, uint64_t(frames - 1u)));
+                batch_.push_back(ev);
+            }
+        }
+        // Blocks longer than the core's limit render in pieces.
+        size_t at = 0u;
+        for (uint32_t done = 0u; done < frames;) {
+            const uint32_t n = (std::min)(frames - done, maxFrames_);
+            size_t end = at;
+            while (end < batch_.size() && batch_[end].frameOffset < done + n) batch_[end++].frameOffset -= done;
+            core_.Render(batch_.data() + at, uint32_t(end - at), left + done, right + done, n);
+            host_.PostProcess(left + done, right + done, n);
+            at = end;
+            done += n;
+        }
+        return true;
+    }
+    uint32_t Active() const override { return core_.Stats().active; }
+    uint32_t Tails() const override { return core_.Stats().ghosts; }
+    uint32_t Steals() const override { return uint32_t(core_.Stats().steals); }
+    uint32_t Free() const override { return 0u; }
+    uint64_t NoteCalls() const override { return core_.Stats().launches; }
+    uint64_t MatchedNotes() const override { return core_.Stats().launches; }
+    uint64_t PhysicalLaunches() const override { return core_.Stats().launches; }
+    uint64_t RetiredVoices() const override { return 0u; }
+    uint64_t DroppedVoices() const override { return core_.Stats().dropped; }
+    uint64_t MissingPresets() const override { return 0u; }
+    uint64_t MissingRegions() const override { return 0u; }
+    uint64_t InvalidRegions() const override { return 0u; }
+    uint64_t FallbackRegions() const override { return 0u; }
+    const char* Backend() const override { return core_.BackendName(); }
+private:
+    // MIDI and the engine's tagged SysEx messages to core events.
+    static bool Convert(const RealtimeEvent& due, RenderEvent& ev) {
+        const uint32_t m = due.message;
+        ev.ingressSequence = uint32_t(due.sequence);
+        if (due.reset || m == kInternalResetMessage) { ev.type = RenderEventType::Reset; return true; }
+        if (IsInternalEngineMessage(m)) {
+            if ((m & 0xffffc000u) == kInternalMasterVolumeTag) ev.type = RenderEventType::MasterVolume;
+            else if ((m & 0xffffc000u) == kInternalMasterFineTuneTag) ev.type = RenderEventType::MasterFineTune;
+            else if ((m & 0xffffff80u) == kInternalMasterTransposeTag) { ev.type = RenderEventType::MasterTranspose; ev.data1 = uint8_t(m & 0x7fu); return true; }
+            else if ((m & 0xff000000u) == kInternalRhythmPartTag) {
+                ev.type = RenderEventType::RhythmPart;
+                ev.channel = uint8_t((m >> 8u) & 0x0fu);
+                ev.data1 = uint8_t(m & 0x03u);
+                return true;
+            } else return false;
+            ev.data1 = uint8_t(m & 0x7fu);
+            ev.data2 = uint8_t((m >> 7u) & 0x7fu);
+            return true;
+        }
+        const uint8_t status = uint8_t(m);
+        switch (status & 0xf0u) {
+        case 0x90u: ev.type = (m & 0xff0000u) ? RenderEventType::NoteOn : RenderEventType::NoteOff; break;
+        case 0x80u: ev.type = RenderEventType::NoteOff; break;
+        case 0xb0u: ev.type = RenderEventType::ControlChange; break;
+        case 0xc0u: ev.type = RenderEventType::ProgramChange; break;
+        case 0xd0u: ev.type = RenderEventType::ChannelPressure; break;
+        case 0xe0u: ev.type = RenderEventType::PitchBend; break;
+        default: return false;
+        }
+        ev.channel = status & 0x0fu;
+        ev.data1 = uint8_t((m >> 8u) & 0x7fu);
+        ev.data2 = uint8_t((m >> 16u) & 0x7fu);
+        if (ev.type == RenderEventType::NoteOn && due.count > 1u) ev.count = due.count;
+        return true;
+    }
+    StandaloneSynth host_;
+    core::Core core_;
+    std::vector<RenderEvent> batch_;
+    std::vector<RealtimeEvent> pending_;
+    uint32_t maxFrames_ = 4096u;
+public:
+    ~V4OfflineSession() override {
+        const core::CoreStats st = core_.Stats();
+        std::fprintf(stderr, "v4 core: plan %.2f s, render %.2f s, post %.2f s, launches %llu, steals %llu, dropped %llu, voice-samples %.3g, segments %.3g\n",
+                     st.planSeconds, st.renderSeconds, st.postSeconds, (unsigned long long)st.launches,
+                     (unsigned long long)st.steals, (unsigned long long)st.dropped, double(st.voiceSamples), double(st.segments));
+    }
+};
+
 // Session backed by the canonical engine (--synth canonical).
 class CanonicalOfflineSession final : public OfflineSessionSynth {
 public:
@@ -1812,7 +1960,10 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
     if (!ring.IsValid()) return fail("cannot allocate parsed-event ring");
 
     std::unique_ptr<OfflineSessionSynth> synth;
-    if (o.canonicalSynth)
+    const char* coreEnv = std::getenv("SVMS_CORE");
+    if (o.v4Core || (coreEnv && std::strcmp(coreEnv, "v4") == 0))
+        synth = std::make_unique<V4OfflineSession>();
+    else if (o.canonicalSynth)
         synth = std::make_unique<CanonicalOfflineSession>();
     else
         synth = o.shards > 1u ? std::unique_ptr<OfflineSessionSynth>(std::make_unique<ShardedOfflineSession>())

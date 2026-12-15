@@ -10,6 +10,7 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-15 perf(v4): the v4 core renders whole chunks in real vectors, prefetches sample data and skips vibrato windows at zero depth; `svms_v3_render --synth v4` (or SVMS_CORE=v4) renders through it. On Krash Noets (4 s, CF-162, one thread, CPU only) it renders in 15.5 s against 38.9 s for the v3 core.
 - 2026-12-15 feat(v4): a new synthesis core beside the old one. One voice record, one render path, one kernel source built for scalar, SSE2 and AVX2, its own small thread pool; about 1,600 lines. Same launch math, envelopes, pedals, exclusive classes, ghosts, vibrato, rotation, decimation and render cap; exact event frames. Not wired into the driver yet (`svms_v4_core` tests only).
 
 ## 0.13.0 (2026-12-15)

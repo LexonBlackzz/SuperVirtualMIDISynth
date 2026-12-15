@@ -50,6 +50,8 @@ struct CoreConfig {
 struct CoreStats {
     uint32_t active = 0u, ghosts = 0u, mixed = 0u;
     uint64_t launches = 0u, steals = 0u, dropped = 0u, resets = 0u;
+    double planSeconds = 0.0, renderSeconds = 0.0, postSeconds = 0.0;
+    uint64_t voiceSamples = 0u, segments = 0u;
 };
 
 // A note-on the host still wants (termination fences); null = all.
