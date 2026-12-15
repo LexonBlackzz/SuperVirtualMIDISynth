@@ -1026,6 +1026,12 @@ private:
 #endif
         return voiceManager ? voiceManager->GetMaxVoices() : 0u;
     }
+    uint32_t RenderThreadsHere() const noexcept {
+#if !defined(SVMS_XP_COMPAT)
+        if (v4Core_) return v4Core_->Threads();
+#endif
+        return renderScalar ? renderScalar->GetRenderThreadCount() : 0u;
+    }
     uint32_t StealsHere() const noexcept {
 #if !defined(SVMS_XP_COMPAT)
         if (v4Core_) return v4Steals_;

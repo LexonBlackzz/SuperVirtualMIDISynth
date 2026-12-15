@@ -36,7 +36,8 @@ struct CoreFonts {
 };
 
 struct CoreConfig {
-    uint32_t maxVoices = 1000u;
+    uint32_t maxVoices = 1000u;                // the user's limit, any size
+    uint32_t initialVoices = 4096u;            // the pool starts here and grows on demand
     uint32_t maxFrames = 4096u;
     uint32_t sampleRate = 48000u;
     uint32_t renderThreads = 1u;               // 0 = hardware concurrency
@@ -56,6 +57,7 @@ struct CoreStats {
     uint64_t launches = 0u, steals = 0u, dropped = 0u, resets = 0u;
     double planSeconds = 0.0, renderSeconds = 0.0, postSeconds = 0.0;
     uint64_t voiceSamples = 0u, segments = 0u, ghostsLost = 0u;
+    uint32_t capacity = 0u;                    // slots allocated now (<= the limit)
 };
 
 // A note-on the host still wants (termination fences); null = all.
@@ -83,6 +85,7 @@ public:
                 float* const* busRight = nullptr);
     CoreStats Stats() const;
     const char* BackendName() const;
+    uint32_t Threads() const;
 
     struct Impl;
 private:

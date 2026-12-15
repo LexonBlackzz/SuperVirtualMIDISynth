@@ -199,6 +199,7 @@ struct Core::Impl {
     const float* storeData = nullptr;   // store.data() or the host's floats
     bool fontsPending = false;
     uint32_t pendingVoices = 0u;
+    uint32_t growCeiling = UINT32_MAX;      // lowered when an allocation fails
     RuntimeConfigSnapshot live{}, pendingLive{};
     bool livePending = false;
     float floorGain = kVoiceRetireThreshold;
@@ -291,8 +292,43 @@ struct Core::Impl {
         } catch (...) {
             return false;
         }
-        cfg.maxVoices = voices;
         return true;
+    }
+
+    // Grows the pool to hold `want` voices (at least doubling, at most the
+    // limit), keeping every voice as it is.  New slots are handed out after
+    // the free ones, lowest first, as a pool that large from the start
+    // would.  Out of memory: the pool stays as it is and stops growing.
+    void Grow(uint64_t want) {
+        const uint32_t old = uint32_t(hot.size());
+        const uint32_t ceiling = (std::min)(cfg.maxVoices, growCeiling);
+        if (want <= old || old >= ceiling) return;
+        const uint32_t n = uint32_t((std::min)(uint64_t(ceiling), (std::max)(want, uint64_t(old) * 2u)));
+        try {
+            // Every per-slot array before `hot`: hot.size() is the capacity,
+            // so a failure part way leaves the others merely longer.
+            cold.resize(n);
+            if (cfg.rotationMode) rot.resize(n);
+            stamp.resize(n, 0u);
+            startFrame.resize(n, 0u);
+            startOrdinal.resize(n, 0u);
+            releaseFrame.resize(n, kNone);
+            fastRelease.resize(n, 0u);
+            mute.resize(n, 0u);
+            activePos.resize(n, kNone);
+            std::vector<uint32_t> free;
+            free.reserve(freeList.size() + (n - old));
+            for (uint32_t i = n; i-- > old;) free.push_back(i);
+            free.insert(free.end(), freeList.begin(), freeList.end());
+            active.reserve(n);
+            candidates.reserve(n);
+            items.reserve(size_t(n) * 2u);
+            ghosts.reserve(n);
+            hot.resize(n, Voice{});
+            freeList.swap(free);
+        } catch (...) {
+            growCeiling = uint32_t(hot.size());
+        }
     }
 
     void ResetChannels() {
@@ -1103,7 +1139,7 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     m.run = b == RenderBackend::AVX2 ? Avx2Run() : b == RenderBackend::SSE2 ? Sse2Run() : ScalarRun();
     m.backendName = b == RenderBackend::AVX2 ? "avx2" : b == RenderBackend::SSE2 ? "sse2" : "scalar";
     m.cfg.backend = b;
-    if (!m.Allocate(m.cfg.maxVoices)) return false;
+    if (!m.Allocate((std::min)(m.cfg.maxVoices, (std::max)(1u, config.initialVoices)))) return false;
     m.ResetChannels();
     BuildVelocityTable(m.channels, m.live, m.velGain);
     m.cap.SetPercent(config.renderCapPercent);
@@ -1166,13 +1202,24 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
             m.launchedLayers.clear();
         }
         if (m.pendingVoices != 0u && m.pendingVoices != m.cfg.maxVoices) {
-            if (!m.Allocate(m.pendingVoices)) m.Allocate(m.cfg.maxVoices);
+            const uint32_t start = (std::max)(1u, m.cfg.initialVoices);
+            if (m.Allocate((std::min)(m.pendingVoices, start))) m.cfg.maxVoices = m.pendingVoices;
+            else m.Allocate((std::min)(m.cfg.maxVoices, start));
+            m.growCeiling = UINT32_MAX;
 
         }
         m.fontsPending = false;
         for (uint8_t c = 0; c < kChannelCount; ++c) m.RefreshPreset(c);
     }
     m.pendingVoices = 0u;
+
+    // Room for this block's notes: each may start a voice per layer (two
+    // covers stereo pairs; a larger stack steals until the next block grows).
+    uint64_t launches = 0u;
+    for (uint32_t i = 0u; i < count; ++i)
+        if (events[i].type == RenderEventType::NoteOn || events[i].type == RenderEventType::NoteReExcite)
+            launches += events[i].count > 1u ? events[i].count : 1u;
+    if (launches) m.Grow(m.active.size() + 2u * launches);
 
     // Split at resets.
     uint32_t from = 0u, first = 0u;
@@ -1201,8 +1248,10 @@ CoreStats Core::Stats() const {
     CoreStats s = impl_->stats;
     s.voiceSamples = impl_->voiceSamples.load();
     s.segments = impl_->segments.load();
+    s.capacity = uint32_t(impl_->hot.size());
     return s;
 }
 const char* Core::BackendName() const { return impl_->backendName; }
+uint32_t Core::Threads() const { return impl_->threads; }
 
 }  // namespace svms::core

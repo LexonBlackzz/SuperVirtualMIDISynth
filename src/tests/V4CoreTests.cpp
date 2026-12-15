@@ -424,6 +424,43 @@ static void MergedNoteOnLaunchesEach() {
     CHECK(core.Stats().active == 3u);
 }
 
+// The pool starts small and grows to fit each block's notes, up to the
+// user's limit: a limit of two billion costs nothing until notes need it,
+// and growing while voices sound changes nothing in the output.
+static void PoolGrowsOnDemand() {
+    TestFont font;
+    auto notes = [](uint32_t from, uint32_t n) {
+        std::vector<RenderEvent> ev;
+        for (uint32_t i = 0u; i < n; ++i)
+            ev.push_back(On(uint8_t(i % 128u), from + i % 1000u, uint8_t((i / 128u) % 8u)));  // no drums
+        std::sort(ev.begin(), ev.end(), [](const RenderEvent& x, const RenderEvent& y) {
+            return x.frameOffset < y.frameOffset;
+        });
+        return ev;
+    };
+    std::vector<RenderEvent> ev = notes(0u, 10000u), later = notes(4096u, 10000u);
+    ev.insert(ev.end(), later.begin(), later.end());
+
+    Core grown;
+    CHECK(grown.Init(Config(2000000000u), font.fonts));
+    Play(grown, {}, 64, 64);
+    CHECK(grown.Stats().capacity <= 4096u);
+    const Out a = Play(grown, ev, 8192, 2048);
+    CHECK(grown.Stats().launches == 20000u);
+    CHECK(grown.Stats().steals == 0u);
+    CHECK(grown.Stats().dropped == 0u);
+    CHECK(grown.Stats().active == 20000u);
+    CHECK(grown.Stats().capacity >= 20000u);
+
+    CoreConfig big = Config(2000000000u);
+    big.initialVoices = 32768u;
+    Core fixed;
+    CHECK(fixed.Init(big, font.fonts));
+    Play(fixed, {}, 64, 64);
+    const Out b = Play(fixed, ev, 8192, 2048);
+    CHECK(MaxDiff(a, b) == 0.0f);
+}
+
 int main() {
     struct { const char* name; void (*fn)(); } tests[] = {
         {"OnsetAtExactFrame", OnsetAtExactFrame},
@@ -445,6 +482,7 @@ int main() {
         {"FontSwapFadesAndDropsOldStore", FontSwapFadesAndDropsOldStore},
         {"MergedNoteOnLaunchesEach", MergedNoteOnLaunchesEach},
         {"LaunchCacheFollowsChanges", LaunchCacheFollowsChanges},
+        {"PoolGrowsOnDemand", PoolGrowsOnDemand},
     };
     for (auto& t : tests) {
         const int before = g_failures;

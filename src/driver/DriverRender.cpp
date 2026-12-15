@@ -1224,9 +1224,9 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
                                    snap->masterVolume,
                                   UsesXPWaveOut(self->audioOutput),
                                   render->GetRenderBackend(),
-                                  render->GetRenderThreadCount() + static_cast<uint32_t>(
+                                  self->RenderThreadsHere() + static_cast<uint32_t>(
                                       self->SumShards([](const Driver& c) {
-                                          return c.renderScalar ? c.renderScalar->GetRenderThreadCount() : 0u; })),
+                                          return c.RenderThreadsHere(); })),
                                   self->shardCount_,
                                   render->GetMulticoreEffectiveness(),
                                   s_schedulerSmoothed, s_dispatchSmoothed,
