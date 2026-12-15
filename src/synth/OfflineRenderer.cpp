@@ -1439,9 +1439,9 @@ private:
 public:
     ~V4OfflineSession() override {
         const core::CoreStats st = core_.Stats();
-        std::fprintf(stderr, "v4 core: plan %.2f s, render %.2f s, post %.2f s, launches %llu, steals %llu, dropped %llu, voice-samples %.3g, segments %.3g\n",
+        std::fprintf(stderr, "v4 core: plan %.2f s, render %.2f s, post %.2f s, launches %llu, steals %llu, dropped %llu, voice-samples %.3g, segments %.3g, ghosts lost %llu\n",
                      st.planSeconds, st.renderSeconds, st.postSeconds, (unsigned long long)st.launches,
-                     (unsigned long long)st.steals, (unsigned long long)st.dropped, double(st.voiceSamples), double(st.segments));
+                     (unsigned long long)st.steals, (unsigned long long)st.dropped, double(st.voiceSamples), double(st.segments), (unsigned long long)st.ghostsLost);
     }
 };
 

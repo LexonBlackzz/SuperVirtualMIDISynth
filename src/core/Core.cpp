@@ -385,7 +385,6 @@ struct Core::Impl {
     // Copies slot `s` (as it stands at the start of the block) to a ghost that
     // plays until `frame`, then fades (or stops there when `kill`).
     void Ghostify(uint32_t s, uint32_t frame, bool kill) {
-        if (ghosts.size() >= ghosts.capacity()) return;  // over capacity: dies silently
         Ghost g;
         g.v = hot[s];
         const bool touched = stamp[s] == block;
@@ -401,7 +400,9 @@ struct Core::Impl {
         g.vibCents = c.vibCents; g.vibStep = c.vibStep; g.vibPhase = c.vibPhase; g.vibDelay = c.vibDelay;
         // The slot's rotation state goes to its next voice: the ghost plays
         // its last frames unrotated.
-        ghosts.push_back(g);
+        // Unbounded like the pool: a steal storm grows the list (once; the
+        // capacity stays for later blocks) rather than cutting voices.
+        try { ghosts.push_back(g); } catch (...) { ++stats.ghostsLost; }
     }
 
     // A slot for a new voice: free, else the quietest carried voice, else the

@@ -190,6 +190,19 @@ static void GhostFadesOver64() {
     CHECK(b.l[700] - a.l[700] > full);  // fade done: the whole old note is missing
 }
 
+// A steal storm (more steals in one block than the pool holds) keeps every
+// stolen voice as a ghost: none is cut dead.
+static void StealStormKeepsEveryGhost() {
+    TestFont font;
+    Core core;
+    CHECK(core.Init(Config(1u), font.fonts));
+    std::vector<RenderEvent> ev;
+    for (uint32_t i = 0u; i < 40u; ++i) ev.push_back(On(uint8_t(40 + i), i * 10u));
+    Play(core, ev, 1024, 1024);
+    CHECK(core.Stats().steals == 39u);
+    CHECK(core.Stats().ghostsLost == 0u);
+}
+
 static void KillHasNoFade() {
     TestFont font;
     Core core;
@@ -350,6 +363,7 @@ int main() {
         {"SustainReleasesAllHeldGenerations", SustainReleasesAllHeldGenerations},
         {"BarrierMidBlock", BarrierMidBlock},
         {"GhostFadesOver64", GhostFadesOver64},
+        {"StealStormKeepsEveryGhost", StealStormKeepsEveryGhost},
         {"KillHasNoFade", KillHasNoFade},
         {"BlockSizeInvariance", BlockSizeInvariance},
         {"BackendsAgree", BackendsAgree},
