@@ -201,9 +201,8 @@ struct Core::Impl {
     uint32_t block = 0u;
     std::vector<uint32_t> stamp, startFrame, startOrdinal, releaseFrame;
     std::vector<uint8_t> fastRelease, mute;
-    std::vector<uint32_t> newborn;                  // launched this stretch, in order
     std::vector<uint32_t> candidates;               // steal order, quietest first
-    uint32_t candidateAt = 0u, newbornAt = 0u;
+    uint32_t candidateAt = 0u;
     bool candidatesBuilt = false;
     std::vector<Ghost> ghosts;
     uint32_t stretchFrames = 0u;
@@ -245,8 +244,6 @@ struct Core::Impl {
             for (uint32_t i = 0u; i < voices; ++i) freeList[i] = voices - 1u - i;
             active.clear();
             active.reserve(voices);
-            newborn.clear();
-            newborn.reserve(voices);
             candidates.reserve(voices);
             items.reserve(size_t(voices) * 2u);
             ghosts.clear();
@@ -318,7 +315,7 @@ struct Core::Impl {
         if (c.*next != kNone) cold[c.*next].*prev = c.*prev; else if (tail && tail[at] == s) tail[at] = c.*prev;
         c.*prev = c.*next = kNone;
     }
-    uint32_t KeyAt(uint32_t s) const { return hot[s].channel * kNoteCount + cold[s].key; }
+    uint32_t KeyAt(uint32_t s) const { return hot[s].channel * kNoteCount + hot[s].key; }
     uint32_t ClassAt(uint32_t s) const { return hot[s].channel * kClasses + (cold[s].exclusiveClass % kClasses); }
     bool KeyLinked(uint32_t s) const {
         const VoiceCold& c = cold[s];
@@ -364,12 +361,17 @@ struct Core::Impl {
             return uint32_t(b < 0 ? 0 : (b >= int(kBuckets) ? int(kBuckets) - 1 : b));
         };
         Compact();
-        for (uint32_t s : active)
-            if (stamp[s] != block) ++count[bucket(hot[s].level) + 1u];
+        auto key = [&](uint32_t s) {
+            const Voice& v = hot[s];
+            if (stamp[s] == block || v.stage <= kHold) return 0u;  // never a victim
+            return bucket(v.stage >= kRelease ? v.level * 0.45f : v.level) + 1u;
+        };
+        for (uint32_t s : active) ++count[key(s)];
         for (uint32_t b = 1u; b <= kBuckets; ++b) count[b] += count[b - 1u];
-        candidates.resize(count[kBuckets]);
+        const uint32_t skip = count[0];
+        candidates.resize(count[kBuckets] - skip);
         for (uint32_t s : active)
-            if (stamp[s] != block) candidates[count[bucket(hot[s].level)]++] = s;
+            if (const uint32_t k = key(s)) candidates[count[k - 1u]++ - skip] = s;
     }
 
     void Touch(uint32_t s) {
@@ -405,9 +407,31 @@ struct Core::Impl {
         try { ghosts.push_back(g); } catch (...) { ++stats.ghostsLost; }
     }
 
-    // A slot for a new voice: free, else the quietest carried voice, else the
-    // oldest voice launched earlier in this block (never one of `protect`).
-    uint32_t Take(uint32_t frame, uint32_t protect) {
+    // The note asking for a voice, for the steal rules.
+    struct Incoming { float level; uint8_t channel, key, velocity; };
+    static uint32_t Lane(uint32_t velocity) {
+        return velocity <= 52u ? 0u : velocity <= 68u ? 1u : velocity <= 84u ? 2u
+             : velocity <= 95u ? 3u : velocity <= 109u ? 4u : 5u;
+    }
+    // Whether `in` may take carried voice `s` (the v3 sampled stealer's rules):
+    // a release tail goes unless it is over twice as loud as the note; a
+    // sounding voice goes to a note at least as loud, from its own key or from
+    // a strictly higher velocity lane, and bass under key 48 is kept from
+    // higher notes.
+    bool MayTake(uint32_t s, const Incoming& in) const {
+        const Voice& v = hot[s];
+        if (v.stage >= kRelease) return v.level <= 2.0f * in.level;
+        if (v.level > in.level) return false;
+        if (v.channel == in.channel && v.key == in.key) return true;
+        if (v.key < 48u && in.key > v.key) return false;
+        return Lane(v.velocity) < Lane(in.velocity);
+    }
+
+    // A slot for a new voice: free, else the oldest softer note on the same
+    // key, else the quietest carried voice the note may take.  None (the note
+    // is dropped) when the quietest is out of reach: voices launched this
+    // block, or still in delay/attack/hold, are never stolen.
+    uint32_t Take(uint32_t frame, uint32_t protect, const Incoming& in) {
         if (!freeList.empty()) {
             const uint32_t s = freeList.back();
             freeList.pop_back();
@@ -415,24 +439,32 @@ struct Core::Impl {
             active.push_back(s);
             return s;
         }
-        if (!candidatesBuilt) BuildCandidates();
-        uint32_t s = kNone;
-        while (candidateAt < candidates.size()) {
-            const uint32_t c = candidates[candidateAt++];
-            if (activePos[c] != kNone && stamp[c] != block) { s = c; break; }
+        uint32_t s = keyHead[in.channel * kNoteCount + in.key];
+        if (s != kNone) {
+            const Voice& v = hot[s];
+            if (cold[s].playIndex == protect || v.stage <= kHold || v.velocity > in.velocity ||
+                !(v.level < 0.5f * in.level))
+                s = kNone;
         }
-        while (s == kNone && newbornAt < newborn.size()) {
-            const uint32_t c = newborn[newbornAt++];
-            if (activePos[c] != kNone && cold[c].playIndex != protect) { s = c; break; }
+        if (s == kNone) {
+            if (!candidatesBuilt) BuildCandidates();
+            while (candidateAt < candidates.size()) {
+                const uint32_t c = candidates[candidateAt];
+                if (activePos[c] == kNone || stamp[c] == block) { ++candidateAt; continue; }
+                if (!MayTake(c, in)) return kNone;
+                ++candidateAt;
+                s = c;
+                break;
+            }
+            if (s == kNone) return kNone;
         }
-        if (s == kNone) return kNone;
         ++stats.steals;
         Ghostify(s, frame, false);
         UnlinkAll(s);
         return s;
     }
 
-    void InitVoice(uint32_t s, const VoiceInit& in, uint8_t channel, uint8_t key,
+    void InitVoice(uint32_t s, const VoiceInit& in, uint8_t channel, uint8_t key, uint8_t velocity,
                    uint32_t frame, uint32_t ordinal, uint32_t gen) {
         Voice& v = hot[s];
         v = Voice{};
@@ -462,6 +494,8 @@ struct Core::Impl {
         v.gainR = in.gainR;
         v.fa0 = in.fa0; v.fb1 = in.fb1; v.fb2 = in.fb2;
         v.channel = channel;
+        v.key = key;
+        v.velocity = velocity;
         v.flags = uint8_t((in.filter ? kFilter : 0u) | (in.loopMode == 3u ? kReleaseKillsLoop : 0u));
         if (in.delay) { v.stage = kDelay; v.left = in.delay; } else EnterStage(v, kAttack);
         if (v.end < 2u || v.start + end > fonts.frames) v.end = 0u;  // invalid: retires at once
@@ -469,7 +503,6 @@ struct Core::Impl {
 
         VoiceCold& c = cold[s];
         c.playIndex = gen;
-        c.key = key;
         c.exclusiveClass = in.exclusiveClass;
         c.vibCents = in.vibCents; c.vibStep = in.vibStep; c.vibPhase = 0.0f; c.vibDelay = in.vibDelay;
         c.rotation = kNone;
@@ -482,7 +515,6 @@ struct Core::Impl {
         Touch(s);
         startFrame[s] = frame;
         startOrdinal[s] = ordinal;
-        newborn.push_back(s);
         Link(keyHead.data(), keyTail.data(), s, &VoiceCold::keyPrev, &VoiceCold::keyNext, KeyAt(s));
         if (in.exclusiveClass)
             Link(classHead.data(), nullptr, s, &VoiceCold::classPrev, &VoiceCold::classNext, ClassAt(s));
@@ -532,9 +564,11 @@ struct Core::Impl {
                         s = next;
                     }
                 }
-                const uint32_t s = Take(frame, gen);
+                const VoiceInit& l = layers[i];
+                const Incoming want{l.initialGain * (l.gainL * chan[c].mixL + l.gainR * chan[c].mixR), c, key, vel};
+                const uint32_t s = Take(frame, gen, want);
                 if (s == kNone) { ++stats.dropped; break; }
-                InitVoice(s, layers[i], c, key, frame, ordinal, gen);
+                InitVoice(s, layers[i], c, key, vel, frame, ordinal, gen);
                 ++stats.launches;
             }
         }
@@ -870,8 +904,6 @@ struct Core::Impl {
         if (block == 0u) { std::fill(stamp.begin(), stamp.end(), 0u); block = 1u; }
         stretchFrames = frames;
         candidatesBuilt = false;
-        newborn.clear();
-        newbornAt = 0u;
         for (uint8_t c = 0; c < kChannelCount; ++c) { chanStart[c] = chan[c]; ops[c].clear(); }
 
         // Load management at block start: decimation mutes the quietest

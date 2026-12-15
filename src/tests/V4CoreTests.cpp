@@ -180,7 +180,7 @@ static void GhostFadesOver64() {
     Core small, big;
     CHECK(small.Init(Config(1u), font.fonts));
     CHECK(big.Init(Config(2u), font.fonts));
-    const std::vector<RenderEvent> ev{On(60, 0), On(64, 600)};
+    const std::vector<RenderEvent> ev{On(60, 0, 0, 40), On(64, 600, 0, 127)};
     const Out a = Play(small, ev, 1024, 512);
     const Out b = Play(big, ev, 1024, 512);
     // The stolen note keeps playing to the steal frame, then fades.
@@ -190,17 +190,51 @@ static void GhostFadesOver64() {
     CHECK(b.l[700] - a.l[700] > full);  // fade done: the whole old note is missing
 }
 
-// A steal storm (more steals in one block than the pool holds) keeps every
-// stolen voice as a ghost: none is cut dead.
+// A storm of loud notes steals every carried quiet voice once, and the rest
+// of the storm is dropped (notes in their attack are never stolen); no ghost
+// is lost.
 static void StealStormKeepsEveryGhost() {
     TestFont font;
     Core core;
-    CHECK(core.Init(Config(1u), font.fonts));
+    CHECK(core.Init(Config(4u), font.fonts));
     std::vector<RenderEvent> ev;
-    for (uint32_t i = 0u; i < 40u; ++i) ev.push_back(On(uint8_t(40 + i), i * 10u));
-    Play(core, ev, 1024, 1024);
-    CHECK(core.Stats().steals == 39u);
+    for (uint8_t i = 0u; i < 4u; ++i) ev.push_back(On(uint8_t(50 + i), 0u, 0, 30));
+    for (uint32_t i = 0u; i < 40u; ++i) ev.push_back(On(uint8_t(60 + i), 600u + i, 0, 127));
+    Play(core, ev, 1024, 512);
+    CHECK(core.Stats().steals == 4u);
+    CHECK(core.Stats().dropped == 36u);
     CHECK(core.Stats().ghostsLost == 0u);
+}
+
+// The v3 admission rules: a note that is not louder (or in a higher velocity
+// lane) than the quietest voice is dropped instead of stealing it.
+static void StealRules() {
+    TestFont font, slowRelease;
+    slowRelease.data->regions[0].releaseVolEnv = 1200;  // 2 s
+    auto run = [&](std::vector<RenderEvent> ev, const TestFont& f) {
+        Core core;
+        CHECK(core.Init(Config(1u), f.fonts));
+        Play(core, ev, 1024, 512);
+        return core.Stats();
+    };
+    // Same lane: dropped.
+    CoreStats st = run({On(60, 0, 0, 100), On(64, 600, 0, 100)}, font);
+    CHECK(st.steals == 0u && st.dropped == 1u);
+    // Higher lane: steals.
+    st = run({On(60, 0, 0, 40), On(64, 600, 0, 127)}, font);
+    CHECK(st.steals == 1u && st.dropped == 0u);
+    // A voice still in its attack is never stolen.
+    st = run({On(60, 0, 0, 40), On(64, 10, 0, 127)}, font);
+    CHECK(st.steals == 0u && st.dropped == 1u);
+    // Bass below key 48 is kept from a higher note.
+    st = run({On(40, 0, 0, 40), On(64, 600, 0, 127)}, font);
+    CHECK(st.steals == 0u && st.dropped == 1u);
+    // A releasing voice goes to a note at least half as loud.
+    st = run({On(60, 0, 0, 100), Off(60, 100), On(64, 600, 0, 100)}, slowRelease);
+    CHECK(st.steals == 1u && st.dropped == 0u);
+    // The same key takes its own older note.
+    st = run({On(60, 0, 0, 100), On(60, 600, 0, 100)}, font);
+    CHECK(st.steals == 1u && st.dropped == 0u);
 }
 
 static void KillHasNoFade() {
@@ -364,6 +398,7 @@ int main() {
         {"BarrierMidBlock", BarrierMidBlock},
         {"GhostFadesOver64", GhostFadesOver64},
         {"StealStormKeepsEveryGhost", StealStormKeepsEveryGhost},
+        {"StealRules", StealRules},
         {"KillHasNoFade", KillHasNoFade},
         {"BlockSizeInvariance", BlockSizeInvariance},
         {"BackendsAgree", BackendsAgree},

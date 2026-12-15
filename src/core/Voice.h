@@ -40,7 +40,7 @@ struct alignas(64) Voice {
     float gainL, gainR;            // region pan
     float fa0, fb1, fb2, z1, z2;
     float level;                   // steal score, refreshed every block
-    uint8_t stage, loop, channel, flags;
+    uint8_t stage, loop, channel, flags, key, velocity;
 };
 static_assert(sizeof(Voice) <= 128, "the hot voice record stays within two cache lines");
 
@@ -53,7 +53,7 @@ struct VoiceCold {
     uint32_t playIndex = 0u;
     uint32_t keyPrev = UINT32_MAX, keyNext = UINT32_MAX;     // (channel, key) chain
     uint32_t classPrev = UINT32_MAX, classNext = UINT32_MAX; // (channel, class) chain
-    uint16_t exclusiveClass = 0u, key = 0u;
+    uint16_t exclusiveClass = 0u;
     float vibCents = 0.0f, vibStep = 0.0f, vibPhase = 0.0f;
     uint32_t vibDelay = 0u;
     uint32_t rotation = UINT32_MAX;  // index into the rotation states

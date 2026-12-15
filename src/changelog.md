@@ -10,6 +10,7 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-15 fix(v4): the v4 core steals like the v3 sampled stealer: same-key first, nothing in its attack, release tails cheap, and a note that cannot beat the quietest voice is dropped instead of stealing. It used to steal everything, its own new notes included, so a storm left only the last notes of each block sounding. DYHTM 1:05-1:40 now matches v3 within 0.7 dB in every band (bass was 3 dB down), with 24 M steals instead of 198 M.
 - 2026-12-15 fix(v4): a steal storm no longer cuts stolen voices dead; the ghost list grows past the pool size instead. DYHTM 1:05-1:40 stole up to a million voices per block and lost 33 M ghosts in 4 s, which showed as periodic full-band dropouts.
 - 2026-12-15 feat(v4): `svms_v3_render --synth v4 --max-voices` takes any pool size; the v3 core's 524,288 limit only applies to the v3 core.
 - 2026-12-15 perf(v4): the v4 core renders whole chunks in real vectors, prefetches sample data and skips vibrato windows at zero depth; `svms_v3_render --synth v4` (or SVMS_CORE=v4) renders through it. On Krash Noets (4 s, CF-162, one thread, CPU only) it renders in 15.5 s against 38.9 s for the v3 core.
