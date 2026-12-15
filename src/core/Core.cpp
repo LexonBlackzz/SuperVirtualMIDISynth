@@ -239,6 +239,10 @@ struct Core::Impl {
     uint32_t block = 0u;
     std::vector<uint32_t> stamp, startFrame, startOrdinal, releaseFrame;
     std::vector<uint8_t> fastRelease, mute;
+    // Steal rank per slot (0 = never a victim, else level bucket + 1), set
+    // by the mix job that rendered the voice, when it is still in cache, and
+    // cleared when the plan touches the slot.
+    std::vector<uint8_t> rank;
     std::vector<uint32_t> candidates;               // steal order, quietest first
     uint32_t candidateAt = 0u;
     bool candidatesBuilt = false;
@@ -276,6 +280,7 @@ struct Core::Impl {
             releaseFrame.assign(voices, kNone);
             fastRelease.assign(voices, 0u);
             mute.assign(voices, 0u);
+            rank.assign(voices, 0u);
             activePos.assign(voices, kNone);
             freeList.resize(voices);
             for (uint32_t i = 0u; i < voices; ++i) freeList[i] = voices - 1u - i;
@@ -315,6 +320,7 @@ struct Core::Impl {
             releaseFrame.resize(n, kNone);
             fastRelease.resize(n, 0u);
             mute.resize(n, 0u);
+            rank.resize(n, 0u);
             activePos.resize(n, kNone);
             std::vector<uint32_t> free;
             free.reserve(freeList.size() + (n - old));
@@ -422,22 +428,20 @@ struct Core::Impl {
 
     // The block's steal order: carried voices quietest first (bucketed by
     // quarter octaves of level), built the first time a block steals.
+    static uint8_t Rank(const Voice& v) {
+        if (v.stage <= kHold) return 0u;   // never a victim
+        const float level = v.stage >= kRelease ? v.level * 0.45f : v.level;
+        if (!(level > 1e-9f)) return 1u;
+        const int b = int(std::log2(level) * 4.0f) + 120;
+        return uint8_t((b < 0 ? 0 : (b >= int(kBuckets) ? int(kBuckets) - 1 : b)) + 1);
+    }
     void BuildCandidates() {
         candidatesBuilt = true;
         candidates.clear();
         candidateAt = 0u;
         uint32_t count[kBuckets + 1]{};
-        auto bucket = [](float level) {
-            if (!(level > 1e-9f)) return 0u;
-            const int b = int(std::log2(level) * 4.0f) + 120;
-            return uint32_t(b < 0 ? 0 : (b >= int(kBuckets) ? int(kBuckets) - 1 : b));
-        };
         Compact();
-        auto key = [&](uint32_t s) {
-            const Voice& v = hot[s];
-            if (stamp[s] == block || v.stage <= kHold) return 0u;  // never a victim
-            return bucket(v.stage >= kRelease ? v.level * 0.45f : v.level) + 1u;
-        };
+        auto key = [&](uint32_t s) { return uint32_t(rank[s]); };
         for (uint32_t s : active) ++count[key(s)];
         for (uint32_t b = 1u; b <= kBuckets; ++b) count[b] += count[b - 1u];
         const uint32_t skip = count[0];
@@ -449,6 +453,7 @@ struct Core::Impl {
     void Touch(uint32_t s) {
         if (stamp[s] == block) return;
         stamp[s] = block;
+        rank[s] = 0u;
         startFrame[s] = 0u;
         startOrdinal[s] = 0u;
         releaseFrame[s] = kNone;
@@ -674,19 +679,19 @@ struct Core::Impl {
         const uint32_t at = c * kNoteCount + key;
         const uint32_t first = keyHead[at];
         if (first == kNone) return;
+        // Voices join the chain at its tail only, one note's layers in a row,
+        // so the oldest note is the run at the head.
         const uint32_t gen = cold[first].playIndex;
-        for (uint32_t s = first; s != kNone;) {
+        for (uint32_t s = first; s != kNone && cold[s].playIndex == gen;) {
             const uint32_t next = cold[s].keyNext;
-            if (cold[s].playIndex == gen) {
-                Voice& v = hot[s];
-                const uint8_t hold = uint8_t((sustain ? kHeldSustain : 0u) |
-                                             (v.flags & kSostenutoCaptured ? kHeldSostenuto : 0u));
-                if (hold) {
-                    Unlink(keyHead.data(), keyTail.data(), s, &VoiceCold::keyPrev, &VoiceCold::keyNext, at);
-                    v.flags |= hold;
-                } else {
-                    Release(s, frame);
-                }
+            Voice& v = hot[s];
+            const uint8_t hold = uint8_t((sustain ? kHeldSustain : 0u) |
+                                         (v.flags & kSostenutoCaptured ? kHeldSostenuto : 0u));
+            if (hold) {
+                Unlink(keyHead.data(), keyTail.data(), s, &VoiceCold::keyPrev, &VoiceCold::keyNext, at);
+                v.flags |= hold;
+            } else {
+                Release(s, frame);
             }
             s = next;
         }
@@ -978,6 +983,7 @@ struct Core::Impl {
                                           c.vibDelay, c.vibCents, c.vibStep, r,
                                           touched && mute[s], outL, outR, busL, busR);
             if (!alive) gone.push_back(s);
+            else rank[s] = Rank(hot[s]);
         }
         voiceSamples += counted;
         segments += segs;
