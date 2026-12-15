@@ -10,6 +10,10 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+## 0.13.0 (2026-12-15)
+
+- 2026-12-15 fix(v3): the configurator's Output page builds on Linux again.
+  The render blocks card asked whether the output is ASIO, a helper that only exists in the Windows build.
 - 2026-12-15 perf(v3): sampled stealing takes every victim from the sampled list.
   A launch that found a few free slots, a stereo note over mono victims and a released-unit twin
   still fell back to the full steal index and built it. They now pick from the sampled list too, so

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.13.0 (2026-12-15)
+
+### New
+
+- **VST3 instrument** (`build.bat vst`): pools from 128 to 1M voices, GPU
+  rendering, and a window that lists the controllers and bends it receives.
+- **Auto-tune** (Tools > Auto-tune) finds fast settings for this computer.
+- Large render blocks for WASAPI shared output (opt-in): less CPU at high
+  voice counts.
+- Pick which GPU the Vulkan or CUDA stage runs on.
+- Offline renders can start part-way into a MIDI (`--from`).
+
+### Faster
+
+- CPUs without AVX2 run the vector kernels through SSE2: release and
+  attack/decay voices about 2x faster.
+- Sampled voice stealing serves many notes from one scan, and the render
+  time cap plans by cost and holds bursts steady.
+- GPU stage: CUDA sorts and copies on the card, big blocks go in parts.
+- Synths in one process share a loaded SoundFont.
+
+### Fixed
+
+- Large render blocks no longer underrun below 100 % load.
+- The event compiler sleeps on WaitOnAddress again instead of 1 ms naps.
+- Thread affinity tells P, E and LP E-cores apart.
+- The diagnostics window counts every shard's render threads.
+
 ## 0.12.0 (2026-11-28) — 229 commits since v3-0.11 (2026-10-17)
 
 A GPU render stage, a 3D stage, compressed MIDIs, live audio output changes,
