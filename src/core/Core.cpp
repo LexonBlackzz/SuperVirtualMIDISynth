@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -181,6 +182,12 @@ struct Core::Impl {
     SoundCtl ctl[kChannelCount];
     uint8_t selFont[kChannelCount]{};
     float velGain[128]{};
+    // Launch values per (font, preset, key, velocity), built once: a repeated
+    // note copies them instead of redoing the SoundFont math.  Channels with
+    // CC71-74/NRPN sound edits build afresh; a font swap clears it.
+    struct Launched { float vg; uint32_t at, n; };
+    std::unordered_map<uint64_t, Launched> launched;
+    std::vector<VoiceInit> launchedLayers, scratchLayers;
     float masterVolume = 1.0f, masterFine = 0.0f, masterTranspose = 0.0f;
     ChanState chan[kChannelCount];          // current (plan) state
     ChanState chanStart[kChannelCount];     // state at stretch start
@@ -543,9 +550,28 @@ struct Core::Impl {
             preset = channels.GetSelectedPreset(c);
             if (preset == UINT16_MAX) return;
         }
-        VoiceInit layers[kMaxLayers];
-        const uint32_t n = BuildNoteLaunch(fonts, selFont[c], preset, channels, ctl[c],
-                                           cfg.sampleRate, vg, key, vel, layers, kMaxLayers);
+        const VoiceInit* layers = nullptr;
+        uint32_t n = 0u;
+        const SoundCtl& k = ctl[c];
+        if (k.cutoff | k.resonance | k.attack | k.release) {
+            scratchLayers.resize(kMaxLayers);
+            layers = scratchLayers.data();
+            n = BuildNoteLaunch(fonts, selFont[c], preset, channels, k, cfg.sampleRate, vg, key,
+                                vel, scratchLayers.data(), kMaxLayers);
+        } else {
+            const uint64_t id = uint64_t(selFont[c]) << 32 | uint64_t(preset) << 14 | uint64_t(key) << 7 | vel;
+            Launched& e = launched[id];
+            if (e.vg != vg) {   // new (vg 0 never plays) or the velocity curve moved
+                e.vg = vg;
+                e.at = uint32_t(launchedLayers.size());
+                launchedLayers.resize(e.at + kMaxLayers);
+                e.n = BuildNoteLaunch(fonts, selFont[c], preset, channels, k, cfg.sampleRate, vg,
+                                      key, vel, launchedLayers.data() + e.at, kMaxLayers);
+                launchedLayers.resize(e.at + e.n);
+            }
+            layers = launchedLayers.data() + e.at;
+            n = e.n;
+        }
         if (n == 0u) return;
         // A merged note-on stands for `count` identical ones: launch them all.
         const uint32_t copies = e.count > 1u ? e.count : 1u;
@@ -1096,7 +1122,11 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
         m.FadeAll();
         m.Stretch(nullptr, 0u, 0u, left, right, frames, busLeft, busRight);
         m.ghosts.clear();
-        if (m.fontsPending) m.fonts = m.pendingFonts;
+        if (m.fontsPending) {
+            m.fonts = m.pendingFonts;
+            m.launched.clear();
+            m.launchedLayers.clear();
+        }
         if (m.pendingVoices != 0u && m.pendingVoices != m.cfg.maxVoices) {
             if (!m.Allocate(m.pendingVoices)) m.Allocate(m.cfg.maxVoices);
 

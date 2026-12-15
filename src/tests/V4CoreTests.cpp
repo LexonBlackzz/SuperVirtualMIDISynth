@@ -379,6 +379,36 @@ static void FontSwapFadesAndDropsOldStore() {
     CHECK(MaxDiff(next, want) == 0.0f);
 }
 
+// Repeated notes reuse their launch values, which must follow a font swap
+// and a velocity curve change exactly like a fresh core.
+static void LaunchCacheFollowsChanges() {
+    TestFont first, second;
+    second.data->regions[0].initialAttenuation = 120;   // 12 dB quieter
+    Core core;
+    CHECK(core.Init(Config(), first.fonts));
+    Play(core, {On(60, 0, 0, 64)}, 512, 512);
+    core.SetFonts(second.fonts);
+    Play(core, {}, 512, 512);
+    Out got = Play(core, {On(60, 0, 0, 64)}, 512, 512);
+    Core ref;
+    CHECK(ref.Init(Config(), second.fonts));
+    CHECK(MaxDiff(got, Play(ref, {On(60, 0, 0, 64)}, 512, 512)) == 0.0f);
+
+    RuntimeConfigSnapshot live{};
+    live.velocityCurve = 2.0f;
+    live.masterVolume = 1.0f;
+    core.ApplyLive(live);
+    ref.ApplyLive(live);
+    Play(core, {CC(120, 0, 0)}, 512, 512);
+    Play(ref, {CC(120, 0, 0)}, 512, 512);
+    got = Play(core, {On(60, 0, 0, 64)}, 512, 512);
+    Core fresh;
+    CHECK(fresh.Init(Config(), second.fonts));
+    fresh.ApplyLive(live);
+    Play(fresh, {}, 512, 512);
+    CHECK(MaxDiff(got, Play(fresh, {On(60, 0, 0, 64)}, 512, 512)) == 0.0f);
+}
+
 static void MergedNoteOnLaunchesEach() {
     TestFont font;
     Core core;
@@ -409,6 +439,7 @@ int main() {
         {"RenderCapBoundsNotes", RenderCapBoundsNotes},
         {"FontSwapFadesAndDropsOldStore", FontSwapFadesAndDropsOldStore},
         {"MergedNoteOnLaunchesEach", MergedNoteOnLaunchesEach},
+        {"LaunchCacheFollowsChanges", LaunchCacheFollowsChanges},
     };
     for (auto& t : tests) {
         const int before = g_failures;
