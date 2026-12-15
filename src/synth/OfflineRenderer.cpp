@@ -445,7 +445,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& o) {
         else if (arg == L"--tuning-edo") { const auto p=value(); if (!p || !ParseU32(p,12,31,o.tuningEdo) || (o.tuningEdo!=12 && o.tuningEdo!=31)) return false; }
         else if (arg == L"--no-limiter") o.limiterEnabled = false;
         else if (arg == L"--sample-rate") { const auto p=value(); if (!p || !ParseU32(p,8000,384000,o.sampleRate)) return false; }
-        else if (arg == L"--max-voices") { const auto p=value(); if (!p || !ParseU32(p,1,kMaxPolyphony,o.maxVoices)) return false; }
+        else if (arg == L"--max-voices") { const auto p=value(); if (!p || !ParseU32(p,1,0x7fffffffu,o.maxVoices)) return false; }
         else if (arg == L"--render-threads") { const auto p=value(); if (!p || !ParseU32(p,0,64,o.renderThreads)) return false; }
         else if (arg == L"--event-buffer-mb") { const auto p=value(); if (!p || !ParseU32(p,1,4096,o.eventBufferMB)) return false; }
         else if (arg == L"--block-frames") { const auto p=value(); if (!p || !ParseU32(p,16,1048576,o.blockFrames)) return false; }
@@ -1963,6 +1963,8 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
     const char* coreEnv = std::getenv("SVMS_CORE");
     if (o.v4Core || (coreEnv && std::strcmp(coreEnv, "v4") == 0))
         synth = std::make_unique<V4OfflineSession>();
+    else if (o.maxVoices > kMaxPolyphony * (std::max)(o.shards, 1u))
+        return fail("--max-voices above the v3 core's limit: the v4 core (--synth v4) takes any pool");
     else if (o.canonicalSynth)
         synth = std::make_unique<CanonicalOfflineSession>();
     else
