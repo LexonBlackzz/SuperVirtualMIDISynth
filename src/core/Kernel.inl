@@ -134,50 +134,72 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             if (done) { v.stage = kDone; return produced ? n : n - 1u; }
             continue;
         }
-        for (const uint32_t end = n + run; n < end; n += kW) {
+        // The voice state lives in locals for the run: the output stores
+        // might alias the record as far as the compiler knows, so working on
+        // `v` directly reloads and re-stores it every chunk.
+        const float* const src = a.samples + v.start;
+        float* const outL = a.outL;
+        float* const outR = a.outR;
+        const bool mute = a.mute, filter = (v.flags & kFilter) != 0u;
+        const uint8_t stage = v.stage;               // no stage change inside a run
+        const float floorGain = a.floor;
+        const float fa0 = v.fa0, fb1 = v.fb1, fb2 = v.fb2, target = v.target, sustain = v.sustain;
+        uint64_t pos = v.pos;
+        float gain = v.gain, z1 = v.z1, z2 = v.z2;
+        uint32_t left = v.left, relLeft = v.relLeft;
+        bool finished = false;
+        for (const uint32_t end = n + run; n < end;) {
             // Sample data streams from memory: ask for it a few chunks ahead.
-            Prefetch(a.samples + v.start + Index(v.pos + (step << 6)));
-            F x = Fetch(a.samples + v.start, v.pos, stepK);
-            v.pos += step * kW;
-            if (v.flags & kFilter) {
+            Prefetch(src + Index(pos + (step << 6)));
+            F x = Fetch(src, pos, stepK);
+            pos += step * kW;
+            if (filter) {
                 alignas(32) float t[kW];
                 Store(t, x);
                 for (int k = 0; k < kW; ++k) {
-                    const float y = t[k] * v.fa0 + v.z1;
-                    v.z1 = t[k] * (2.0f * v.fa0) + v.z2 - v.fb1 * y;
-                    v.z2 = t[k] * v.fa0 - v.fb2 * y;
+                    const float y = t[k] * fa0 + z1;
+                    z1 = t[k] * (2.0f * fa0) + z2 - fb1 * y;
+                    z2 = t[k] * fa0 - fb2 * y;
                     t[k] = y;
                 }
                 x = Load(t);
             }
             F g;
-            switch (v.stage) {
+            switch (stage) {
             case kAttack:
-                g = Min(Set1(v.target), Add(Set1(v.gain), Load(attackK)));
-                v.left -= kW;
+                g = Min(Set1(target), Add(Set1(gain), Load(attackK)));
+                left -= kW;
                 break;
             case kDecay:
-                g = Max(Set1(v.sustain), Mul(Set1(v.gain), Load(decayK)));
-                v.left -= kW;
+                g = Max(Set1(sustain), Mul(Set1(gain), Load(decayK)));
+                left -= kW;
                 break;
             case kRelease:
-                g = Mul(Set1(v.gain), Load(releaseK));
-                if (v.relLeft != UINT32_MAX) v.relLeft -= kW;
+                g = Mul(Set1(gain), Load(releaseK));
+                if (relLeft != UINT32_MAX) relLeft -= kW;
                 break;
             default:
-                g = Set1(v.gain);
+                g = Set1(gain);
                 break;
             }
-            v.gain = Last(g);
-            if (!a.mute) {
+            gain = Last(g);
+            if (!mute) {
                 const F y = Mul(x, g);
-                Store(a.outL + n, MulAdd(y, mixL, Load(a.outL + n)));
-                Store(a.outR + n, MulAdd(y, mixR, Load(a.outR + n)));
+                Store(outL + n, MulAdd(y, mixL, Load(outL + n)));
+                Store(outR + n, MulAdd(y, mixR, Load(outR + n)));
             }
-            if (v.stage == kRelease && v.relLeft == UINT32_MAX && v.gain < a.floor) {
-                v.stage = kDone;
-                return n + kW;
-            }
+            n += kW;
+            if (stage == kRelease && relLeft == UINT32_MAX && gain < floorGain) { finished = true; break; }
+        }
+        v.pos = pos;
+        v.gain = gain;
+        v.z1 = z1;
+        v.z2 = z2;
+        v.left = left;
+        v.relLeft = relLeft;
+        if (finished) {
+            v.stage = kDone;
+            return n;
         }
         if (v.loop && Index(v.pos) >= v.loopEnd) {
             const uint64_t span = uint64_t(v.loopEnd - v.loopStart) << 32;
