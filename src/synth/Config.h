@@ -157,6 +157,10 @@ struct EngineConfig {
     // and stops its audio stream but stays loaded (SoundFont, GPU stage, shards),
     // so the next open starts at once.  A changed config file loads afresh.
     bool keepLoaded;
+    // Experimental synthesis core (synth.core "v4", env SVMS_CORE=v4): a
+    // shorter core with no fixed voice ceiling.  Restart-applied; "v3" (the
+    // default) is the engine as it always was.
+    bool v4Core;
     // Experimental: a voice stolen on the frame it was launched has played
     // zero samples; skip the steal-fade tail it would leave, which also lets
     // the whole-voice plan launch chains of such steals lazily. Applied at

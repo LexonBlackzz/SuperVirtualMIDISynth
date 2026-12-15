@@ -687,6 +687,39 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
         self->ForwardBlockToBackend(evtBuf, evCount);
         std::memset(leftBuf, 0, sizeof(float) * numFrames);
         std::memset(rightBuf, 0, sizeof(float) * numFrames);
+#if !defined(SVMS_XP_COMPAT)
+    } else if (core::Core* v4 = self->v4Core_.get()) {
+        // Live settings changed (mailbox, or the master's copy on a shard).
+        if (std::memcmp(snap, &self->v4Live_, sizeof(RuntimeConfigSnapshot)) != 0) {
+            self->v4Live_ = *snap;
+            v4->ApplyLive(*snap);
+        }
+        // Blocks longer than the core takes render in pieces; event offsets
+        // are rebased onto each piece (evtBuf is ours and frame-ordered).
+        float* busL[kChannelCount];
+        float* busR[kChannelCount];
+        uint32_t done = 0u, next = 0u;
+        do {
+            const uint32_t n = (std::min)(numFrames - done, (std::max)(self->bufferCapacity, kV4MaxFrames));
+            const uint32_t first = next;
+            while (next < evCount && evtBuf[next].frameOffset < done + n) {
+                evtBuf[next].frameOffset -= done;
+                ++next;
+            }
+            if (done + n == numFrames)
+                while (next < evCount) evtBuf[next++].frameOffset = n - 1u;
+            for (uint32_t c = 0u; busMode && c < kChannelCount; ++c) {
+                busL[c] = self->channelBusLeftTable[c] + done;
+                busR[c] = self->channelBusRightTable[c] + done;
+            }
+            v4->Render(evtBuf + first, next - first, leftBuf + done, rightBuf + done, n,
+                       busMode ? busL : nullptr, busMode ? busR : nullptr);
+            done += n;
+        } while (done < numFrames);
+        const core::CoreStats stats = v4->Stats();
+        self->v4Active_ = stats.active;
+        self->v4Steals_ = uint32_t(stats.steals);
+#endif
     } else {
         render->RenderBlock(*vm, *cc, sd, hd, self->sampleDataFrames,
                             leftBuf, rightBuf, numFrames, *snap,
@@ -716,6 +749,13 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
     }
     if (self->shardCount_ > 1u && !self->shardMaster_ && !shardsJoined)
         self->JoinShardsAndMix(leftBuf, rightBuf, numFrames);
+#if !defined(SVMS_XP_COMPAT)
+    // Every core has rendered its fade-out block on the previous bundle.
+    if (self->v4HeldBundle_) {
+        self->RetireSoundFontBundle(self->v4HeldBundle_);
+        self->v4HeldBundle_ = nullptr;
+    }
+#endif
     const uint64_t profileRenderEnd = profileCallback ? __rdtsc() : 0u;
     LARGE_INTEGER traceRenderEndQPC{};
     if (traceRing) QueryPerformanceCounter(&traceRenderEndQPC);
@@ -942,11 +982,11 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
         r.ingress_backlog = static_cast<uint32_t>(self->midiIngress_.TotalSize());
         r.compiled_backlog =
             static_cast<uint32_t>(self->compiledPages_.ReadyEventCount());
-        r.active_voices = vm->activeCount_;
+        r.active_voices = self->ActiveVoicesHere();
         r.releasing_voices = vm->GetReleasingCount();
         r.render_paths = render->GetLastRenderPaths();
         r.note_ons = self->sf2Telemetry_.noteOns;
-        r.voice_steals = vm->stealCount_;
+        r.voice_steals = self->StealsHere();
         r.producer_waits = self->producerWaits_.load(std::memory_order_relaxed);
         r.cycles = __rdtsc() - traceCycleStart;
         r.wv_plan_cycles = render->GetWvPlanCycles() - traceWvPlan;
@@ -974,7 +1014,7 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
     self->telemetry_.maxConsecutiveOverBudget =
         self->callbackTiming_.maxConsecutiveOverBudget;
     self->telemetry_.immediateRetirements = vm->retireImmediateCount_;
-    self->telemetry_.voiceSteals = vm->stealCount_ + self->ShardsSteals();
+    self->telemetry_.voiceSteals = self->StealsHere() + self->ShardsSteals();
     self->telemetry_.submitted = self->SubmittedEventCount();
     self->telemetry_.accepted = self->telemetry_.submitted -
         (std::min)(self->telemetry_.submitted,
@@ -997,7 +1037,7 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
     debug.noteOns = self->sf2Telemetry_.noteOns;
     debug.matchedRegions = self->sf2Telemetry_.exactRegionMatches;
     debug.configuredVoices = self->sf2Telemetry_.configuredVoices;
-    debug.activeVoices = vm->activeCount_ + self->ShardsActiveVoices();
+    debug.activeVoices = self->ActiveVoicesHere() + self->ShardsActiveVoices();
     debug.sampleDataFrames = self->sampleDataFrames;
     debug.sampleCount = self->sampleStoreCount;
     debug.soundFontLoaded = self->soundFontData && self->sampleDataStore ? 1u : 0u;
@@ -1008,10 +1048,10 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
 
     SnappyVoiceStatistics& voiceStats =
         self->voiceStatisticsSnapshots_[nextDebugIndex];
-    voiceStats.activeVoices = vm->activeCount_ + self->ShardsActiveVoices();
-    voiceStats.freeVoices = vm->GetMaxVoices() + self->ShardsMaxVoices() -
+    voiceStats.activeVoices = self->ActiveVoicesHere() + self->ShardsActiveVoices();
+    voiceStats.freeVoices = self->MaxVoicesHere() + self->ShardsMaxVoices() -
                             voiceStats.activeVoices;
-    voiceStats.voiceSteals = vm->stealCount_ + self->ShardsSteals();
+    voiceStats.voiceSteals = self->StealsHere() + self->ShardsSteals();
 
     LegacyDriverDebugInfo& legacy =
         self->legacyDebugSnapshots_[nextDebugIndex];
@@ -1073,7 +1113,7 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
             "over=%llu coalesced+%llu(1/%u) path=%s vib=%u "
             "sos=%u sloop=%u tloop=%u rloop=%u gen=%u effv=%llu merged=%llu "
             "lean=%llu\n",
-            (unsigned)vm->activeCount_, (unsigned)vm->GetMaxVoices(),
+            (unsigned)self->ActiveVoicesHere(), (unsigned)self->MaxVoicesHere(),
             (unsigned)vm->retireCount_,
             (unsigned)render->DecimationStep(vm->activeCount_),
             static_cast<double>(s_cpuSmoothed),
@@ -1155,10 +1195,10 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
                                      self->telemetry_.lateClampMaxLateness,
                                      self->telemetry_.staleNoteOnsSkipped,
                                      self->telemetry_.skippedOutputFrames);
-                DiagWindow_Update(vm->activeCount_ + self->ShardsActiveVoices(),
-                                  vm->GetMaxVoices() + self->ShardsMaxVoices(),
+                DiagWindow_Update(self->ActiveVoicesHere() + self->ShardsActiveVoices(),
+                                  self->MaxVoicesHere() + self->ShardsMaxVoices(),
                                   releasingVoices, sustainHeldVoices,
-                                  vm->stealCount_ + self->ShardsSteals(),
+                                  self->StealsHere() + self->ShardsSteals(),
                                   self->coalescedAtomic_.load(
                                       std::memory_order_relaxed),
                                   self->noteOnCollapse_.Threshold(),
@@ -1226,7 +1266,7 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
         RLV2_MemBarrier();
         as.tickMs.store(static_cast<uint32_t>(GetTickCount()),
                         std::memory_order_relaxed);
-        as.activeVoices.store(vm->activeCount_ + self->ShardsActiveVoices(),
+        as.activeVoices.store(self->ActiveVoicesHere() + self->ShardsActiveVoices(),
                               std::memory_order_relaxed);
         as.releasingVoices.store(
             vm->GetReleasingCount() +
@@ -1237,7 +1277,7 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
                              self->SumShards([](const Driver& c) {
                                  return c.voiceManager->freeTop_; })),
                          std::memory_order_relaxed);
-        as.voiceSteals.store(vm->stealCount_ + self->ShardsSteals(),
+        as.voiceSteals.store(self->StealsHere() + self->ShardsSteals(),
                              std::memory_order_relaxed);
         as.retiredCount.store(
             vm->retireCount_ + static_cast<uint32_t>(
@@ -1384,6 +1424,25 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
 // updates all take effect at the precise sample.  Note-ons and re-excites are
 // first checked against the termination fences (a CC120/CC123/reset that
 // arrived later in ingress order must not be undone by an earlier note-on).
+#if !defined(SVMS_XP_COMPAT)
+// The v4 core asks before each note-on: the same termination fences as
+// DispatchRenderEvent below.
+bool Driver::V4Admit(const RenderEvent& event, void* user) {
+    Driver* self = static_cast<Driver*>(user);
+    const uint64_t globalFence =
+        self->globalTerminationFence_.load(std::memory_order_acquire);
+    const uint64_t channelFence = event.channel < kChannelCount
+        ? self->channelTerminationFence_[event.channel].load(std::memory_order_acquire)
+        : 0u;
+    if (FenceSuppresses(event.ingressSequence, globalFence) ||
+        FenceSuppresses(event.ingressSequence, channelFence)) {
+        ++self->fenceSuppressedNoteOns_;
+        return false;
+    }
+    return true;
+}
+#endif
+
 void Driver::DispatchRenderEvent(const RenderEvent& event, uint32_t blockCursor,
                                   void* userData) {
     Driver* self = static_cast<Driver*>(userData);

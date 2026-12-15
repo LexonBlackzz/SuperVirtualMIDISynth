@@ -83,6 +83,7 @@ const SettingDef kSettings[] = {
     {"affinity", "Core placement (thread affinity)", P, "Performance \xE2\x80\xBA CPU and threads", "hybrid thread affinity p-cores e-cores intel", nullptr, nullptr, false, D(&V::threadAffinityMode)},
     {"largePages", "Large memory pages", P, "Performance \xE2\x80\xBA CPU and threads", "large pages tlb memory", nullptr, nullptr, true, D(&V::largePages)},
     {"keepLoaded", "Keep the engine loaded", P, "Performance \xE2\x80\xBA CPU and threads", "keep loaded preload soundfont reload reset close reopen gpu shards", nullptr, nullptr, true, D(&V::keepLoaded)},
+    {"synthCore", "Synth core (v4, experimental)", X, "Experimental", "core v4 v3 engine new experimental voices unlimited ceiling", nullptr, nullptr, true, D(&V::v4Core)},
     {"dropZeroLife", "Drop instant-steal blips (experimental)", X, "Experimental", "drop zero life instant steal lazy launch black midi experimental", nullptr, nullptr, true, D(&V::dropZeroLifeVictims)},
     {"sampledSteal", "Sampled voice stealing (experimental)", X, "Experimental", "sampled steal victim voice stealing quality black midi experimental", nullptr, nullptr, true, D(&V::sampledSteal)},
     {"launchStaging", "Staged note launches (experimental)", X, "Experimental", "staged launch staging ghost copy steal black midi experimental", nullptr, nullptr, true, D(&V::launchStaging)},

@@ -196,6 +196,7 @@ struct Core::Impl {
     // The sample store as floats (exact: x 1/32768) with 8 frames of zero
     // padding: the kernels read it without converting per sample.
     std::vector<float> store, pendingStore;
+    const float* storeData = nullptr;   // store.data() or the host's floats
     bool fontsPending = false;
     uint32_t pendingVoices = 0u;
     RuntimeConfigSnapshot live{}, pendingLive{};
@@ -841,7 +842,7 @@ struct Core::Impl {
         size_t op = 0u;
         while (op < list.size() && list[op].ordinal < startOrd) st = list[op++].state;
         RunArgs a;
-        a.samples = store.data();
+        a.samples = storeData;
         a.hilbert = r ? fonts.hilbert : nullptr;
         a.rot = r;
         a.floor = floorGain;
@@ -1084,7 +1085,9 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     if (m.cfg.sampleRate == 0u) m.cfg.sampleRate = 48000u;
     if (m.cfg.maxFrames == 0u) m.cfg.maxFrames = 4096u;
     m.fonts = fonts;
-    if (!ToFloat(fonts, m.store)) return false;
+    if (fonts.floatSamples) m.storeData = fonts.floatSamples;
+    else if (ToFloat(fonts, m.store)) m.storeData = m.store.data();
+    else return false;
     m.live = config.live;
     m.floorGain = VoiceRetireThreshold();
     m.fastReleaseFrames = MakeReleaseSamples(kMinReleaseSeconds, m.cfg.sampleRate);
@@ -1120,7 +1123,7 @@ void Core::SetDecimation(bool on) { impl_->pendingDecimation = on ? 1 : 0; }
 void Core::SetFonts(const CoreFonts& fonts) {
     // Converted here, on the caller's thread, so the swap at the next block
     // only moves the result.  Out of memory: the swap does not happen.
-    if (!ToFloat(fonts, impl_->pendingStore)) return;
+    if (!fonts.floatSamples && !ToFloat(fonts, impl_->pendingStore)) return;
     impl_->pendingFonts = fonts;
     impl_->fontsPending = true;
 }
@@ -1158,6 +1161,7 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
             m.fonts = m.pendingFonts;
             m.store.swap(m.pendingStore);
             std::vector<float>().swap(m.pendingStore);
+            m.storeData = m.fonts.floatSamples ? m.fonts.floatSamples : m.store.data();
             m.launched.clear();
             m.launchedLayers.clear();
         }

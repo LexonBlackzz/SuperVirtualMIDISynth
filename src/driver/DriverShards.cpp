@@ -168,21 +168,21 @@ void Driver::JoinShardsAndMix(float* left, float* right, uint32_t numFrames, boo
 uint32_t Driver::ShardsActiveVoices() const noexcept {
     uint32_t total = 0u;
     for (const Driver* core : shards_)
-        if (core->voiceManager) total += core->voiceManager->activeCount_;
+        total += core->ActiveVoicesHere();
     return total;
 }
 
 uint32_t Driver::ShardsMaxVoices() const noexcept {
     uint32_t total = 0u;
     for (const Driver* core : shards_)
-        if (core->voiceManager) total += core->voiceManager->GetMaxVoices();
+        total += core->MaxVoicesHere();
     return total;
 }
 
 uint32_t Driver::ShardsSteals() const noexcept {
     uint32_t total = 0u;
     for (const Driver* core : shards_)
-        if (core->voiceManager) total += core->voiceManager->stealCount_;
+        total += core->StealsHere();
     return total;
 }
 

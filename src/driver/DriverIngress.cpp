@@ -200,6 +200,16 @@ void Driver::ResetAllVoices() {
         return;
     }
     if (voiceManager) voiceManager->Reset();
+#if !defined(SVMS_XP_COMPAT)
+    // Stream stopped: the audio thread is idle, so the v4 core takes its
+    // reset here as a one-frame block.
+    if (v4Core_ && leftBuffer && rightBuffer) {
+        RenderEvent reset{};
+        reset.type = RenderEventType::Reset;
+        v4Core_->Render(&reset, 1u, leftBuffer, rightBuffer, 1u);
+        v4Active_ = v4Core_->Stats().active;
+    }
+#endif
     if (channelCache) channelCache->Reset();
     sysexMasterVolume_ = 1.0f;
     sysexMasterFineTune_ = 0.0f;

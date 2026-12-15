@@ -42,6 +42,7 @@
 #else
 #include "driver/AudioOutput.h"
 #include "driver/AudioOutputFake.h"
+#include "core/Core.h"
 #if defined(SVMS_WITH_ASIO)
 #include "driver/AudioOutputASIO.h"
 #endif
@@ -447,6 +448,10 @@ inline void PublishTerminationFence(std::atomic<uint64_t>& destination,
         }
     }
 }
+
+// The v4 core renders blocks of up to this many frames (more when the mix
+// buffers are larger at startup; a longer block is rendered in pieces).
+constexpr uint32_t kV4MaxFrames = 8192u;
 
 inline bool FenceSuppresses(uint32_t sequence, uint64_t encodedFence) noexcept {
     return encodedFence != 0u &&
@@ -997,6 +1002,36 @@ private:
     VoiceManager* voiceManager;
     ChannelCache* channelCache;
     RenderScalar* renderScalar;
+#if !defined(SVMS_XP_COMPAT)
+    // synth.core "v4": this core renders instead of renderScalar, which is
+    // then kept tiny and idle.  The last live snapshot handed to it, the
+    // bundle it may still read for one block after a swap, and its counts
+    // for telemetry (written by the audio thread after each block).
+    std::unique_ptr<core::Core> v4Core_;
+    RuntimeConfigSnapshot v4Live_{};
+    SoundFontBundle* v4HeldBundle_ = nullptr;
+    uint32_t v4Active_ = 0u, v4Steals_ = 0u, v4MaxVoices_ = 0u;
+    static bool V4Admit(const RenderEvent& event, void* user);
+    void PushFontsToV4() noexcept;
+#endif
+    uint32_t ActiveVoicesHere() const noexcept {
+#if !defined(SVMS_XP_COMPAT)
+        if (v4Core_) return v4Active_;
+#endif
+        return voiceManager ? voiceManager->activeCount_ : 0u;
+    }
+    uint32_t MaxVoicesHere() const noexcept {
+#if !defined(SVMS_XP_COMPAT)
+        if (v4Core_) return v4MaxVoices_;
+#endif
+        return voiceManager ? voiceManager->GetMaxVoices() : 0u;
+    }
+    uint32_t StealsHere() const noexcept {
+#if !defined(SVMS_XP_COMPAT)
+        if (v4Core_) return v4Steals_;
+#endif
+        return voiceManager ? voiceManager->stealCount_ : 0u;
+    }
 #if defined(SVMS_GPU_STAGE)
     std::unique_ptr<GpuStage> gpuStage;
     bool gpuRequested = false;   // synth.gpu_api != 0 (stage may still be unavailable)
@@ -1354,6 +1389,10 @@ struct SoundFontBundle {
     // layout + 8-element trailing padding. Built at load when the phase-
     // rotation mode can use it; null otherwise.
     int16_t* hilbertData = nullptr;
+    // The store as floats for the v4 core (x 1/32768, 8 zero frames padded),
+    // built off the audio thread when the bundle is published; shared by
+    // every shard.  Null with the v3 core.
+    float* floatData = nullptr;
     SF2Sample* samples = nullptr;
     float* regionInitialPeaks = nullptr;
     PreparedSF2Region* preparedRegions = nullptr;

@@ -531,7 +531,10 @@ bool Driver::Initialize() {
     if (renderThreads == 0u)
         renderThreads = SelectAutomaticRenderThreadCount();
     uint32_t voiceGrowthCeiling = kMaxPolyphony;
-    if (cfg.voiceMemoryBudgetMB != 0u) {
+    // With the v4 core the v3 voice machinery stays allocated (telemetry,
+    // control paths) but tiny and idle; the budget below sizes v3 storage.
+    const uint32_t v3Voices = cfg.v4Core ? 64u : cfg.maxVoices;
+    if (cfg.voiceMemoryBudgetMB != 0u && !cfg.v4Core) {
         const uint64_t budgetBytes =
             static_cast<uint64_t>(cfg.voiceMemoryBudgetMB) << 20u;
         if (renderThreads > 1u &&
@@ -615,7 +618,7 @@ bool Driver::Initialize() {
     voiceManager = new VoiceManager();
     voiceManager->SetPerKeyVoiceCap(cfg.perKeyVoiceCap);
     voiceManager->SetStealReject(cfg.stealReject);
-    if (!voiceManager->Initialize(cfg.maxVoices, sampleRate)) {
+    if (!voiceManager->Initialize(v3Voices, sampleRate)) {
         LOG("FAILED: Could not allocate voice storage maxVoices=%u",
             cfg.maxVoices);
         return false;
@@ -661,12 +664,12 @@ bool Driver::Initialize() {
                 static_cast<uint32_t>(cfg.renderBackend));
         }
     }
-    if (!renderScalar->ReserveVoiceCapacity(cfg.maxVoices)) {
+    if (!renderScalar->ReserveVoiceCapacity(v3Voices)) {
         LOG("FAILED: Could not allocate renderer scratch maxVoices=%u",
             cfg.maxVoices);
         return false;
     }
-    if (!renderScalar->ConfigureRenderThreads(renderThreads, bufferCapacity)) {
+    if (!renderScalar->ConfigureRenderThreads(cfg.v4Core ? 1u : renderThreads, bufferCapacity)) {
         LOG("Configuration warning: could not start %u render threads; "
             "using the audio thread only", renderThreads);
         renderScalar->ConfigureRenderThreads(1u, bufferCapacity);
@@ -685,8 +688,8 @@ bool Driver::Initialize() {
         return false;
     }
 #if defined(SVMS_GPU_STAGE)
-    gpuRequested = cfg.gpuApi != 0u;
-    if (cfg.gpuApi != 0u) {
+    gpuRequested = cfg.gpuApi != 0u && !cfg.v4Core;
+    if (gpuRequested) {
         // Opt-in GPU stage: a failure here is not an error, the CPU renders
         // everything exactly as it does without the stage.
         std::string gpuError;
@@ -727,6 +730,46 @@ bool Driver::Initialize() {
     configSnapshot->panLaw = cfg.panLaw;
     configSnapshot->correctnessMode = cfg.correctnessMode;
     configSnapshot->gmVolumeCurve = cfg.gmVolumeCurve;
+
+#if !defined(SVMS_XP_COMPAT)
+    if (cfg.v4Core) {
+        core::CoreConfig c;
+        c.maxVoices = cfg.maxVoices;
+        c.maxFrames = (std::max)(bufferCapacity, kV4MaxFrames);
+        c.sampleRate = sampleRate;
+        c.renderThreads = renderThreads;
+        c.backend = cfg.renderBackend;
+        c.rotationMode = cfg.phaseRotationMode;
+        c.decimation = cfg.decimation;
+        c.renderCapPercent = cfg.renderCapPercent;
+        c.dropZeroLifeVictims = cfg.dropZeroLifeVictims;
+        c.live = *configSnapshot;
+        v4Core_.reset(new (std::nothrow) core::Core());
+        if (!v4Core_ || !v4Core_->Init(c, core::CoreFonts{})) {
+            LOG("FAILED: v4 core could not allocate %u voices", cfg.maxVoices);
+            v4Core_.reset();
+            return false;
+        }
+        v4Core_->SetAdmit(&Driver::V4Admit, this);
+        v4Live_ = *configSnapshot;
+        v4MaxVoices_ = cfg.maxVoices;
+        LOG("v4 core (experimental): %u voices, backend %s, %u threads",
+            cfg.maxVoices, v4Core_->BackendName(), renderThreads);
+        // Settings the v4 core does not have (yet): they stay in the config
+        // and come back with the v3 core.
+        struct { bool on; const char* key; } const ignored[] = {
+            {cfg.gpuApi != 0u, "synth.gpu_api"},
+            {cfg.perKeyVoiceCap != 0u, "voices.per_key_voice_cap"},
+            {cfg.ghostBudget != 0u, "voices.ghost_budget"},
+            {cfg.bulkAdmissionPercent != 0u, "voices.bulk_admission_percent"},
+            {cfg.halfRate, "quality.half_rate"},
+            {cfg.stealReject, "voices.steal_reject"},
+            {cfg.fastChunkMath, "quality.fast_chunk_math"},
+        };
+        for (const auto& item : ignored)
+            if (item.on) LOG("v4 core ignores %s", item.key);
+    }
+#endif
 
     // Initialize both mailbox buffers with the same starting state.
     liveMailbox_.InitFromEngineConfig(cfg, sampleRate);
@@ -936,6 +979,9 @@ void Driver::Shutdown() {
     }
     gpuStage.reset();
 #endif
+#if !defined(SVMS_XP_COMPAT)
+    v4Core_.reset();
+#endif
     delete renderScalar; renderScalar = nullptr;
     ConfigureRuntimeVoiceGrowthCeiling(kRuntimeVoiceGrowthCeiling);
     delete configSnapshot; configSnapshot = nullptr;
@@ -1066,7 +1112,7 @@ void Driver::Park() {
     // in order; give the audio thread a few blocks to run it.
     ResetAllVoices();
     const DWORD began = GetTickCount();
-    while (voiceManager && voiceManager->activeCount_ != 0u &&
+    while (ActiveVoicesHere() != 0u &&
            GetTickCount() - began < 250u)
         Sleep(2);
     {

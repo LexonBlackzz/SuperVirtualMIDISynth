@@ -22,6 +22,7 @@ static void DestroySoundFontBundle(SoundFontBundle* bundle) noexcept {
             DestroySoundFontBundle(bundle->banks[i]);
         free(bundle->sampleData);
         free(bundle->hilbertData);
+        free(bundle->floatData);
         delete bundle;
         return;
     }
@@ -29,6 +30,7 @@ static void DestroySoundFontBundle(SoundFontBundle* bundle) noexcept {
     free(bundle->preparedRegions);
     free(bundle->sampleData);
     free(bundle->hilbertData);
+    free(bundle->floatData);
     free(bundle->samples);
     if (bundle->data) {
         sf2_free(bundle->data);
@@ -659,6 +661,10 @@ void Driver::AdoptPendingHilbertAtBlockBoundary() noexcept {
     bundle->hilbertData = store;
     hilbertDataStore = store;
     for (Driver* shard : shards_) shard->hilbertDataStore = store;
+#if !defined(SVMS_XP_COMPAT)
+    PushFontsToV4();
+    for (Driver* shard : shards_) shard->PushFontsToV4();
+#endif
 }
 
 void Driver::ReclaimRetiredSoundFonts() noexcept {
@@ -680,6 +686,19 @@ std::wstring Driver::CopyActiveSoundFontPath() const {
 }
 
 void Driver::PublishSoundFontBundle(SoundFontBundle* bundle) noexcept {
+#if !defined(SVMS_XP_COMPAT)
+    // The v4 core reads floats; convert here, off the audio thread, once for
+    // every shard.  Out of memory: each core converts its own copy instead.
+    if (bundle && engineConfig_.v4Core && !bundle->floatData && bundle->sampleData) {
+        const size_t frames = bundle->sampleDataFrames;
+        if (float* f = static_cast<float*>(malloc((frames + 8u) * sizeof(float)))) {
+            for (size_t i = 0u; i < frames; ++i)
+                f[i] = float(bundle->sampleData[i]) * (1.0f / 32768.0f);
+            for (size_t i = frames; i < frames + 8u; ++i) f[i] = 0.0f;
+            bundle->floatData = f;
+        }
+    }
+#endif
     SoundFontBundle* superseded = pendingSoundFontBundle_.exchange(
         bundle, std::memory_order_acq_rel);
     // Publication runs off the callback. A pending bundle that lost the race
@@ -704,6 +723,13 @@ void Driver::ActivatePendingSoundFontAtBlockBoundary() noexcept {
 #if !defined(SVMS_XP_COMPAT)
     if (soundFontRequestId_.load(std::memory_order_acquire) == next->requestId)
         soundFontLoadState_.store(3u, std::memory_order_release);
+    // The v4 cores fade their voices out on the old store during the next
+    // block, so it is retired only after that block (RenderCallback).
+    if (v4Core_) {
+        RetireSoundFontBundle(v4HeldBundle_);
+        v4HeldBundle_ = old;
+        return;
+    }
 #endif
     RetireSoundFontBundle(old);
 }
@@ -749,6 +775,9 @@ void Driver::ApplySoundFontStack(SoundFontBundle* next) noexcept {
     sampleDataFrames = next->sampleDataFrames;
     regionInitialPeakCount = primary ? primary->regionInitialPeakCount : 0u;
     preparedRegionCount = primary ? primary->preparedRegionCount : 0u;
+#if !defined(SVMS_XP_COMPAT)
+    PushFontsToV4();
+#endif
 
     if (++soundFontGeneration_ == 0u) {
         soundFontGeneration_ = 1u;
@@ -761,6 +790,31 @@ void Driver::ApplySoundFontStack(SoundFontBundle* next) noexcept {
     nextPlayIndex_ = 1u;
 }
 
+#if !defined(SVMS_XP_COMPAT)
+// Hands the active stack to the v4 core; it swaps at its next block.
+void Driver::PushFontsToV4() noexcept {
+    if (!v4Core_) return;
+    core::CoreFonts fonts;
+    if (const SoundFontBundle* stack = activeSoundFontStack_) {
+        fonts.count = (std::min)(SoundFontBankCount(stack), uint32_t(kMaxSoundFontStackEntries));
+        for (uint32_t i = 0u; i < fonts.count; ++i) {
+            const SoundFontBundle* bank = SoundFontBankAt(stack, i);
+            fonts.data[i] = bank ? bank->data : nullptr;
+            fonts.sampleBase[i] = bank ? bank->sampleBase : 0u;
+        }
+        fonts.samples = stack->sampleData;
+        fonts.floatSamples = stack->floatData;
+        fonts.hilbert = hilbertDataStore;
+        fonts.frames = stack->sampleDataFrames;
+        fonts.routes = stack->routes;
+        fonts.routeCount = stack->routeCount;
+        for (uint32_t c = 0u; c < kChannelCount; ++c)
+            fonts.channelFont[c] = int8_t(int(stack->channelFont[c]) - 1);
+    }
+    v4Core_->SetFonts(fonts);
+}
+#endif
+
 void Driver::DestroyAllSoundFontBundles() noexcept {
     JoinHilbertBuilder();
     free(pendingHilbertStore_.exchange(nullptr));
@@ -769,6 +823,10 @@ void Driver::DestroyAllSoundFontBundles() noexcept {
         nullptr, std::memory_order_acq_rel));
     DestroySoundFontBundle(activeSoundFontBundle_.exchange(
         nullptr, std::memory_order_acq_rel));
+#if !defined(SVMS_XP_COMPAT)
+    RetireSoundFontBundle(v4HeldBundle_);
+    v4HeldBundle_ = nullptr;
+#endif
     ReclaimRetiredSoundFonts();
     soundFontData = nullptr;
     activeSoundFontStack_ = nullptr;

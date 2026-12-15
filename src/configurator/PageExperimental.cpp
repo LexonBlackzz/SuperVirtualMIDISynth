@@ -81,6 +81,19 @@ void DrawExperimentalPage(ConfigDocument& doc) {
     const ui::ChipDef same = {"Same sound", ui::ChipKind::Ok};
     ui::BeginCard("##experimental");
     {
+        static const char* labels[2] = {"v3", "v4"};
+        ui::BeginRow("synthCore", "Synth core",
+                     "v4 is a newer, shorter core with no voice ceiling. Use at your own risk: "
+                     "no GPU rendering, per-key cap or ghost budget yet.",
+                     ui::SegmentedSize(labels, 2), &changes, 1);
+        int idx = w.v4Core ? 1 : 0;
+        if (ui::Segmented("##synthcore", &idx, labels, 2)) {
+            w.v4Core = idx == 1;
+            doc.MarkDirty();
+        }
+        ui::EndRow();
+    }
+    {
         static const char* labels[5] = {"Off", "100%", "200%", "400%", "800%"};
         ui::BeginRow("bulkAdmission", "Bulk note admission",
                      "In very dense blocks, only the loudest notes start. Lower is lighter and darker.",

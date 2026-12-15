@@ -689,6 +689,8 @@ set(SOURCES
 
 if(NOT SVMS_XP_COMPAT)
     list(APPEND SOURCES render/RenderKernelsAVX2.cpp synth/LiveRecorder.cpp
+         core/Core.cpp core/Launch.cpp core/KernelScalar.cpp
+         core/KernelSSE2.cpp core/KernelAVX2.cpp
          render/GpuSynth.cpp render/GpuDevice.cpp
          render/GpuStage.cpp render/GpuBackendGL.cpp render/StageTracerVulkan.cpp render/StageHrtfData.cpp)
 endif()
@@ -1480,6 +1482,10 @@ if(SVMS_BUILD_TESTS)
         add_test(NAME svms_v3_audio_restart
                  COMMAND svms_v3_audio_restart_tests "$<TARGET_FILE:svmsapi>")
         set_tests_properties(svms_v3_audio_restart PROPERTIES TIMEOUT 180)
+        # The same run on the experimental v4 core.
+        add_test(NAME svms_v4_driver
+                 COMMAND svms_v3_audio_restart_tests "$<TARGET_FILE:svmsapi>")
+        set_tests_properties(svms_v4_driver PROPERTIES TIMEOUT 180 ENVIRONMENT "SVMS_CORE=v4")
 
         add_executable(svms_v3_shard_commands_tests tests/ShardCommandTests.cpp)
         target_include_directories(svms_v3_shard_commands_tests PRIVATE

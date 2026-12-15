@@ -321,6 +321,20 @@ int main(int argc, char** argv) {
     const std::string config = dir + "config.json";
     const std::string sf2 = dir + "restart_test.sf2";
     DeleteFileA(config.c_str());
+    // SVMS_CORE=v4 reruns everything on the v4 core, with a pool above the
+    // v3 core's single-pool ceiling (524288).
+    char core[8] = {};
+    const bool v4 = GetEnvironmentVariableA("SVMS_CORE", core, sizeof(core)) != 0 &&
+                    std::string(core) == "v4";
+    if (v4) {
+        FILE* f = std::fopen(config.c_str(), "wb");
+        if (!f) {
+            std::puts("FAIL: could not write the test config");
+            return 1;
+        }
+        std::fputs("{\"schema_version\": 1, \"synth\": {\"core\": \"v4\", \"max_voices\": 600000}}\n", f);
+        std::fclose(f);
+    }
     SetEnvironmentVariableA("SVMS_TEST_LOCAL_CONFIG_PATH", config.c_str());
     SetEnvironmentVariableA("SVMS_TEST_CONFIG_PATH", config.c_str());
     SetEnvironmentVariableA("SVMS_TEST_FAKE_AUDIO", "1");
@@ -354,6 +368,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (v4) {
+        SVMS_LiveParams live{};
+        live.struct_size = sizeof(live);
+        live.struct_version = SVMS_STRUCT_VERSION_1;
+        CHECK(g_api.get_live_params(g_session, &live) == SVMS_RESULT_OK);
+        CHECK(live.max_voices == 600000u);
+    }
     FakeOutputPlays();
     RateChangeKeepsEventTiming();
     RestartGrowsCapacity();

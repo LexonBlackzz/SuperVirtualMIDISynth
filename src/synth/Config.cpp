@@ -378,6 +378,7 @@ json MakeDefaultJson(const EngineConfig& cfg) {
             {"large_pages", cfg.largePages},
             {"lean_voices", cfg.leanVoices},
             {"keep_loaded", cfg.keepLoaded},
+            {"core", cfg.v4Core ? "v4" : "v3"},
             {"render_threads", cfg.renderThreads},
             {"shards", cfg.shards},
             {"thread_affinity_mode", cfg.threadAffinityMode},
@@ -781,8 +782,16 @@ void ApplyJson(const json& root, EngineConfig& cfg) {
             AppendWarning(cfg.configWarning, "audio.asio_first_channel");
     }
     if (auto it = root.find("synth"); it != root.end() && it->is_object()) {
-        if (!ReadValue(*it, "max_voices", cfg.maxVoices, 1u, kMaxPolyphony * 32u))   // total across shards; each core is split to <= kMaxPolyphony
+        // The v3 core is capped below (each shard pool <= kMaxPolyphony); the
+        // v4 core takes any count the user sets.
+        if (!ReadValue(*it, "max_voices", cfg.maxVoices, 1u, 0x7fffffffu))
             AppendWarning(cfg.configWarning, "synth.max_voices");
+        if (auto co = it->find("core"); co != it->end()) {
+            if (co->is_string() && (*co == "v3" || *co == "v4"))
+                cfg.v4Core = *co == "v4";
+            else
+                AppendWarning(cfg.configWarning, "synth.core");
+        }
         if (auto lp = it->find("large_pages"); lp != it->end()) {
             if (lp->is_boolean())
                 cfg.largePages = lp->get<bool>();
@@ -1218,6 +1227,15 @@ void ApplyEnvironment(EngineConfig& cfg) {
     cfg.halfRate = EnvironmentFlag(L"SVMS_HALF_RATE", cfg.halfRate);
     cfg.leanVoices = EnvironmentFlag(L"SVMS_LEAN_VOICES", cfg.leanVoices);
     cfg.keepLoaded = EnvironmentFlag(L"SVMS_KEEP_LOADED", cfg.keepLoaded);
+    wchar_t core[8]{};
+    if (GetEnvironmentVariableW(L"SVMS_CORE", core, 8) != 0) {
+        if (wcscmp(core, L"v4") == 0) cfg.v4Core = true;
+        else if (wcscmp(core, L"v3") == 0) cfg.v4Core = false;
+    }
+    if (!cfg.v4Core && cfg.maxVoices > kMaxPolyphony * 32u) {
+        AppendWarning(cfg.configWarning, "synth.max_voices");
+        cfg.maxVoices = kMaxPolyphony * 32u;
+    }
     cfg.noteOnReexcite = EnvironmentFlag(L"SVMS_NOTE_REEXCITE", cfg.noteOnReexcite);
     cfg.correctnessMode = EnvironmentFlag(L"SVMS_CORRECTNESS_MODE", cfg.correctnessMode);
     cfg.diagnosticsEnabled = EnvironmentFlag(L"SVMS_DIAGNOSTICS", cfg.diagnosticsEnabled);
@@ -1302,6 +1320,7 @@ EngineConfig EngineConfig::Default() {
     cfg.decimationByLevel = true;  // only matters once decimation is on
     cfg.fastChunkMath = false;  // opt-in: exact sequential chunk math by default
     cfg.leanVoices = true;
+    cfg.v4Core = false;
     cfg.decimationCullBlocks = 5u;  // only matters once decimation is on
     cfg.threadAffinityMode = 0;  // opt-in: default scheduler placement
     cfg.bendCollapse = false;    // opt-in: every pitch bend dispatches by default
@@ -1440,7 +1459,7 @@ EngineConfig EngineConfig::Load() {
 bool EngineConfig::Validate() const {
     return sampleRate >= 8000 && sampleRate <= 384000 &&
             bufferFrames >= 1 && bufferFrames <= 8192 &&
-            maxVoices >= 1 && maxVoices <= kMaxPolyphony * (shards > 1u ? shards : 1u) &&
+            maxVoices >= 1 && (v4Core || maxVoices <= kMaxPolyphony * (shards > 1u ? shards : 1u)) &&
             voiceMemoryBudgetMB <= 65536u &&
             renderThreads <= 64u &&
             shards <= 32u &&

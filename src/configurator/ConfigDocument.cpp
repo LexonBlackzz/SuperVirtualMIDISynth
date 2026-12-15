@@ -190,6 +190,7 @@ ConfigValues ConfigDocument::Defaults() {
     d.ghostBudget = 0u;
     d.largePages = false;
     d.keepLoaded = false;
+    d.v4Core = false;
     d.dropZeroLifeVictims = false;
     d.sampledSteal = false;
     d.launchStaging = false;
@@ -273,6 +274,8 @@ void ConfigDocument::FromJson(const json& root) {
             if (kl->is_boolean())
                 working_.keepLoaded = kl->get<bool>();
         }
+        if (auto co = it->find("core"); co != it->end() && co->is_string())
+            working_.v4Core = *co == "v4";
         if (auto lv = it->find("lean_voices"); lv != it->end()) {
             if (lv->is_boolean())
                 working_.leanVoices = lv->get<bool>();
@@ -317,7 +320,7 @@ void ConfigDocument::FromJson(const json& root) {
                         static_cast<uint8_t>(item.get<int>());
             }
         }
-        ReadNum(*it, "max_voices", working_.maxVoices, 1u, 524288u * 32u);
+        ReadNum(*it, "max_voices", working_.maxVoices, 1u, 0x7fffffffu);
         ReadNum(*it, "voice_memory_budget_mb", working_.voiceMemoryBudgetMB,
                 0u, 65536u);
         ReadNum(*it, "render_threads", working_.renderThreads, 0u, 64u);
@@ -670,6 +673,7 @@ nlohmann::json ConfigDocument::ToJson() const {
     root["synth"]["unbounded_render"] = working_.unboundedRender;
     root["synth"]["large_pages"] = working_.largePages;
     root["synth"]["keep_loaded"] = working_.keepLoaded;
+    root["synth"]["core"] = working_.v4Core ? "v4" : "v3";
     root["synth"]["lean_voices"] = working_.leanVoices;
     root["api"]["backend"] = working_.apiBackend;
     root["api"]["backend_dll"] = WideToUtf8(working_.apiBackendDll);
@@ -899,6 +903,7 @@ bool ConfigValuesEqual(const ConfigValues& a, const ConfigValues& b) {
         && a.unboundedRender == b.unboundedRender
         && a.largePages == b.largePages
         && a.keepLoaded == b.keepLoaded
+        && a.v4Core == b.v4Core
         && a.apiBackend == b.apiBackend
         && a.apiBackendDll == b.apiBackendDll
         && a.apiAllowNested == b.apiAllowNested
@@ -959,8 +964,9 @@ ConfigValidation ConfigDocument::Validate() const {
         warn("audio.sample_rate", "must be 8000..384000");
     if (working_.bufferFrames < 1 || working_.bufferFrames > 8192)
         warn("audio.buffer_frames", "must be 1..8192");
-    if (working_.maxVoices < 1 || working_.maxVoices > 524288u * (working_.shards > 1u ? working_.shards : 1u))
-        warn("synth.max_voices", "must be 1..524288 (x shard count)");
+    if (working_.maxVoices < 1 ||
+        (!working_.v4Core && working_.maxVoices > 524288u * (working_.shards > 1u ? working_.shards : 1u)))
+        warn("synth.max_voices", "must be 1..524288 (x shard count) with the v3 core");
     if (working_.voiceMemoryBudgetMB > 65536)
         warn("synth.voice_memory_budget_mb", "must be 0..65536");
     if (working_.renderThreads > 64)

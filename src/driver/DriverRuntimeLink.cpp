@@ -689,6 +689,9 @@ svms::RLResult Driver::HandleRuntimeLinkCommand(
             return svms::RLResult::InvalidArgument;
         }
         renderScalar->SetRenderCapPercent(cmd.param);
+#if !defined(SVMS_XP_COMPAT)
+        if (v4Core_) v4Core_->SetRenderCap(cmd.param);
+#endif
         engineConfig_.renderCapPercent = cmd.param;
         if (cmd.param == 0u)
             strncpy_s(resultText, kText, "render cap: off", _TRUNCATE);
@@ -728,6 +731,9 @@ svms::RLResult Driver::HandleRuntimeLinkCommand(
         }
         const uint32_t decMode = cmd.param & 0xFFu;
         renderScalar->SetDecimationEnabled(decMode != 0u);
+#if !defined(SVMS_XP_COMPAT)
+        if (v4Core_) v4Core_->SetDecimation(decMode != 0u);
+#endif
         renderScalar->SetDecimationByLevel(decMode == 2u);
         renderScalar->SetMutedTailCullBlocks(cmd.param >> 8);
         engineConfig_.decimation = decMode != 0u;
@@ -1117,9 +1123,7 @@ svms::RuntimeLinkTelemetryV2 Driver::BuildRuntimeLinkTelemetry() {
         return s_lastBuilt;
     }
 
-    snap.maxVoices = voiceManager ? voiceManager->GetMaxVoices() : 0u;
-    for (const Driver* shard : shards_)  // the pool is split across shards; report the total
-        if (shard->voiceManager) snap.maxVoices += shard->voiceManager->GetMaxVoices();
+    snap.maxVoices = MaxVoicesHere() + ShardsMaxVoices();  // the pool is split across shards
     snap.sampleRate = sampleRate;
     snap.bufferFrames = bufferFrames;
 
@@ -1286,7 +1290,7 @@ void Driver::GetLiveParams(SVMS_LiveParams* out) {
         if (liveMailboxSeq_.load(std::memory_order_acquire) == seq) break;
     }
     svms::RuntimeLiveStateV2 live = LiveStateFromMailbox(mb, sampleRate);
-    live.maxVoices = voiceManager ? voiceManager->GetMaxVoices() : 0u;
+    live.maxVoices = MaxVoicesHere();
     svms::ApiFromLive(live, *out);
 }
 

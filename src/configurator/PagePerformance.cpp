@@ -554,7 +554,8 @@ void DrawPerformancePage(ConfigDocument& doc) {
         const float cw = ImGui::CalcTextSize("Custom").x;
         ui::PopFont();
         ImGui::SetCursorScreenPos(ImVec2(row.x + cw + 12.0f * s, row.y));
-        const int top = static_cast<int>(524288u * (w.shards > 1u ? w.shards : 1u));
+        // The v4 core has no ceiling of its own: only the user's number.
+        const int top = w.v4Core ? 0x7fffffff : static_cast<int>(524288u * (w.shards > 1u ? w.shards : 1u));
         int custom = static_cast<int>(w.maxVoices);
         if (ui::NumberField("##voicescustom", &custom, 1, top, 150.0f)) {
             w.maxVoices = static_cast<uint32_t>(custom);
