@@ -162,7 +162,8 @@ inline VoiceHandle VoiceManager::AllocateVoiceOrSteal(uint8_t channel, uint8_t n
         // A reserved-root flag travels with it — the slot is being consumed
         // by this replacement, not handed to a pending layer.
         stealCandidateReserved_[bestIdx] = 0u;
-        RemoveStealCandidate(bestHandle);
+        // An invalid index is rebuilt from scratch before its next use.
+        if (stealHeapValid_) RemoveStealCandidate(bestHandle);
     }
 
     // Every SF2 region produced by one MIDI note-on shares playIndex. Stereo
@@ -1705,12 +1706,17 @@ inline bool VoiceManager::LaunchVoiceGroup(
     // Sampled stealing: a full pool first recycles an older sustained voice on
     // the same key, then takes the cheapest of a bounded sample.
     VoiceHandle recycleVictim = kInvalidVoice;
+    // Newborn level for sampled picks; negative until a steal needs it.
+    float sampledLevel = -1.0f;
     if (sampledSteal_) {
         if (pendingLaunch_.valid) CommitPendingLaunchImpl();
-        if (freeTop_ == 0u && activeCount_ >= voiceLimit_ &&
+        // Any launch that must steal, also one that finds a few free slots:
+        // its victims come from the sampled list, never the full index.
+        if ((freeTop_ < count || activeCount_ + count > voiceLimit_) &&
             perKeyVoiceCap_ == 0u) {
             const float newLevel =
                 NewbornStealLevel(setups, count, channelParams, multiplicity);
+            sampledLevel = newLevel;
             recycleVictim = SameKeyRecycleVictim(channel, note, velocity,
                                                  newLevel);
             if (recycleVictim == kInvalidVoice) {
@@ -1836,6 +1842,7 @@ inline bool VoiceManager::LaunchVoiceGroup(
         const bool freeForAll = keyedVictim == kInvalidVoice &&
             freeTop_ >= count && activeCount_ + count <= voiceLimit_;
         const bool batchSteal = stealBatchingEnabled_ && !freeForAll &&
+            !sampledSteal_ &&
             count >= 2u && count <= kStealBatchMaxLayers &&
             // Releasing-ring-ordered victims cannot be re-armed (the ring
             // entry is consumed and there is no front-repush), so the batch
@@ -1873,10 +1880,34 @@ inline bool VoiceManager::LaunchVoiceGroup(
                 fedCursor = cursor;
                 ++cursor;
             }
+            VoiceHandle forced =
+                allocated == 0u ? keyedVictim : kInvalidVoice;
+            // Sampled mode: a layer that must steal takes the next sampled
+            // pick (a layer left without one drops the note, as a full-pool
+            // launch does).
+            if (sampledSteal_ && perKeyVoiceCap_ == 0u &&
+                forced == kInvalidVoice &&
+                (freeTop_ == 0u || activeCount_ >= voiceLimit_)) {
+                if (sampledLevel < 0.0f)
+                    sampledLevel = NewbornStealLevel(setups, count,
+                                                     channelParams,
+                                                     multiplicity);
+                forced = SampledVictim(sampledLevel, playIndex);
+                if (forced == kInvalidVoice) {
+                    for (uint32_t rollback = 0u; rollback < allocated;
+                         ++rollback)
+                        RetireVoice(outHandles[rollback]);
+                    lastLaunchRejected_ = true;
+                    ++stealRejectCount_;
+#if defined(SVMS_ENABLE_REFERENCE_RENDERER)
+                    FinishLaunchTestProfile(false);
+#endif
+                    return false;
+                }
+            }
             outHandles[allocated] = AllocateVoiceOrSteal(
                 channel, note, velocity, nullptr, true, false, fed,
-                fedPosition,
-                allocated == 0u ? keyedVictim : kInvalidVoice);
+                fedPosition, forced);
             if (outHandles[allocated] == kInvalidVoice) {
                 // Restore the unconsumed, still-live prefetched victims so
                 // the candidate index matches the per-layer path exactly,

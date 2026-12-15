@@ -582,11 +582,14 @@ inline bool VoiceManager::ForkReleasedUnits(
     if (units == 0u || units >= mult) return false;
     if (v.rot != nullptr) return false;  // twins carry no rotation state
 
+    // Sampled mode takes the twin's slot from the sampled list, so the full
+    // steal index stays idle; the list never hands out one of the sources.
+    const bool sampledPick = sampledSteal_ && perKeyVoiceCap_ == 0u;
     // A full pool makes AllocateVoiceOrSteal pick a victim, which could be
     // the very voice being split. Make the sources unattractive for the
     // duration of the allocation (steal scores are level-based).
-    const bool mayHitSource = freeTop_ < layers ||
-        activeCount_ + layers > voiceLimit_;
+    const bool mayHitSource = !sampledPick &&
+        (freeTop_ < layers || activeCount_ + layers > voiceLimit_);
     float savedOutputGain[kMaxForkLayers];
     if (mayHitSource) {
         for (uint32_t i = 0u; i < layers; ++i) {
@@ -599,9 +602,28 @@ inline bool VoiceManager::ForkReleasedUnits(
     uint32_t made = 0u;
     bool allocated = true;
     for (; made < layers; ++made) {
+        VoiceHandle victim = kInvalidVoice;
+        if (sampledPick && (freeTop_ == 0u || activeCount_ >= voiceLimit_)) {
+            // The twin continues a sounding note, so any eligible voice
+            // qualifies; a newer launch than this generation stays protected.
+            const uint32_t recent = lastLinkedPlayIndex_ != UINT32_MAX
+                ? lastLinkedPlayIndex_ : playIndex;
+            for (uint32_t tries = 0u; tries <= layers; ++tries) {
+                victim = SampledVictim(3.0e38f, recent);
+                bool isSource = false;
+                for (uint32_t i = 0u; i < layers; ++i)
+                    isSource = isSource || victim == source[i];
+                if (!isSource) break;
+                victim = kInvalidVoice;
+            }
+            if (victim == kInvalidVoice) {
+                allocated = false;
+                break;
+            }
+        }
         twin[made] = AllocateVoiceOrSteal(
             channel, note, v.velocity[source[made]], nullptr, true, false,
-            kInvalidVoice, 0u, kInvalidVoice);
+            kInvalidVoice, 0u, victim);
         if (twin[made] == kInvalidVoice) {
             allocated = false;
             break;

@@ -3415,6 +3415,91 @@ void TestSampledStealList() {
     svms::g_sampledSteal.store(wasSampled);
 }
 
+// In sampled mode a launch that must steal picks every victim from the
+// sampled list, also when a few slots are free or the victim's play group is
+// smaller than the new note: the full steal index is never built.
+void TestSampledStealPartialFree() {
+    const bool wasSampled = svms::g_sampledSteal.load();
+    svms::g_sampledSteal.store(true);
+    svms::ChannelParamsSnapshot channel{};
+    channel.volume = channel.expression = 1.0f;
+    channel.panLeft = channel.panRight = 0.70710678f;
+    channel.mixScaleLeft = channel.mixScaleRight = 0.70710678f;
+    svms::VoiceConfiguration loud{};
+    loud.sampleStart = 0u;
+    loud.sampleEnd = 4096u;
+    loud.loopStart = 64u;
+    loud.loopEnd = 4032u;
+    loud.loopMode = 1u;
+    loud.phaseStep = loud.basePhaseStep = 1.0f;
+    loud.initialGain = loud.sustainLevel = 1.0f;
+    loud.releaseDecay = 0.999f;
+    loud.gainLeft = loud.gainRight = 0.5f;
+    // Quiet sustained mono voices, each its own note; `seeded` of them in a
+    // pool of `pool`.
+    auto seed = [](svms::VoiceManager& vm, uint32_t pool, uint32_t seeded) {
+        Check(vm.Initialize(pool, 44100u), "partial-free pool allocates");
+        for (uint32_t i = 0u; i < seeded; ++i) {
+            const svms::VoiceHandle h = vm.AllocateVoice(
+                0u, static_cast<uint8_t>(i % 128u), 64u);
+            vm.SetVoiceSample(h, 0, 4096, 64, 4032, 1u, 0.5f, 1);
+            vm.SetVoiceEnvelope(h, 0.001f, 1.0f, 0, 0, 0, 0, 0.0f, 1.0f,
+                                0.999f);
+            vm.SetVoicePlayIndex(h, i + 1u);
+            vm.SetVoiceGain(h, 0.02f, 0.02f);
+        }
+    };
+    {   // One free slot, a stereo note: one layer takes the slot, the other
+        // steals a sampled victim.
+        auto vm = std::make_unique<svms::VoiceManager>();
+        seed(*vm, 64u, 63u);
+        svms::VoiceConfiguration stereo[2] = {loud, loud};
+        stereo[0].playIndex = stereo[1].playIndex = 5000u;
+        svms::VoiceHandle out[2]{};
+        Check(vm->LaunchVoiceGroup(0u, 100u, 127u, stereo, 2u, 5000u, channel,
+                                   out),
+              "sampled partial-free: the stereo note launches");
+        Check(vm->GetActiveCount() == 64u && out[0] != out[1],
+              "sampled partial-free: one slot taken, one voice stolen");
+        Check(vm->GetStealHeapBuildCountForTest() == 0u,
+              "sampled partial-free: the full steal index stays unbuilt");
+    }
+    {   // Full pool of mono victims, a stereo note: the second layer needs a
+        // second victim, also from the sampled list.
+        auto vm = std::make_unique<svms::VoiceManager>();
+        seed(*vm, 64u, 64u);
+        svms::VoiceConfiguration stereo[2] = {loud, loud};
+        stereo[0].playIndex = stereo[1].playIndex = 5000u;
+        svms::VoiceHandle out[2]{};
+        Check(vm->LaunchVoiceGroup(0u, 100u, 127u, stereo, 2u, 5000u, channel,
+                                   out),
+              "sampled group mismatch: the stereo note launches");
+        Check(vm->GetActiveCount() == 64u && out[0] != out[1],
+              "sampled group mismatch: two mono voices stolen");
+        Check(vm->GetStealHeapBuildCountForTest() == 0u,
+              "sampled group mismatch: the full steal index stays unbuilt");
+    }
+    {   // Full pool, a merged note of three units loses one to a note-off:
+        // the releasing twin steals a sampled victim, never its source.
+        auto vm = std::make_unique<svms::VoiceManager>();
+        seed(*vm, 64u, 63u);
+        svms::VoiceConfiguration merged = loud;
+        merged.playIndex = 5000u;
+        svms::VoiceHandle source = svms::kInvalidVoice;
+        Check(vm->LaunchVoiceGroup(0u, 100u, 127u, &merged, 1u, 5000u,
+                                   channel, &source, 0u, 3u),
+              "sampled fork: the merged note launches");
+        Check(vm->NoteOffOldestPlayIndices(0u, 100u, 1u, false, 0u) == 1u &&
+                  vm->GetForkFailureCount() == 0u,
+              "sampled fork: one unit forks off");
+        Check(vm->IsActive(source) && vm->GetActiveCount() == 64u,
+              "sampled fork: the source keeps sounding");
+        Check(vm->GetStealHeapBuildCountForTest() == 0u,
+              "sampled fork: the full steal index stays unbuilt");
+    }
+    svms::g_sampledSteal.store(wasSampled);
+}
+
 // Render-time cap (RenderCapGovernor): the budget rules on their own, then
 // RenderBlock dropping exactly what the budget says.
 void TestRenderCap() {
