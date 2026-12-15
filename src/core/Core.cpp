@@ -1,0 +1,1083 @@
+// The v4 core.  A block is two passes:
+//
+//   plan    events in order, each at its exact frame: channel state changes,
+//           launches (with steals), releases, kills.  Voice records are not
+//           rendered here; the plan only notes per slot when the voice starts
+//           and releases inside the block, per channel when bend/mix/vibrato
+//           depth change, and copies stolen voices to ghosts.
+//   render  every voice and ghost renders the whole block on its own, cut
+//           into segments at its own start/release frames and its channel's
+//           change frames, spread over the worker pool.  Retirements are
+//           applied after.
+//
+// A Reset splits the block: the part before it renders, then everything is
+// cleared at its frame.
+#include "core/Core.h"
+
+#include "core/Kernel.h"
+#include "core/Launch.h"
+#include "render/Envelope.h"
+#include "render/PhaseRotation.h"
+#include "render/RenderCap.h"
+#include "synth/ChannelCache.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+namespace svms::core {
+namespace {
+
+constexpr uint32_t kClasses = 128u;     // exclusive classes tracked per channel
+constexpr uint32_t kBuckets = 128u;     // steal-score buckets (quarter octaves)
+constexpr uint32_t kJobVoices = 256u;   // voices per worker job
+
+bool CpuHasAvx2() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return false;
+    __cpuid(r, 1);
+    const bool osxsave = (r[2] & (1 << 27)) != 0, avx = (r[2] & (1 << 28)) != 0;
+    if (!osxsave || !avx || (_xgetbv(0) & 6u) != 6u) return false;
+    __cpuidex(r, 7, 0);
+    return (r[1] & (1 << 5)) != 0;
+#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    return __builtin_cpu_supports("avx2");
+#else
+    return false;
+#endif
+}
+
+// A channel's render-relevant state at one point of the block.
+struct ChanState {
+    float semis = 0.0f, ratio = 1.0f;  // bend incl. master tune
+    float mixL = 1.0f, mixR = 1.0f;    // channel volume/expression/pan/master
+    float depth = 0.0f;                // vibrato depth (mod wheel + pressure)
+};
+
+// A change of channel state at a frame, applied to voices that started
+// before it in event order (ordinal).
+struct Op {
+    uint32_t frame, ordinal;
+    ChanState state;
+};
+
+struct Retire { uint32_t slot; };
+
+// Persistent render threads.  The caller runs jobs too; every thread mixes
+// into its own planes, summed into the output in thread order afterwards.
+class Pool {
+public:
+    using Job = void (*)(uint32_t job, float* l, float* r, float* const* bl, float* const* br, void* user);
+    ~Pool() { Stop(); }
+    bool Start(uint32_t threads, uint32_t maxFrames) {
+        Stop();
+        frames_ = maxFrames;
+        try {
+            planes_.assign(size_t(threads) * (2u + 2u * kChannelCount) * maxFrames, 0.0f);
+            for (uint32_t t = 1u; t < threads; ++t) workers_.emplace_back([this, t] { Loop(t); });
+        } catch (...) {
+            Stop();
+            return false;
+        }
+        threads_ = threads;
+        return true;
+    }
+    void Stop() {
+        { std::lock_guard<std::mutex> lock(mutex_); quit_ = true; ++generation_; }
+        wake_.notify_all();
+        for (std::thread& t : workers_) t.join();
+        workers_.clear();
+        quit_ = false;
+        threads_ = 0u;
+    }
+    uint32_t Threads() const { return threads_; }
+    void Run(uint32_t jobs, uint32_t frames, Job job, void* user, float* L, float* R,
+             float* const* busL, float* const* busR) {
+        job_ = job; user_ = user; jobs_ = jobs; count_ = frames; bus_ = busL && busR;
+        next_.store(0u);
+        { std::lock_guard<std::mutex> lock(mutex_); pending_ = threads_ - 1u; ++generation_; }
+        wake_.notify_all();
+        Work(0u);
+        { std::unique_lock<std::mutex> lock(mutex_); done_.wait(lock, [this] { return pending_ == 0u; }); }
+        for (uint32_t t = 0u; t < threads_; ++t) {
+            float* p = Plane(t, 0u);
+            for (uint32_t i = 0u; i < frames; ++i) { L[i] += p[i]; R[i] += p[frames_ + i]; }
+            if (bus_)
+                for (uint32_t c = 0u; c < kChannelCount; ++c) {
+                    const float* bl = Plane(t, 2u + 2u * c);
+                    const float* br = bl + frames_;
+                    for (uint32_t i = 0u; i < frames; ++i) { busL[c][i] += bl[i]; busR[c][i] += br[i]; }
+                }
+        }
+    }
+private:
+    float* Plane(uint32_t t, uint32_t k) { return planes_.data() + (size_t(t) * (2u + 2u * kChannelCount) + k) * frames_; }
+    void Work(uint32_t t) {
+        float* l = Plane(t, 0u);
+        float* bl[kChannelCount];
+        float* br[kChannelCount];
+        std::memset(l, 0, sizeof(float) * frames_ * (bus_ ? 2u + 2u * kChannelCount : 2u));
+        for (uint32_t c = 0u; c < kChannelCount; ++c) { bl[c] = Plane(t, 2u + 2u * c); br[c] = bl[c] + frames_; }
+        for (uint32_t j; (j = next_.fetch_add(1u)) < jobs_;)
+            job_(j, l, l + frames_, bus_ ? bl : nullptr, bus_ ? br : nullptr, user_);
+    }
+    void Loop(uint32_t t) {
+        uint64_t seen = 0u;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                wake_.wait(lock, [&] { return generation_ != seen; });
+                seen = generation_;
+                if (quit_) return;
+            }
+            Work(t);
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (--pending_ == 0u) done_.notify_one();
+        }
+    }
+    std::vector<std::thread> workers_;
+    std::vector<float> planes_;
+    std::mutex mutex_;
+    std::condition_variable wake_, done_;
+    uint64_t generation_ = 0u;
+    uint32_t pending_ = 0u, threads_ = 0u, frames_ = 0u, jobs_ = 0u, count_ = 0u;
+    bool quit_ = false, bus_ = false;
+    std::atomic<uint32_t> next_{0u};
+    Job job_ = nullptr;
+    void* user_ = nullptr;
+};
+
+}  // namespace
+
+struct Core::Impl {
+    CoreConfig cfg;
+    CoreFonts fonts, pendingFonts;
+    bool fontsPending = false;
+    uint32_t pendingVoices = 0u;
+    RuntimeConfigSnapshot live{}, pendingLive{};
+    bool livePending = false;
+    float floorGain = kVoiceRetireThreshold;
+    RunFn run = nullptr;
+    const char* backendName = "scalar";
+    NoteOnAdmit admit = nullptr;
+    void* admitUser = nullptr;
+
+    // Channels.
+    ChannelCache channels;
+    SoundCtl ctl[kChannelCount];
+    uint8_t selFont[kChannelCount]{};
+    float velGain[128]{};
+    float masterVolume = 1.0f, masterFine = 0.0f, masterTranspose = 0.0f;
+    ChanState chan[kChannelCount];          // current (plan) state
+    ChanState chanStart[kChannelCount];     // state at stretch start
+    std::vector<Op> ops[kChannelCount];
+    uint32_t playIndex = 1u;
+
+    // Voices.
+    std::vector<Voice> hot;
+    std::vector<VoiceCold> cold;
+    std::vector<VoiceRotationState> rot;    // per slot, when rotating
+    std::vector<uint32_t> freeList, active, activePos;
+    bool holes = false;
+    std::vector<uint32_t> keyHead, keyTail;         // [channel][key]
+    std::vector<uint32_t> classHead;                // [channel][class]
+    uint64_t rotationCounter = 0u, framesDone = 0u;
+
+    // Per block, per slot (valid while stamp == block).
+    uint32_t block = 0u;
+    std::vector<uint32_t> stamp, startFrame, startOrdinal, releaseFrame;
+    std::vector<uint8_t> fastRelease, mute;
+    std::vector<uint32_t> newborn;                  // launched this stretch, in order
+    std::vector<uint32_t> candidates;               // steal order, quietest first
+    uint32_t candidateAt = 0u, newbornAt = 0u;
+    bool candidatesBuilt = false;
+    std::vector<Ghost> ghosts;
+    uint32_t stretchFrames = 0u;
+    uint32_t fastReleaseFrames = 1u;
+    float fastReleaseDecay = 0.0f;
+
+    // Render.
+    Pool workers;
+    bool workersOn = false;
+    uint32_t threads = 1u;
+    std::vector<uint32_t> items;                    // active slots, then ghosts | 0x80000000
+    std::vector<std::vector<uint32_t>> retired;     // per job
+    float* busL = nullptr;                          // job-level bus context
+    float* const* jobBusL = nullptr;
+
+    // Load management.
+    RenderCapGovernor cap;
+    bool decimation = false;
+    uint32_t pendingCap = UINT32_MAX;
+    int pendingDecimation = -1;
+    std::vector<RenderEvent> filtered;
+    CoreStats stats;
+
+    // ---------------------------------------------------------------- setup
+    bool Allocate(uint32_t voices) {
+        voices = (std::max)(1u, voices);
+        try {
+            hot.assign(voices, Voice{});
+            cold.assign(voices, VoiceCold{});
+            rot.assign(cfg.rotationMode ? voices : 0u, VoiceRotationState{});
+            stamp.assign(voices, 0u);
+            startFrame.assign(voices, 0u);
+            startOrdinal.assign(voices, 0u);
+            releaseFrame.assign(voices, kNone);
+            fastRelease.assign(voices, 0u);
+            mute.assign(voices, 0u);
+            activePos.assign(voices, kNone);
+            freeList.resize(voices);
+            for (uint32_t i = 0u; i < voices; ++i) freeList[i] = voices - 1u - i;
+            active.clear();
+            active.reserve(voices);
+            newborn.clear();
+            newborn.reserve(voices);
+            candidates.reserve(voices);
+            items.reserve(size_t(voices) * 2u);
+            ghosts.clear();
+            ghosts.reserve(voices);
+            keyHead.assign(kChannelCount * kNoteCount, kNone);
+            keyTail.assign(kChannelCount * kNoteCount, kNone);
+            classHead.assign(kChannelCount * kClasses, kNone);
+            for (auto& o : ops) { o.clear(); o.reserve(256u); }
+        } catch (...) {
+            return false;
+        }
+        cfg.maxVoices = voices;
+        return true;
+    }
+
+    void ResetChannels() {
+        channels.Reset();
+        channels.SetMasterVolume(live.masterVolume * masterVolume);
+        channels.RebuildCache(live, float(cfg.sampleRate));
+        std::memset(ctl, 0, sizeof(ctl));
+        masterFine = masterTranspose = 0.0f;
+        for (uint8_t c = 0; c < kChannelCount; ++c) {
+            channels.SetBendRatio(c, 1.0f);
+            RefreshPreset(c);
+            chan[c] = Snapshot(c);
+        }
+    }
+
+    ChanState Snapshot(uint8_t c) const {
+        const ChannelParamsSnapshot& p = channels.GetParams()[c];
+        ChanState s;
+        s.semis = channels.GetPitchBendSemitones(c) + masterFine + masterTranspose;
+        s.ratio = std::pow(2.0f, s.semis / 12.0f);
+        s.mixL = p.mixScaleLeft;
+        s.mixR = p.mixScaleRight;
+        s.depth = p.modDepth;
+        return s;
+    }
+
+    void RefreshPreset(uint8_t c) {
+        uint8_t font = 0u;
+        uint32_t preset = 0u;
+        if (ResolvePreset(fonts, channels, c, &font, &preset)) {
+            selFont[c] = font;
+            channels.SetSelectedPreset(c, uint16_t(preset));
+        } else {
+            channels.SetSelectedPreset(c, UINT16_MAX);
+        }
+    }
+
+    // ---------------------------------------------------------- voice pool
+    void Link(uint32_t* head, uint32_t* tail, uint32_t s, uint32_t VoiceCold::*prev,
+              uint32_t VoiceCold::*next, uint32_t at) {
+        VoiceCold& c = cold[s];
+        c.*prev = tail ? tail[at] : kNone;
+        c.*next = tail ? kNone : head[at];
+        if (tail) {
+            if (tail[at] != kNone) cold[tail[at]].*next = s; else head[at] = s;
+            tail[at] = s;
+        } else {
+            if (head[at] != kNone) cold[head[at]].*prev = s;
+            head[at] = s;
+        }
+    }
+    void Unlink(uint32_t* head, uint32_t* tail, uint32_t s, uint32_t VoiceCold::*prev,
+                uint32_t VoiceCold::*next, uint32_t at) {
+        VoiceCold& c = cold[s];
+        if (c.*prev != kNone) cold[c.*prev].*next = c.*next; else if (head[at] == s) head[at] = c.*next;
+        if (c.*next != kNone) cold[c.*next].*prev = c.*prev; else if (tail && tail[at] == s) tail[at] = c.*prev;
+        c.*prev = c.*next = kNone;
+    }
+    uint32_t KeyAt(uint32_t s) const { return hot[s].channel * kNoteCount + cold[s].key; }
+    uint32_t ClassAt(uint32_t s) const { return hot[s].channel * kClasses + (cold[s].exclusiveClass % kClasses); }
+    bool KeyLinked(uint32_t s) const {
+        const VoiceCold& c = cold[s];
+        return c.keyPrev != kNone || keyHead[KeyAt(s)] == s;
+    }
+    void UnlinkAll(uint32_t s) {
+        if (KeyLinked(s))
+            Unlink(keyHead.data(), keyTail.data(), s, &VoiceCold::keyPrev, &VoiceCold::keyNext, KeyAt(s));
+        if (cold[s].exclusiveClass &&
+            (cold[s].classPrev != kNone || classHead[ClassAt(s)] == s))
+            Unlink(classHead.data(), nullptr, s, &VoiceCold::classPrev, &VoiceCold::classNext, ClassAt(s));
+    }
+    // Freed slots leave a hole in `active` until the next Compact, so the
+    // voices keep their order (and the mix its summation order) whatever
+    // the block size.
+    void Free(uint32_t s) {
+        if (activePos[s] == kNone) return;
+        UnlinkAll(s);
+        activePos[s] = kNone;
+        freeList.push_back(s);
+        holes = true;
+    }
+    bool Live(size_t i) const { return activePos[active[i]] == i; }
+    void Compact() {
+        if (!holes) return;
+        size_t j = 0u;
+        for (size_t i = 0u; i < active.size(); ++i)
+            if (Live(i)) { const uint32_t s = active[i]; activePos[s] = uint32_t(j); active[j++] = s; }
+        active.resize(j);
+        holes = false;
+    }
+
+    // The block's steal order: carried voices quietest first (bucketed by
+    // quarter octaves of level), built the first time a block steals.
+    void BuildCandidates() {
+        candidatesBuilt = true;
+        candidates.clear();
+        candidateAt = 0u;
+        uint32_t count[kBuckets + 1]{};
+        auto bucket = [](float level) {
+            if (!(level > 1e-9f)) return 0u;
+            const int b = int(std::log2(level) * 4.0f) + 120;
+            return uint32_t(b < 0 ? 0 : (b >= int(kBuckets) ? int(kBuckets) - 1 : b));
+        };
+        Compact();
+        for (uint32_t s : active)
+            if (stamp[s] != block) ++count[bucket(hot[s].level) + 1u];
+        for (uint32_t b = 1u; b <= kBuckets; ++b) count[b] += count[b - 1u];
+        candidates.resize(count[kBuckets]);
+        for (uint32_t s : active)
+            if (stamp[s] != block) candidates[count[bucket(hot[s].level)]++] = s;
+    }
+
+    void Touch(uint32_t s) {
+        if (stamp[s] == block) return;
+        stamp[s] = block;
+        startFrame[s] = 0u;
+        startOrdinal[s] = 0u;
+        releaseFrame[s] = kNone;
+        fastRelease[s] = 0u;
+        mute[s] = 0u;
+    }
+
+    // Copies slot `s` (as it stands at the start of the block) to a ghost that
+    // plays until `frame`, then fades (or stops there when `kill`).
+    void Ghostify(uint32_t s, uint32_t frame, bool kill) {
+        if (ghosts.size() >= ghosts.capacity()) return;  // over capacity: dies silently
+        Ghost g;
+        g.v = hot[s];
+        const bool touched = stamp[s] == block;
+        g.startFrame = touched ? startFrame[s] : 0u;
+        g.startOrdinal = touched ? startOrdinal[s] : 0u;
+        g.releaseFrame = touched ? releaseFrame[s] : kNone;
+        g.fastRelease = touched && fastRelease[s];
+        if (g.startFrame >= frame && touched && startOrdinal[s] != 0u) return;  // never sounded
+        g.endFrame = frame;
+        g.kill = kill;
+        g.fadeLeft = kill ? 0u : kGhostFadeFrames;
+        const VoiceCold& c = cold[s];
+        g.vibCents = c.vibCents; g.vibStep = c.vibStep; g.vibPhase = c.vibPhase; g.vibDelay = c.vibDelay;
+        // The slot's rotation state goes to its next voice: the ghost plays
+        // its last frames unrotated.
+        ghosts.push_back(g);
+    }
+
+    // A slot for a new voice: free, else the quietest carried voice, else the
+    // oldest voice launched earlier in this block (never one of `protect`).
+    uint32_t Take(uint32_t frame, uint32_t protect) {
+        if (!freeList.empty()) {
+            const uint32_t s = freeList.back();
+            freeList.pop_back();
+            activePos[s] = uint32_t(active.size());
+            active.push_back(s);
+            return s;
+        }
+        if (!candidatesBuilt) BuildCandidates();
+        uint32_t s = kNone;
+        while (candidateAt < candidates.size()) {
+            const uint32_t c = candidates[candidateAt++];
+            if (activePos[c] != kNone && stamp[c] != block) { s = c; break; }
+        }
+        while (s == kNone && newbornAt < newborn.size()) {
+            const uint32_t c = newborn[newbornAt++];
+            if (activePos[c] != kNone && cold[c].playIndex != protect) { s = c; break; }
+        }
+        if (s == kNone) return kNone;
+        ++stats.steals;
+        Ghostify(s, frame, false);
+        UnlinkAll(s);
+        return s;
+    }
+
+    void InitVoice(uint32_t s, const VoiceInit& in, uint8_t channel, uint8_t key,
+                   uint32_t frame, uint32_t ordinal, uint32_t gen) {
+        Voice& v = hot[s];
+        v = Voice{};
+        v.start = in.start;
+        const uint32_t end = in.end > in.start ? in.end - in.start : 0u;
+        v.end = end;
+        v.loopStart = in.loopStart > in.start ? in.loopStart - in.start : 0u;
+        v.loopEnd = in.loopEnd > in.start ? in.loopEnd - in.start : 0u;
+        v.loop = (in.loopMode == 1u || in.loopMode == 3u) && v.loopEnd > v.loopStart + 1u &&
+                 v.loopEnd <= end;
+        v.baseStep = in.baseStep;
+        v.bendScale = in.bendScale;
+        const ChanState& cs = chan[channel];
+        const float ratio = in.bendScale == 1.0f ? cs.ratio : std::pow(2.0f, cs.semis * in.bendScale / 12.0f);
+        v.step = in.baseStep * ratio;
+        v.target = in.initialGain;
+        v.sustain = in.sustain * in.initialGain;
+        v.attackStep = in.attackStep;
+        v.decaySlope = in.decaySlope;
+        v.releaseDecay = in.releaseDecay;
+        v.relLeft = in.release ? FloorLimitedReleaseSamples(in.release, in.releaseDecay, in.initialGain)
+                               : UINT32_MAX;
+        v.attack = in.attack;
+        v.hold = in.hold;
+        v.decay = in.decay;
+        v.gainL = in.gainL;
+        v.gainR = in.gainR;
+        v.fa0 = in.fa0; v.fb1 = in.fb1; v.fb2 = in.fb2;
+        v.channel = channel;
+        v.flags = uint8_t((in.filter ? kFilter : 0u) | (in.loopMode == 3u ? kReleaseKillsLoop : 0u));
+        if (in.delay) { v.stage = kDelay; v.left = in.delay; } else EnterStage(v, kAttack);
+        if (v.end < 2u || v.start + end > fonts.frames) v.end = 0u;  // invalid: retires at once
+        v.level = in.initialGain * (in.gainL + in.gainR);
+
+        VoiceCold& c = cold[s];
+        c.playIndex = gen;
+        c.key = key;
+        c.exclusiveClass = in.exclusiveClass;
+        c.vibCents = in.vibCents; c.vibStep = in.vibStep; c.vibPhase = 0.0f; c.vibDelay = in.vibDelay;
+        c.rotation = kNone;
+        if (!rot.empty()) {
+            SeedVoiceRotation(rot[s], cfg.rotationMode,
+                              MakeVoiceRotationSeed(channel, key, s, framesDone + frame, ++rotationCounter),
+                              float(cfg.sampleRate));
+            c.rotation = s;
+        }
+        Touch(s);
+        startFrame[s] = frame;
+        startOrdinal[s] = ordinal;
+        newborn.push_back(s);
+        Link(keyHead.data(), keyTail.data(), s, &VoiceCold::keyPrev, &VoiceCold::keyNext, KeyAt(s));
+        if (in.exclusiveClass)
+            Link(classHead.data(), nullptr, s, &VoiceCold::classPrev, &VoiceCold::classNext, ClassAt(s));
+    }
+
+    // ------------------------------------------------------------- events
+    void Release(uint32_t s, uint32_t frame, bool fast = false) {
+        Touch(s);
+        if (releaseFrame[s] == kNone) releaseFrame[s] = frame;
+        if (fast) fastRelease[s] = 1u;
+        UnlinkAll(s);
+        hot[s].flags &= uint8_t(~(kHeldSustain | kHeldSostenuto));
+    }
+
+    void NoteOn(const RenderEvent& e, uint32_t frame, uint32_t ordinal) {
+        const uint8_t c = e.channel, key = e.data1, vel = e.data2 & 127u;
+        if (c >= kChannelCount || key >= kNoteCount) return;
+        if (admit && !admit(e, admitUser)) return;
+        const float vg = velGain[vel];
+        if (vg <= 0.0f) return;
+        channels.NoteOn(c, key, vel);
+        uint32_t preset = channels.GetSelectedPreset(c);
+        if (selFont[c] >= fonts.count || !fonts.data[selFont[c]] ||
+            preset >= fonts.data[selFont[c]]->presetCount) {
+            RefreshPreset(c);
+            preset = channels.GetSelectedPreset(c);
+            if (preset == UINT16_MAX) return;
+        }
+        VoiceInit layers[kMaxLayers];
+        const uint32_t n = BuildNoteLaunch(fonts, selFont[c], preset, channels, ctl[c],
+                                           cfg.sampleRate, vg, key, vel, layers, kMaxLayers);
+        if (n == 0u) return;
+        // A merged note-on stands for `count` identical ones: launch them all.
+        const uint32_t copies = e.count > 1u ? e.count : 1u;
+        for (uint32_t copy = 0u; copy < copies; ++copy) {
+            if (playIndex == 0u || playIndex >= UINT32_MAX - 1u) playIndex = 1u;
+            const uint32_t gen = playIndex++;
+            for (uint32_t i = 0u; i < n; ++i) {
+                // Exclusive class: the new note chokes the class on its channel.
+                const uint16_t off = layers[i].offByClass == UINT16_MAX ? 0u
+                    : (layers[i].offByClass ? layers[i].offByClass : layers[i].exclusiveClass);
+                if (off) {
+                    const uint32_t at = c * kClasses + (off % kClasses);
+                    for (uint32_t s = classHead[at]; s != kNone;) {
+                        const uint32_t next = cold[s].classNext;
+                        if (cold[s].playIndex != gen) Release(s, frame, true);
+                        s = next;
+                    }
+                }
+                const uint32_t s = Take(frame, gen);
+                if (s == kNone) { ++stats.dropped; break; }
+                InitVoice(s, layers[i], c, key, frame, ordinal, gen);
+                ++stats.launches;
+            }
+        }
+    }
+
+    // Releases the oldest generation sounding on (channel, key), or holds it
+    // for the pedals.
+    void NoteOff(uint8_t c, uint8_t key, uint32_t frame) {
+        if (c >= kChannelCount || key >= kNoteCount) return;
+        const bool sustain = channels.IsSustainActive(c);
+        channels.NoteOff(c, key);
+        const uint32_t at = c * kNoteCount + key;
+        const uint32_t first = keyHead[at];
+        if (first == kNone) return;
+        const uint32_t gen = cold[first].playIndex;
+        for (uint32_t s = first; s != kNone;) {
+            const uint32_t next = cold[s].keyNext;
+            if (cold[s].playIndex == gen) {
+                Voice& v = hot[s];
+                const uint8_t hold = uint8_t((sustain ? kHeldSustain : 0u) |
+                                             (v.flags & kSostenutoCaptured ? kHeldSostenuto : 0u));
+                if (hold) {
+                    Unlink(keyHead.data(), keyTail.data(), s, &VoiceCold::keyPrev, &VoiceCold::keyNext, at);
+                    v.flags |= hold;
+                } else {
+                    Release(s, frame);
+                }
+            }
+            s = next;
+        }
+    }
+
+    template <class F> void ForChannel(uint8_t c, F&& f) {
+        for (size_t i = active.size(); i-- > 0u;)
+            if (Live(i) && hot[active[i]].channel == c) f(active[i]);
+    }
+    bool Released(uint32_t s) const { return stamp[s] == block && releaseFrame[s] != kNone; }
+
+    void PedalUp(uint8_t c, uint8_t bit, uint32_t frame) {
+        ForChannel(c, [&](uint32_t s) {
+            Voice& v = hot[s];
+            if (bit == kHeldSostenuto) v.flags &= uint8_t(~kSostenutoCaptured);
+            if (!(v.flags & bit)) return;
+            v.flags &= uint8_t(~bit);
+            if (!(v.flags & (kHeldSustain | kHeldSostenuto))) Release(s, frame);
+        });
+    }
+
+    void Kill(uint32_t s, uint32_t frame) {
+        Ghostify(s, frame, true);
+        Free(s);
+    }
+
+    void PushOp(uint8_t c, uint32_t frame, uint32_t ordinal) {
+        chan[c] = Snapshot(c);
+        ops[c].push_back(Op{frame, ordinal, chan[c]});
+    }
+
+    void ControlChange(uint8_t c, uint8_t cc, uint8_t value, uint32_t frame, uint32_t ordinal) {
+        if (c >= kChannelCount) return;
+        const bool sustainWas = channels.IsSustainActive(c);
+        const bool sostenutoWas = channels.IsSostenutoActive(c);
+        channels.ControlChange(c, cc, value);
+        SoundCtl& k = ctl[c];
+        const int centered = int(value) - 64;
+        switch (cc) {
+        case 74: k.cutoff = int16_t(centered * 2400 / 64); break;
+        case 71: k.resonance = int16_t(centered * 240 / 63); break;
+        case 73: k.attack = int16_t(centered * 3600 / 64); break;
+        case 72: k.release = int16_t(centered * 3600 / 64); break;
+        case 121: k = SoundCtl{}; break;
+        case 99: case 98:
+            // Selecting an NRPN deselects the RPN.
+            (cc == 99 ? k.nrpnMsb : k.nrpnLsb) = value;
+            channels.ControlChange(c, 101u, 127u);
+            channels.ControlChange(c, 100u, 127u);
+            break;
+        case 101: case 100: k.nrpnMsb = k.nrpnLsb = 0u; break;
+        case 6:
+            if (k.nrpnMsb == 1u) {
+                switch (k.nrpnLsb) {   // GS NRPNs
+                case 0x20: k.cutoff = int16_t(centered * 2400 / 64); break;
+                case 0x21: k.resonance = int16_t(centered * 240 / 63); break;
+                case 0x63: k.attack = int16_t(centered * 3600 / 64); break;
+                case 0x66: k.release = int16_t(centered * 3600 / 64); break;
+                default: break;
+                }
+            }
+            break;
+        default: break;
+        }
+        if (cc == 0u || cc == 32u) RefreshPreset(c);
+        if (cc == 64u && value < 64u) PedalUp(c, kHeldSustain, frame);
+        if (cc == 66u) {
+            const bool on = value >= 64u;
+            if (!sostenutoWas && on)
+                ForChannel(c, [&](uint32_t s) { if (KeyLinked(s)) hot[s].flags |= kSostenutoCaptured; });
+            else if (sostenutoWas && !on)
+                PedalUp(c, kHeldSostenuto, frame);
+        }
+        if (cc == 120u) ForChannel(c, [&](uint32_t s) { Kill(s, frame); });
+        if (cc == 120u) KillGhosts(c, frame);
+        if (cc == 123u) ForChannel(c, [&](uint32_t s) { if (!Released(s)) Release(s, frame); });
+        if (cc == 121u) {
+            if (sustainWas) PedalUp(c, kHeldSustain, frame);
+            if (sostenutoWas) PedalUp(c, kHeldSostenuto, frame);
+            channels.PitchBend(c, 8192);
+        }
+        if (cc == 7u || cc == 10u || cc == 11u || cc == 64u || cc == 121u || cc == 6u ||
+            cc == 38u || cc == 96u || cc == 97u || cc == 1u) {
+            channels.RebuildChannel(c, live, float(cfg.sampleRate));
+            PushOp(c, frame, ordinal);
+        }
+    }
+
+    void KillGhosts(uint8_t c, uint32_t frame) {
+        for (Ghost& g : ghosts)
+            if (g.v.channel == c && (g.endFrame > frame || g.fadeLeft)) {
+                if (g.endFrame > frame) g.endFrame = frame;
+                g.kill = true;
+                g.fadeLeft = 0u;
+            }
+    }
+
+    void Dispatch(const RenderEvent& e, uint32_t frame, uint32_t ordinal) {
+        const uint8_t c = e.channel;
+        switch (e.type) {
+        case RenderEventType::NoteOn:
+        case RenderEventType::NoteReExcite:
+            NoteOn(e, frame, ordinal);
+            break;
+        case RenderEventType::NoteOff:
+            NoteOff(c, e.data1, frame);
+            break;
+        case RenderEventType::StaleNoteOffBatch:
+            for (uint32_t i = 0u; i < e.data2; ++i) NoteOff(c, e.data1, frame);
+            break;
+        case RenderEventType::ControlChange:
+            ControlChange(c, e.data1, e.data2, frame, ordinal);
+            break;
+        case RenderEventType::ProgramChange:
+            if (c < kChannelCount) { channels.ProgramChange(c, e.data1); RefreshPreset(c); }
+            break;
+        case RenderEventType::PitchBend:
+            if (c < kChannelCount) {
+                channels.PitchBend(c, int16_t((e.data2 << 7) | e.data1));
+                PushOp(c, frame, ordinal);
+            }
+            break;
+        case RenderEventType::ChannelPressure:
+            if (c < kChannelCount) {
+                channels.ChannelPressure(c, e.data1);
+                channels.RebuildChannel(c, live, float(cfg.sampleRate));
+                PushOp(c, frame, ordinal);
+            }
+            break;
+        case RenderEventType::MasterVolume:
+            masterVolume = float(e.data1 | (e.data2 << 7)) / 16383.0f;
+            channels.SetMasterVolume(live.masterVolume * masterVolume);
+            channels.RebuildCache(live, float(cfg.sampleRate));
+            for (uint8_t ch = 0; ch < kChannelCount; ++ch) PushOp(ch, frame, ordinal);
+            break;
+        case RenderEventType::MasterFineTune:
+            masterFine = float(int32_t(e.data1 | (e.data2 << 7)) - 8192) / 8192.0f;
+            for (uint8_t ch = 0; ch < kChannelCount; ++ch) PushOp(ch, frame, ordinal);
+            break;
+        case RenderEventType::MasterTranspose:
+            masterTranspose = float(int32_t(e.data1) - 64);
+            for (uint8_t ch = 0; ch < kChannelCount; ++ch) PushOp(ch, frame, ordinal);
+            break;
+        case RenderEventType::RhythmPart:
+            if (c < kChannelCount) { channels.SetRhythmPart(c, e.data1); RefreshPreset(c); }
+            break;
+        default:
+            // AllNotesOff/AllSoundOff arrive as CC123/CC120; Reset splits the block.
+            break;
+        }
+    }
+
+    // --------------------------------------------------------------- render
+    float Ratio(const ChanState& s, float scale) const {
+        return scale == 1.0f ? s.ratio : std::pow(2.0f, s.semis * scale / 12.0f);
+    }
+
+    static void StartRelease(Voice& v, bool fast, uint32_t fastFrames, float fastDecay) {
+        if (v.stage == kRelease) return;
+        v.stage = kRelease;
+        if (fast) { v.relLeft = fastFrames; v.releaseDecay = fastDecay; }
+        if (v.flags & kReleaseKillsLoop) v.loop = 0u;
+    }
+
+    // The step for this vibrato window (advance-then-use, SF2 triangle).
+    static float VibratoStep(float base, float ratio, float depth, float cents, float lfoStep,
+                             float& phase, uint32_t& delay, uint32_t frames) {
+        if (lfoStep == 0.0f) return base * ratio;
+        if (delay) {
+            if (delay >= frames) { delay -= frames; return base * ratio; }
+            frames -= delay;
+            delay = 0u;
+        }
+        phase += lfoStep * float(frames);
+        phase -= std::floor(phase);
+        if (!(depth > 0.0f) || !(cents > 0.0f)) return base * ratio;
+        const float t = phase * 4.0f;
+        const float tri = t < 1.0f ? t : (t < 3.0f ? 2.0f - t : t - 4.0f);
+        return base * ratio * std::pow(2.0f, cents * depth * tri / 1200.0f);
+    }
+
+    // Renders one voice or ghost over the stretch.  Returns false when it
+    // finished.
+    bool RenderItem(Voice& v, uint32_t start, uint32_t startOrd, uint32_t release, bool fast,
+                    uint32_t end, uint32_t fadeLeft, bool kill, float& vibPhase, uint32_t& vibDelay,
+                    float vibCents, float vibStep, VoiceRotationState* r, bool muted,
+                    float* outL, float* outR, float* const* busL, float* const* busR) {
+        const uint8_t c = v.channel;
+        const std::vector<Op>& list = ops[c];
+        ChanState st = chanStart[c];
+        size_t op = 0u;
+        while (op < list.size() && list[op].ordinal < startOrd) st = list[op++].state;
+        RunArgs a;
+        a.samples = fonts.samples;
+        a.hilbert = r ? fonts.hilbert : nullptr;
+        a.rot = r;
+        a.floor = floorGain;
+        a.mute = muted;
+        float* L = busL ? busL[c] : outL;
+        float* R = busR ? busR[c] : outR;
+        const bool vib = vibStep != 0.0f && vibCents > 0.0f;
+        bool released = release == kNone;
+        uint32_t cursor = start;
+        const uint32_t frames = stretchFrames;
+        const uint32_t stop = end < frames ? end : frames;
+        float ratio = Ratio(st, v.bendScale);
+        uint32_t window = 0u;
+        while (true) {
+            if (!released && cursor >= release) { StartRelease(v, fast, fastReleaseFrames, fastReleaseDecay); released = true; }
+            bool changed = false;
+            while (op < list.size() && list[op].frame <= cursor && cursor < stop) {
+                st = list[op++].state;
+                changed = true;
+            }
+            if (changed) { ratio = Ratio(st, v.bendScale); v.step = v.baseStep * ratio; window = 0u; }
+            if (cursor >= stop) break;
+            uint32_t next = stop;
+            if (!released && release < next) next = release;
+            if (op < list.size() && list[op].frame < next) next = list[op].frame;
+            if (vib) {
+                if (window == 0u) {
+                    window = kVibratoWindow;
+                    v.step = VibratoStep(v.baseStep, ratio, st.depth, vibCents, vibStep, vibPhase,
+                                         vibDelay, kVibratoWindow);
+                }
+                if (cursor + window < next) next = cursor + window;
+            }
+            a.outL = L + cursor;
+            a.outR = R + cursor;
+            a.mixL = v.gainL * st.mixL;
+            a.mixR = v.gainR * st.mixR;
+            const uint32_t want = next - cursor;
+            const uint32_t got = run(v, a, want);
+            if (vib) window -= want < window ? want : window;
+            if (v.stage == kDone) return false;
+            (void)got;
+            cursor = next;
+        }
+        v.level = v.gain * (v.gainL * st.mixL + v.gainR * st.mixR);
+        if (end >= frames) return true;
+        // A ghost past its end frame: fade out (or stop on a kill).
+        if (kill || fadeLeft == 0u) return false;
+        const uint32_t n = (std::min)(fadeLeft, frames - stop);
+        a.outL = L + stop;
+        a.outR = R + stop;
+        a.mixL = v.gainL * st.mixL;
+        a.mixR = v.gainR * st.mixR;
+        a.fade = float(fadeLeft) / float(kGhostFadeFrames);
+        a.fadeStep = 1.0f / float(kGhostFadeFrames);
+        const uint32_t got = run(v, a, n);
+        return got == n && v.stage != kDone && fadeLeft > n;
+    }
+
+    void RenderJob(uint32_t job, float* outL, float* outR, float* const* busL, float* const* busR) {
+        const size_t first = size_t(job) * kJobVoices;
+        const size_t last = (std::min)(items.size(), first + kJobVoices);
+        std::vector<uint32_t>& gone = retired[job];
+        gone.clear();
+        for (size_t i = first; i < last; ++i) {
+            const uint32_t item = items[i];
+            if (item & 0x80000000u) {
+                Ghost& g = ghosts[item & 0x7fffffffu];
+                VoiceRotationState* r = g.rotation != kNone ? &rot[g.rotation] : nullptr;
+                const bool alive = RenderItem(g.v, g.startFrame, g.startOrdinal, g.releaseFrame,
+                                              g.fastRelease, g.endFrame, g.fadeLeft, g.kill, g.vibPhase,
+                                              g.vibDelay, g.vibCents, g.vibStep, r, false, outL, outR,
+                                              busL, busR);
+                if (!alive) g.fadeLeft = 0u, g.kill = true;
+                continue;
+            }
+            const uint32_t s = item;
+            const bool touched = stamp[s] == block;
+            VoiceCold& c = cold[s];
+            VoiceRotationState* r = c.rotation != kNone ? &rot[c.rotation] : nullptr;
+            const bool alive = RenderItem(hot[s], touched ? startFrame[s] : 0u,
+                                          touched ? startOrdinal[s] : 0u,
+                                          touched ? releaseFrame[s] : kNone,
+                                          touched && fastRelease[s], kNone, 0u, false, c.vibPhase,
+                                          c.vibDelay, c.vibCents, c.vibStep, r,
+                                          touched && mute[s], outL, outR, busL, busR);
+            if (!alive) gone.push_back(s);
+        }
+    }
+
+    static void JobThunk(uint32_t job, float* l, float* r, float* const* bl, float* const* br, void* user) {
+        static_cast<Impl*>(user)->RenderJob(job, l, r, bl, br);
+    }
+
+    // Plans and renders one stretch of `frames` frames (no Reset inside).
+    void Stretch(const RenderEvent* ev, uint32_t n, uint32_t base, float* L, float* R,
+                 uint32_t frames, float* const* busL, float* const* busR) {
+        ++block;
+        if (block == 0u) { std::fill(stamp.begin(), stamp.end(), 0u); block = 1u; }
+        stretchFrames = frames;
+        candidatesBuilt = false;
+        newborn.clear();
+        newbornAt = 0u;
+        for (uint8_t c = 0; c < kChannelCount; ++c) { chanStart[c] = chan[c]; ops[c].clear(); }
+
+        // Load management at block start: decimation mutes the quietest
+        // carried voices; a voice budget below the pool sheds the quietest.
+        const uint32_t step = decimation ? ComputeDecimationStep(uint32_t(active.size())) : 1u;
+        const uint32_t voiceBudget = cap.VoiceBudget();
+        if (step > 1u || (voiceBudget != RenderCapGovernor::kUnlimited && active.size() > voiceBudget)) {
+            BuildCandidates();
+            if (voiceBudget != RenderCapGovernor::kUnlimited && candidates.size() > 0u) {
+                const size_t shed = active.size() > voiceBudget ? active.size() - voiceBudget : 0u;
+                for (size_t i = 0u; i < shed && candidateAt < candidates.size(); ++i)
+                    Release(candidates[candidateAt++], 0u, true);
+            }
+            if (step > 1u) {
+                const size_t muted = candidates.size() - candidates.size() / step;
+                for (size_t i = candidateAt; i < candidateAt + muted && i < candidates.size(); ++i) {
+                    Touch(candidates[i]);
+                    mute[candidates[i]] = 1u;
+                }
+            }
+        }
+
+        // Render cap: keep the loudest note-ons within the budget.
+        const uint32_t budget = cap.BudgetFor(double(frames) / cfg.sampleRate, 0u);
+        uint64_t offered = 0u, admitted = 0u, others = 0u;
+        uint8_t minVel = 0u;
+        uint32_t tieKeep = UINT32_MAX;
+        if (budget != RenderCapGovernor::kUnlimited) {
+            uint32_t hist[128]{};
+            for (uint32_t i = 0u; i < n; ++i)
+                if (ev[i].type == RenderEventType::NoteOn && ev[i].data2) ++hist[ev[i].data2 & 127u];
+            uint32_t kept = 0u;
+            for (int v = 127; v >= 1; --v) {
+                if (kept + hist[v] > budget) { minVel = uint8_t(v); tieKeep = budget - kept; break; }
+                kept += hist[v];
+            }
+        }
+        uint32_t ties = 0u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const RenderEvent& e = ev[i];
+            const uint32_t f = e.frameOffset > base ? e.frameOffset - base : 0u;
+            const uint32_t frame = f < frames ? f : frames - 1u;
+            if (e.type == RenderEventType::NoteOn && e.data2) {
+                ++offered;
+                const uint8_t vel = e.data2 & 127u;
+                if (vel < minVel) { ++stats.dropped; continue; }
+                if (vel == minVel && tieKeep != UINT32_MAX && ties++ >= tieKeep) { ++stats.dropped; continue; }
+                ++admitted;
+            } else {
+                ++others;
+            }
+            Dispatch(e, frame, i + 1u);
+        }
+
+        // Render.
+        Compact();
+        items.clear();
+        items.insert(items.end(), active.begin(), active.end());
+        for (uint32_t g = 0u; g < ghosts.size(); ++g) items.push_back(g | 0x80000000u);
+        const uint32_t jobs = uint32_t((items.size() + kJobVoices - 1u) / kJobVoices);
+        if (retired.size() < (std::max)(jobs, 1u)) retired.resize((std::max)(jobs, 1u));
+        if (workersOn && jobs > 1u)
+            workers.Run(jobs, frames, &JobThunk, this, L, R, busL, busR);
+        else
+            for (uint32_t j = 0u; j < jobs; ++j) RenderJob(j, L, R, busL, busR);
+
+        // Post: retire, drop finished ghosts, carry fades on.
+        for (uint32_t j = 0u; j < jobs; ++j)
+            for (uint32_t s : retired[j]) Free(s);
+        Compact();
+        size_t keep = 0u;
+        for (Ghost& g : ghosts) {
+            if (g.kill || g.fadeLeft == 0u) continue;
+            if (g.endFrame < frames) {
+                const uint32_t used = frames - g.endFrame;
+                if (used >= g.fadeLeft) continue;
+                g.fadeLeft -= used;
+            }
+            g.startFrame = 0u;
+            g.startOrdinal = 0u;
+            g.releaseFrame = kNone;   // applied during the render
+            g.endFrame = 0u;
+            ghosts[keep++] = g;
+        }
+        ghosts.resize(keep);
+        for (uint8_t c = 0; c < kChannelCount; ++c) chan[c] = Snapshot(c);
+        framesDone += frames;
+        stats.active = uint32_t(active.size());
+        stats.ghosts = uint32_t(ghosts.size());
+        stats.mixed = uint32_t(active.size() - (step > 1u ? active.size() - active.size() / step : 0u));
+        lastOffered = offered;
+        lastAdmitted = admitted;
+        lastOthers = others;
+    }
+    uint64_t lastOffered = 0u, lastAdmitted = 0u, lastOthers = 0u;
+
+    void ResetAll() {
+        for (size_t i = active.size(); i-- > 0u;) if (Live(i)) Free(active[i]);
+        Compact();
+        ghosts.clear();
+        masterVolume = 1.0f;
+        ResetChannels();
+        playIndex = 1u;
+        ++stats.resets;
+    }
+
+    // Every sounding voice becomes a ghost fading out from the block start.
+    void FadeAll() {
+        ++block;
+        for (size_t i = 0u; i < active.size(); ++i)
+            if (Live(i)) { Ghostify(active[i], 0u, false); Free(active[i]); }
+        Compact();
+    }
+};
+
+Core::Core() : impl_(new Impl) {}
+Core::~Core() = default;
+
+bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
+    Impl& m = *impl_;
+    m.cfg = config;
+    if (m.cfg.sampleRate == 0u) m.cfg.sampleRate = 48000u;
+    if (m.cfg.maxFrames == 0u) m.cfg.maxFrames = 4096u;
+    m.fonts = fonts;
+    m.live = config.live;
+    m.floorGain = VoiceRetireThreshold();
+    m.fastReleaseFrames = MakeReleaseSamples(kMinReleaseSeconds, m.cfg.sampleRate);
+    m.fastReleaseDecay = MakeReleaseDecay(kMinReleaseSeconds, m.cfg.sampleRate);
+    RenderBackend b = config.backend;
+    const bool avx2 = CpuHasAvx2();
+    if (b == RenderBackend::Auto || b == RenderBackend::AVX512 || b > RenderBackend::AVX2)
+        b = avx2 ? RenderBackend::AVX2 : RenderBackend::SSE2;
+    if (b == RenderBackend::AVX2 && !avx2) b = RenderBackend::SSE2;
+#if !(defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
+    b = RenderBackend::Scalar;
+#endif
+    m.run = b == RenderBackend::AVX2 ? Avx2Run() : b == RenderBackend::SSE2 ? Sse2Run() : ScalarRun();
+    m.backendName = b == RenderBackend::AVX2 ? "avx2" : b == RenderBackend::SSE2 ? "sse2" : "scalar";
+    m.cfg.backend = b;
+    if (!m.Allocate(m.cfg.maxVoices)) return false;
+    m.ResetChannels();
+    BuildVelocityTable(m.channels, m.live, m.velGain);
+    m.cap.SetPercent(config.renderCapPercent);
+    m.decimation = config.decimation;
+    m.retired.resize(1u);
+    uint32_t threads = config.renderThreads;
+    if (threads == 0u) threads = (std::min)(16u, (std::max)(1u, std::thread::hardware_concurrency()));
+    m.threads = threads;
+    m.workersOn = threads > 1u && m.workers.Start(threads, m.cfg.maxFrames);
+    return true;
+}
+
+void Core::SetAdmit(NoteOnAdmit admit, void* user) { impl_->admit = admit; impl_->admitUser = user; }
+void Core::ApplyLive(const RuntimeConfigSnapshot& live) { impl_->pendingLive = live; impl_->livePending = true; }
+void Core::SetRenderCap(uint32_t percent) { impl_->pendingCap = percent; }
+void Core::SetDecimation(bool on) { impl_->pendingDecimation = on ? 1 : 0; }
+void Core::SetFonts(const CoreFonts& fonts) { impl_->pendingFonts = fonts; impl_->fontsPending = true; }
+void Core::Resize(uint32_t maxVoices) { impl_->pendingVoices = maxVoices; }
+
+void Core::Render(const RenderEvent* events, uint32_t count, float* left, float* right,
+                  uint32_t frames, float* const* busLeft, float* const* busRight) {
+    Impl& m = *impl_;
+    const auto began = std::chrono::steady_clock::now();
+    frames = (std::min)(frames, m.cfg.maxFrames);
+    std::memset(left, 0, sizeof(float) * frames);
+    std::memset(right, 0, sizeof(float) * frames);
+    if (busLeft && busRight)
+        for (uint32_t c = 0u; c < kChannelCount; ++c) {
+            std::memset(busLeft[c], 0, sizeof(float) * frames);
+            std::memset(busRight[c], 0, sizeof(float) * frames);
+        }
+    if (m.livePending) {
+        m.livePending = false;
+        m.live = m.pendingLive;
+        m.channels.SetMasterVolume(m.live.masterVolume * m.masterVolume);
+        m.channels.RebuildCache(m.live, float(m.cfg.sampleRate));
+        BuildVelocityTable(m.channels, m.live, m.velGain);
+        for (uint8_t c = 0; c < kChannelCount; ++c) m.chan[c] = m.Snapshot(c);
+    }
+    if (m.pendingCap != UINT32_MAX) { m.cap.SetPercent(m.pendingCap); m.pendingCap = UINT32_MAX; }
+    if (m.pendingDecimation >= 0) { m.decimation = m.pendingDecimation != 0; m.pendingDecimation = -1; }
+    if (m.fontsPending || (m.pendingVoices != 0u && m.pendingVoices != m.cfg.maxVoices)) {
+        // Sounding voices fade out over this block on the old store and pool;
+        // the block's events then play on the new ones.
+        m.FadeAll();
+        m.Stretch(nullptr, 0u, 0u, left, right, frames, busLeft, busRight);
+        m.ghosts.clear();
+        if (m.fontsPending) m.fonts = m.pendingFonts;
+        if (m.pendingVoices != 0u && m.pendingVoices != m.cfg.maxVoices) {
+            if (!m.Allocate(m.pendingVoices)) m.Allocate(m.cfg.maxVoices);
+
+        }
+        m.fontsPending = false;
+        for (uint8_t c = 0; c < kChannelCount; ++c) m.RefreshPreset(c);
+    }
+    m.pendingVoices = 0u;
+
+    // Split at resets.
+    uint32_t from = 0u, first = 0u;
+    for (uint32_t i = 0u; i <= count; ++i) {
+        const bool end = i == count;
+        if (!end && events[i].type != RenderEventType::Reset) continue;
+        const uint32_t at = end ? frames : (std::min)(events[i].frameOffset, frames - 1u);
+        if (at > from) {
+            float* bl[kChannelCount];
+            float* br[kChannelCount];
+            if (busLeft && busRight)
+                for (uint32_t c = 0u; c < kChannelCount; ++c) { bl[c] = busLeft[c] + from; br[c] = busRight[c] + from; }
+            m.Stretch(events + first, i - first, from, left + from, right + from,
+                      at - from, busLeft ? bl : nullptr, busRight ? br : nullptr);
+        }
+        if (!end) m.ResetAll();
+        from = at;
+        first = i + 1u;
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    m.cap.Update(seconds, double(frames) / m.cfg.sampleRate, m.lastOffered, m.lastAdmitted, 0.5,
+                 m.active.size(), m.lastOthers);
+}
+
+CoreStats Core::Stats() const { return impl_->stats; }
+const char* Core::BackendName() const { return impl_->backendName; }
+
+}  // namespace svms::core

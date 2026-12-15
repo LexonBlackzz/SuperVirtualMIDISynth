@@ -349,6 +349,26 @@ if(NOT SVMS_XP_COMPAT)
         svms_canonical_engine)
 endif()
 
+# The v4 synthesis core: one voice record, one render path, one kernel
+# source built for scalar, SSE2 and AVX2.
+if(NOT SVMS_XP_COMPAT)
+    add_library(svms_core STATIC
+        core/Core.cpp core/Launch.cpp core/KernelScalar.cpp
+        core/KernelSSE2.cpp core/KernelAVX2.cpp
+        synth/Config.cpp synth/SoundFont.cpp synth/SfzLoader.cpp)
+    target_include_directories(svms_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    if(MSVC)
+        set_source_files_properties(core/KernelAVX2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(core/KernelAVX2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mno-fma")
+        set_source_files_properties(core/KernelSSE2.cpp PROPERTIES COMPILE_OPTIONS "-msse2;-mno-avx")
+        target_link_libraries(svms_core PUBLIC pthread)
+    endif()
+    add_executable(svms_v4_core_tests tests/V4CoreTests.cpp)
+    target_link_libraries(svms_v4_core_tests PRIVATE svms_core)
+    add_test(NAME svms_v4_core COMMAND svms_v4_core_tests)
+endif()
+
 if(NOT WIN32)
     find_package(Threads REQUIRED)
     set(SVMS_CONTROL_SERVER_SOURCES driver/ControlServer.cpp)

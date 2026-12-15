@@ -1,0 +1,80 @@
+// Voice records of the v4 core.  `Voice` holds everything the render loop and
+// the steal path read, in one record per slot; `VoiceCold` holds what only
+// launches, note-offs and vibrato touch.
+#pragma once
+
+#include "synth/Types.h"
+
+#include <cstdint>
+
+namespace svms::core {
+
+// Everything one region contributes to a launch, already resolved for the
+// note, velocity and channel controls at the launch frame.
+struct VoiceInit {
+    uint32_t start = 0u, end = 0u, loopStart = 0u, loopEnd = 0u;
+    uint8_t loopMode = 0u;
+    uint16_t exclusiveClass = 0u, offByClass = 0u;
+    float baseStep = 1.0f, bendScale = 1.0f;
+    float gainL = 1.0f, gainR = 1.0f;          // region pan
+    float initialGain = 0.0f, sustain = 1.0f;  // sustain as a fraction of initialGain
+    float attackStep = 0.0f, decaySlope = 1.0f, releaseDecay = 0.0f;
+    uint32_t delay = 0u, hold = 0u, attack = 0u, decay = 0u, release = 0u;
+    float vibCents = 0.0f, vibStep = 0.0f;
+    uint32_t vibDelay = 0u;
+    float fa0 = 0.0f, fb1 = 0.0f, fb2 = 0.0f;
+    bool filter = false;
+};
+
+// Envelope stages, in the order a voice walks them.
+enum Stage : uint8_t { kDelay, kAttack, kHold, kDecay, kSustain, kRelease, kDone };
+
+struct alignas(64) Voice {
+    uint64_t pos;                  // 32.32 cursor relative to `start`
+    float step, baseStep, bendScale;
+    float gain, target, sustain, attackStep, decaySlope, releaseDecay;
+    uint32_t left;                 // frames left in the current stage
+    uint32_t relLeft;              // release frames (UINT32_MAX = until the floor)
+    uint32_t attack, hold, decay;  // stage lengths still to come
+    uint32_t start, end, loopStart, loopEnd;  // end/loops relative to start
+    float gainL, gainR;            // region pan
+    float fa0, fb1, fb2, z1, z2;
+    float level;                   // steal score, refreshed every block
+    uint8_t stage, loop, channel, flags;
+};
+static_assert(sizeof(Voice) <= 128, "the hot voice record stays within two cache lines");
+
+enum VoiceFlags : uint8_t {
+    kFilter = 1u, kHeldSustain = 2u, kHeldSostenuto = 4u, kSostenutoCaptured = 8u,
+    kReleaseKillsLoop = 16u,      // SF2 sample mode 3: stop looping on release
+};
+
+struct VoiceCold {
+    uint32_t playIndex = 0u;
+    uint32_t keyPrev = UINT32_MAX, keyNext = UINT32_MAX;     // (channel, key) chain
+    uint32_t classPrev = UINT32_MAX, classNext = UINT32_MAX; // (channel, class) chain
+    uint16_t exclusiveClass = 0u, key = 0u;
+    float vibCents = 0.0f, vibStep = 0.0f, vibPhase = 0.0f;
+    uint32_t vibDelay = 0u;
+    uint32_t rotation = UINT32_MAX;  // index into the rotation states
+};
+
+// A voice that keeps sounding after its slot was taken: it renders from its
+// block-start state up to `endFrame`, then fades over 64 frames (or stops
+// there when `kill`).  Fades run on into the next blocks.
+struct Ghost {
+    Voice v;
+    uint32_t startFrame = 0u, releaseFrame = UINT32_MAX, endFrame = 0u;
+    uint32_t fadeLeft = 0u;        // frames of fade still to play after endFrame
+    uint32_t startOrdinal = 0u;
+    float vibCents = 0.0f, vibStep = 0.0f, vibPhase = 0.0f;
+    uint32_t vibDelay = 0u;
+    uint32_t rotation = UINT32_MAX;
+    bool kill = false, fastRelease = false;
+};
+
+inline constexpr uint32_t kGhostFadeFrames = 64u;
+inline constexpr uint32_t kVibratoWindow = 64u;
+inline constexpr uint32_t kNone = UINT32_MAX;
+
+}  // namespace svms::core

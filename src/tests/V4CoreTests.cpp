@@ -1,0 +1,371 @@
+﻿// Tests for the v4 core, on small SoundFonts built in memory.
+#include "core/Core.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <vector>
+
+using namespace svms;
+using namespace svms::core;
+
+static int g_failures = 0;
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            std::printf("  FAIL %s:%d %s\n", __FILE__, __LINE__, #cond);          \
+            ++g_failures;                                                        \
+        }                                                                        \
+    } while (0)
+
+// One preset, one region over every key: a constant (or sine) sample of
+// `frames` frames, looping over its middle half, no envelope to speak of.
+struct TestFont {
+    std::unique_ptr<SF2Data> data{new SF2Data()};
+    std::vector<int16_t> store;
+    CoreFonts fonts;
+
+    explicit TestFont(int16_t level = 16384, bool sine = false, int16_t vib = 0,
+                      uint32_t frames = 4000u) {
+        store.assign(frames + 8u, 0);
+        for (uint32_t i = 0u; i < frames; ++i)
+            store[i] = sine ? int16_t(level * std::sin(6.283185307 * i / 100.0)) : level;
+        SF2Data& d = *data;
+        d.presetCount = 1u;
+        d.presets[0].bank = 0u;
+        d.presets[0].preset = 0u;
+        d.sampleCount = 1u;
+        d.samples[0].sampleRate = 48000u;
+        d.samples[0].originalPitch = 60u;
+        d.samples[0].end = frames;
+        SFSampleRegion& r = d.regions[0];
+        r = SFSampleRegion{};
+        r.keyLo = 0u; r.keyHi = 127u; r.velLo = 0u; r.velHi = 127u;
+        r.rootKey = 60; r.loopMode = 1u; r.scaleTuning = 100;
+        r.attackVolEnv = r.decayVolEnv = r.holdVolEnv = r.delayVolEnv = -12000;
+        r.releaseVolEnv = -12000;
+        r.startOffset = 0; r.endOffset = int32_t(frames) - 1;
+        r.loopStartOffset = int32_t(frames / 4u); r.loopEndOffset = int32_t(3u * frames / 4u);
+        r.initialFilterFc = 13500;
+        r.vibLfoToPitch = vib;
+        r.delayVibLfo = -12000;
+        r.exclusiveClass = 0; r.offByClass = 0;
+        d.regionCount = 1u;
+        d.presetRegionStart[0] = 0u;
+        d.presetRegionCount[0] = 1u;
+        d.fallbackPresetIndex = 0u;
+        d.sampleData = store.data();
+        d.sampleDataFrames = frames;
+        d.loaded = true;
+        fonts.data[0] = data.get();
+        fonts.count = 1u;
+        fonts.samples = store.data();
+        fonts.frames = frames;
+    }
+};
+
+static RenderEvent Ev(RenderEventType t, uint8_t ch, uint8_t d1, uint8_t d2, uint32_t frame) {
+    RenderEvent e{};
+    e.type = t; e.channel = ch; e.data1 = d1; e.data2 = d2; e.frameOffset = frame; e.count = 1u;
+    return e;
+}
+static RenderEvent On(uint8_t key, uint32_t frame, uint8_t ch = 0, uint8_t vel = 100) {
+    return Ev(RenderEventType::NoteOn, ch, key, vel, frame);
+}
+static RenderEvent Off(uint8_t key, uint32_t frame, uint8_t ch = 0) {
+    return Ev(RenderEventType::NoteOff, ch, key, 0, frame);
+}
+static RenderEvent CC(uint8_t cc, uint8_t v, uint32_t frame, uint8_t ch = 0) {
+    return Ev(RenderEventType::ControlChange, ch, cc, v, frame);
+}
+
+static CoreConfig Config(uint32_t voices = 64u, RenderBackend b = RenderBackend::Scalar,
+                         uint32_t threads = 1u) {
+    CoreConfig c;
+    c.maxVoices = voices;
+    c.maxFrames = 4096u;
+    c.backend = b;
+    c.renderThreads = threads;
+    return c;
+}
+
+struct Out { std::vector<float> l, r; };
+
+// Renders `total` frames in blocks of `block`, events given in absolute frames.
+static Out Play(Core& core, std::vector<RenderEvent> ev, uint32_t total, uint32_t block) {
+    Out o;
+    o.l.resize(total);
+    o.r.resize(total);
+    size_t at = 0u;
+    for (uint32_t f = 0u; f < total; f += block) {
+        const uint32_t n = std::min(block, total - f);
+        std::vector<RenderEvent> part;
+        while (at < ev.size() && ev[at].frameOffset < f + n) {
+            RenderEvent e = ev[at++];
+            e.frameOffset -= f;
+            part.push_back(e);
+        }
+        core.Render(part.data(), uint32_t(part.size()), o.l.data() + f, o.r.data() + f, n);
+    }
+    return o;
+}
+
+static size_t g_diffAt = 0u;
+static float MaxDiff(const Out& a, const Out& b) {
+    float m = 0.0f;
+    for (size_t i = 0; i < a.l.size(); ++i) {
+        const float d = std::max(std::fabs(a.l[i] - b.l[i]), std::fabs(a.r[i] - b.r[i]));
+        if (d > m) { m = d; g_diffAt = i; }
+    }
+    return m;
+}
+
+static void OnsetAtExactFrame() {
+    TestFont font;
+    Core core;
+    CHECK(core.Init(Config(), font.fonts));
+    const Out o = Play(core, {On(60, 100)}, 256, 256);
+    for (int i = 0; i < 100; ++i) CHECK(o.l[i] == 0.0f);
+    CHECK(o.l[100] != 0.0f);
+    CHECK(o.l[200] > 0.01f);
+}
+
+static void ReleaseAtExactFrame() {
+    TestFont font;
+    Core core;
+    CHECK(core.Init(Config(), font.fonts));
+    const Out o = Play(core, {On(60, 0), Off(60, 300)}, 1024, 1024);
+    CHECK(std::fabs(o.l[299] - o.l[200]) < 1e-6f);
+    CHECK(o.l[302] < o.l[299]);
+    CHECK(o.l[1000] < o.l[299] * 0.1f);
+}
+
+static void SameFrameOrder() {
+    TestFont font;
+    Core a, b;
+    CHECK(a.Init(Config(), font.fonts));
+    CHECK(b.Init(Config(), font.fonts));
+    // On then off at the same frame: released at once.  Off then on: sounds.
+    const Out released = Play(a, {On(60, 10), Off(60, 10)}, 2048, 512);
+    const Out held = Play(b, {Off(60, 10), On(60, 10)}, 2048, 512);
+    CHECK(std::fabs(released.l[2000]) < 1e-4f);
+    CHECK(held.l[2000] > 0.01f);
+}
+
+static void SustainReleasesAllHeldGenerations() {
+    TestFont font;
+    Core core;
+    CHECK(core.Init(Config(), font.fonts));
+    Play(core, {CC(64, 127, 0), On(60, 10), On(60, 20), Off(60, 30), Off(60, 40)}, 512, 512);
+    CHECK(core.Stats().active == 2u);
+    const Out o = Play(core, {CC(64, 0, 100)}, 4096, 512);
+    CHECK(core.Stats().active == 0u);
+    CHECK(o.l[99] > 0.01f);
+}
+
+static void BarrierMidBlock() {
+    TestFont font;
+    Core core;
+    CHECK(core.Init(Config(), font.fonts));
+    std::vector<RenderEvent> ev{On(60, 0), Ev(RenderEventType::Reset, 0, 0, 0, 128)};
+    const Out o = Play(core, ev, 512, 512);
+    CHECK(o.l[127] > 0.01f);
+    for (int i = 128; i < 512; ++i) CHECK(o.l[i] == 0.0f);
+    CHECK(core.Stats().active == 0u);
+}
+
+static void GhostFadesOver64() {
+    TestFont font;
+    Core small, big;
+    CHECK(small.Init(Config(1u), font.fonts));
+    CHECK(big.Init(Config(2u), font.fonts));
+    const std::vector<RenderEvent> ev{On(60, 0), On(64, 600)};
+    const Out a = Play(small, ev, 1024, 512);
+    const Out b = Play(big, ev, 1024, 512);
+    // The stolen note keeps playing to the steal frame, then fades.
+    for (int i = 0; i < 600; ++i) CHECK(a.l[i] == b.l[i]);
+    const float full = b.l[632] - a.l[632];
+    CHECK(full > 0.0f);
+    CHECK(b.l[700] - a.l[700] > full);  // fade done: the whole old note is missing
+}
+
+static void KillHasNoFade() {
+    TestFont font;
+    Core core;
+    CHECK(core.Init(Config(), font.fonts));
+    const Out o = Play(core, {On(60, 0), On(64, 0), CC(120, 0, 300)}, 1024, 512);
+    CHECK(o.l[299] > 0.01f);
+    for (int i = 300; i < 1024; ++i) CHECK(o.l[i] == 0.0f);
+}
+
+static std::vector<RenderEvent> Song() {
+    std::vector<RenderEvent> ev;
+    for (uint32_t i = 0u; i < 40u; ++i) {
+        ev.push_back(On(uint8_t(40 + i % 30), i * 97u, uint8_t(i % 4u), uint8_t(40 + i)));
+        if (i % 3u == 0u) ev.push_back(Ev(RenderEventType::PitchBend, uint8_t(i % 4u), 0, uint8_t(64 + i % 20), i * 97u + 5u));
+        if (i > 5u) ev.push_back(Off(uint8_t(40 + (i - 5u) % 30), i * 97u + 50u, uint8_t((i - 5u) % 4u)));
+    }
+    std::stable_sort(ev.begin(), ev.end(),
+                     [](const RenderEvent& a, const RenderEvent& b) { return a.frameOffset < b.frameOffset; });
+    return ev;
+}
+
+static void BlockSizeInvariance() {
+    TestFont font(12000, true);
+    Out ref;
+    for (uint32_t block : {4096u, 64u, 100u}) {
+        Core core;
+        CHECK(core.Init(Config(), font.fonts));
+        const Out o = Play(core, Song(), 4096, block);
+        if (block == 4096u) ref = o;
+        else {
+            const float d = MaxDiff(ref, o);
+            if (d > 1e-6f) {
+                std::printf("  block %u: %g at frame %zu\n", block, d, g_diffAt);
+            }
+            CHECK(d <= 1e-6f);
+        }
+    }
+}
+
+static void BackendsAgree() {
+    TestFont font(12000, true);
+    Out ref;
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2}) {
+        Core core;
+        CHECK(core.Init(Config(64u, b), font.fonts));
+        const Out o = Play(core, Song(), 4096, 512);
+        if (b == RenderBackend::Scalar) ref = o; else CHECK(MaxDiff(ref, o) <= 2e-4f);
+    }
+}
+
+static void ThreadsAgree() {
+    TestFont font(4000, true);
+    std::vector<RenderEvent> ev;
+    for (uint32_t i = 0u; i < 2000u; ++i) ev.push_back(On(uint8_t(30 + i % 60), i % 300u, uint8_t(i % 8u), 90));
+    std::stable_sort(ev.begin(), ev.end(),
+                     [](const RenderEvent& a, const RenderEvent& b) { return a.frameOffset < b.frameOffset; });
+    Core one, four;
+    CHECK(one.Init(Config(2048u, RenderBackend::AVX2, 1u), font.fonts));
+    CHECK(four.Init(Config(2048u, RenderBackend::AVX2, 4u), font.fonts));
+    const Out a = Play(one, ev, 2048, 512);
+    const Out b = Play(four, ev, 2048, 512);
+    CHECK(one.Stats().active == 2000u);
+    CHECK(MaxDiff(a, b) <= 1e-5f * 2000.0f * 0.125f);
+}
+
+static void VibratoModulates() {
+    TestFont plain(12000, true, 0), vib(12000, true, 100);
+    Core a, b;
+    CHECK(a.Init(Config(), plain.fonts));
+    CHECK(b.Init(Config(), vib.fonts));
+    const std::vector<RenderEvent> ev{CC(1, 127, 0), On(60, 0)};
+    const Out x = Play(a, ev, 4096, 512);
+    const Out y = Play(b, ev, 4096, 512);
+    CHECK(MaxDiff(x, y) > 1e-3f);
+}
+
+static void RotationModesRun() {
+    TestFont font(12000, true);
+    double plainEnergy = 0.0;
+    for (uint32_t mode = 0u; mode <= 4u; ++mode) {
+        CoreConfig c = Config();
+        c.rotationMode = mode;
+        Core core;
+        CHECK(core.Init(c, font.fonts));
+        const Out o = Play(core, {On(60, 0)}, 8192, 512);
+        double e = 0.0;
+        for (size_t i = 4096; i < o.l.size(); ++i) { CHECK(std::isfinite(o.l[i])); e += double(o.l[i]) * o.l[i]; }
+        if (mode == 0u) plainEnergy = e;
+        else CHECK(std::fabs(e / plainEnergy - 1.0) < 0.1);   // rotation keeps the level
+    }
+}
+
+static void DecimationSkipsQuietest() {
+    TestFont font(4000);
+    CoreConfig c = Config(12000u, RenderBackend::AVX2, 4u);
+    c.decimation = true;
+    Core core;
+    CHECK(core.Init(c, font.fonts));
+    std::vector<RenderEvent> ev;
+    for (uint32_t i = 0u; i < 11000u; ++i)
+        ev.push_back(On(uint8_t(20 + i % 100), 0, uint8_t(i % 8u), uint8_t(1 + i % 127)));
+    Play(core, ev, 512, 512);
+    Play(core, {}, 512, 512);
+    CHECK(core.Stats().active == 11000u);
+    CHECK(core.Stats().mixed < core.Stats().active);
+}
+
+static void RenderCapBoundsNotes() {
+    TestFont font(4000);
+    CoreConfig c = Config(4096u, RenderBackend::AVX2, 1u);
+    c.renderCapPercent = 1u;
+    Core core;
+    CHECK(core.Init(c, font.fonts));
+    for (int block = 0; block < 30; ++block) {
+        std::vector<RenderEvent> ev;
+        for (uint32_t i = 0u; i < 5000u; ++i)
+            ev.push_back(On(uint8_t(20 + i % 100), i % 256u, uint8_t(i % 8u), uint8_t(1 + i % 127)));
+        std::stable_sort(ev.begin(), ev.end(),
+                         [](const RenderEvent& a, const RenderEvent& b) { return a.frameOffset < b.frameOffset; });
+        Play(core, ev, 256, 256);
+    }
+    CHECK(core.Stats().dropped > 0u);
+}
+
+static void FontSwapFadesAndDropsOldStore() {
+    TestFont first(16384), second(8192);
+    Core core;
+    CHECK(core.Init(Config(), first.fonts));
+    Play(core, {On(60, 0)}, 512, 512);
+    core.SetFonts(second.fonts);
+    const Out fade = Play(core, {}, 512, 512);
+    CHECK(fade.l[10] > 0.0f);         // still fading on the old samples
+    CHECK(fade.l[100] == 0.0f);       // done after 64 frames
+    CHECK(core.Stats().active == 0u && core.Stats().ghosts == 0u);
+    first.store.assign(first.store.size(), 32767);   // nothing reads it any more
+    const Out next = Play(core, {On(60, 0)}, 512, 512);
+    Core ref;
+    CHECK(ref.Init(Config(), second.fonts));
+    const Out want = Play(ref, {On(60, 0)}, 512, 512);
+    CHECK(MaxDiff(next, want) == 0.0f);
+}
+
+static void MergedNoteOnLaunchesEach() {
+    TestFont font;
+    Core core;
+    CHECK(core.Init(Config(), font.fonts));
+    RenderEvent e = On(60, 0);
+    e.count = 3u;
+    Play(core, {e}, 128, 128);
+    CHECK(core.Stats().active == 3u);
+}
+
+int main() {
+    struct { const char* name; void (*fn)(); } tests[] = {
+        {"OnsetAtExactFrame", OnsetAtExactFrame},
+        {"ReleaseAtExactFrame", ReleaseAtExactFrame},
+        {"SameFrameOrder", SameFrameOrder},
+        {"SustainReleasesAllHeldGenerations", SustainReleasesAllHeldGenerations},
+        {"BarrierMidBlock", BarrierMidBlock},
+        {"GhostFadesOver64", GhostFadesOver64},
+        {"KillHasNoFade", KillHasNoFade},
+        {"BlockSizeInvariance", BlockSizeInvariance},
+        {"BackendsAgree", BackendsAgree},
+        {"ThreadsAgree", ThreadsAgree},
+        {"VibratoModulates", VibratoModulates},
+        {"RotationModesRun", RotationModesRun},
+        {"DecimationSkipsQuietest", DecimationSkipsQuietest},
+        {"RenderCapBoundsNotes", RenderCapBoundsNotes},
+        {"FontSwapFadesAndDropsOldStore", FontSwapFadesAndDropsOldStore},
+        {"MergedNoteOnLaunchesEach", MergedNoteOnLaunchesEach},
+    };
+    for (auto& t : tests) {
+        const int before = g_failures;
+        t.fn();
+        std::printf("%s %s\n", g_failures == before ? "ok  " : "FAIL", t.name);
+    }
+    std::printf("%d failure(s)\n", g_failures);
+    return g_failures ? 1 : 0;
+}

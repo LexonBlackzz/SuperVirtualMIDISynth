@@ -1,0 +1,114 @@
+#include "core/Launch.h"
+
+#include "render/Envelope.h"
+#include "render/VoiceFilter.h"
+#include "synth/PresetResolve.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace svms::core {
+
+bool ResolvePreset(const CoreFonts& fonts, const ChannelCache& channels,
+                   uint8_t channel, uint8_t* font, uint32_t* preset) {
+    if (fonts.count == 0u || channel >= kChannelCount) return false;
+    return ResolveStackPreset(fonts.data, fonts.count, fonts.routes, fonts.routeCount,
+                              fonts.channelFont[channel], channels.GetBankMSB(channel),
+                              channels.GetProgram(channel), channels.IsPercussion(channel),
+                              font, preset);
+}
+
+void BuildVelocityTable(const ChannelCache& channels,
+                        const RuntimeConfigSnapshot& live, float out[128]) {
+    for (uint32_t v = 0u; v < 128u; ++v) {
+        const float mapped = channels.ComputeVelocity(uint8_t(v), live);
+        if (mapped <= 0.0f) { out[v] = 0.0f; continue; }
+        const uint32_t idx = (std::max)(1u, (std::min)(127u, uint32_t(mapped * 127.0f + 0.5f)));
+        out[v] = float(idx) * float(idx) / (127.0f * 127.0f);
+    }
+}
+
+static uint32_t Frames(float seconds, float rate) {
+    return seconds > 0.0f ? uint32_t(seconds * rate) : 0u;
+}
+
+uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
+                         const ChannelCache& channels, const SoundCtl& ctl,
+                         uint32_t sampleRate, float velocityGain, uint8_t key,
+                         uint8_t velocity, VoiceInit* out, uint32_t maxOut) {
+    if (font >= fonts.count || !fonts.data[font] || velocityGain <= 0.0f) return 0u;
+    const SF2Data* data = fonts.data[font];
+    const SFSampleRegion* regions[kMaxLayers];
+    const uint32_t cap = (std::min)(maxOut, kMaxLayers);
+    uint32_t count = preset < data->presetCount
+        ? sf2_find_regions(data, preset, key, velocity, regions, cap) : 0u;
+    // A preset that does not cover this key plays the font's widest preset.
+    if ((count == 0u || count > cap) && data->fallbackPresetIndex < data->presetCount &&
+        data->fallbackPresetIndex != preset)
+        count = sf2_find_regions(data, data->fallbackPresetIndex, key, velocity, regions, cap);
+    if (count == 0u || count > cap) return 0u;
+
+    const float rate = float(sampleRate ? sampleRate : 44100u);
+    const uint32_t base = fonts.sampleBase[font];
+    for (uint32_t i = 0u; i < count; ++i) {
+        const SFSampleRegion& r = *regions[i];
+        if (!sf2_validate_region(data, &r)) return 0u;
+        const SF2Sample& sample = data->samples[r.sampleIndex];
+        VoiceInit& v = out[i];
+        v = VoiceInit{};
+        v.start = base + uint32_t(r.startOffset);
+        v.end = base + uint32_t(r.endOffset);
+        v.loopStart = base + uint32_t(r.loopStartOffset);
+        v.loopEnd = base + uint32_t(r.loopEndOffset);
+        v.loopMode = r.loopMode;
+        v.exclusiveClass = r.exclusiveClass > 0 ? uint16_t(r.exclusiveClass) : 0u;
+        v.offByClass = r.offByClass < 0 ? UINT16_MAX : uint16_t(r.offByClass > 0 ? r.offByClass : 0);
+
+        const int root = r.rootKey >= 0 ? r.rootKey : sample.originalPitch;
+        v.bendScale = float(r.scaleTuning ? r.scaleTuning : 100) / 100.0f;
+        const float semitones = (float(key) + float(r.coarseTune) + float(r.fineTune) / 100.0f -
+                                 float(root)) * v.bendScale;
+        v.baseStep = float(sample.sampleRate ? sample.sampleRate : 44100u) / rate *
+                     std::pow(2.0f, semitones / 12.0f);
+        if (!std::isfinite(v.baseStep) || v.baseStep <= 0.0f) v.baseStep = 1.0f;
+
+        const float attenuation = (r.initialAttenuation > 0 || (data->isSfz && r.initialAttenuation != 0))
+            ? InitialAttenuationToGain(float(r.initialAttenuation)) : 1.0f;
+        v.initialGain = velocityGain * attenuation;
+        v.sustain = (std::min)(1.0f, SustainAttenuationToGain((std::max)(0.0f, float(r.sustainVolEnv))));
+        v.delay = Frames(TimecentsToSeconds(r.delayVolEnv), rate);
+        v.hold = Frames(TimecentsToSeconds(r.holdVolEnv), rate);
+        float attack = TimecentsToSeconds(r.attackVolEnv);
+        if (ctl.attack != 0)
+            attack = (std::max)(0.001f, attack) * std::pow(2.0f, float(ctl.attack) / 1200.0f);
+        v.attack = attack > 0.0001f ? uint32_t(attack * rate) : 0u;
+        v.attackStep = v.attack ? v.initialGain / float(v.attack) : 0.0f;
+        const float decay = TimecentsToSeconds(r.decayVolEnv);
+        v.decay = decay > 0.0001f ? uint32_t(decay * rate) : 0u;
+        if (v.decay) {
+            const float slope = -9.226f / float(v.decay);
+            v.decaySlope = std::exp(slope);
+            if (v.sustain > 0.0f && v.sustain < 1.0f) v.decay = uint32_t(std::log(v.sustain) / slope);
+        }
+        float release = TimecentsToSeconds(r.releaseVolEnv);
+        if (ctl.release != 0) release *= std::pow(2.0f, float(ctl.release) / 1200.0f);
+        v.releaseDecay = MakeReleaseDecay(release, sampleRate);
+        v.release = MakeReleaseSamples(release, sampleRate);
+
+        channels.ComputeSoundFontPan(r.pan, v.gainL, v.gainR);
+        v.vibCents = float(r.vibLfoToPitch);
+        v.vibStep = std::pow(2.0f, float(r.freqVibLfo) / 1200.0f) / rate;
+        v.vibDelay = Frames(TimecentsToSeconds(r.delayVibLfo), rate);
+
+        const bool lowPass = r.filterType == uint8_t(FilterType::LowPass2Pole);
+        const PreparedVoiceFilter f = (ctl.cutoff != 0 || ctl.resonance != 0)
+            ? PrepareVoiceLowPass(uint8_t(FilterType::LowPass2Pole),
+                                  int16_t((lowPass ? r.initialFilterFc : 13500) + ctl.cutoff),
+                                  int16_t((lowPass ? r.initialFilterQ : 0) + ctl.resonance), sampleRate)
+            : PrepareVoiceLowPass(r.filterType, r.initialFilterFc, r.initialFilterQ, sampleRate);
+        v.fa0 = f.a0; v.fb1 = f.b1; v.fb2 = f.b2; v.filter = f.enabled != 0u;
+    }
+    return count;
+}
+
+}  // namespace svms::core

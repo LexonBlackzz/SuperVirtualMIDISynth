@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-15 feat(v4): a new synthesis core beside the old one. One voice record, one render path, one kernel source built for scalar, SSE2 and AVX2, its own small thread pool; about 1,600 lines. Same launch math, envelopes, pedals, exclusive classes, ghosts, vibrato, rotation, decimation and render cap; exact event frames. Not wired into the driver yet (`svms_v4_core` tests only).
+
 ## 0.13.0 (2026-12-15)
 
 - 2026-12-15 fix(v3): the configurator's Output page builds on Linux again.

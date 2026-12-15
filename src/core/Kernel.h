@@ -1,0 +1,48 @@
+// The v4 voice kernel interface.  Kernel.inl holds the one body; the three
+// Kernel*.cpp files compile it for scalar, SSE2 and AVX2 inside their own
+// namespaces, so no inline function compiled for one instruction set can be
+// picked by the linker for another.
+#pragma once
+
+#include "core/Voice.h"
+#include "synth/Types.h"
+
+#include <cstdint>
+
+namespace svms::core {
+
+struct RunArgs {
+    const int16_t* samples = nullptr;
+    const int16_t* hilbert = nullptr;   // non-null only for rotating voices
+    VoiceRotationState* rot = nullptr;
+    float* outL = nullptr;
+    float* outR = nullptr;
+    float mixL = 0.0f, mixR = 0.0f;     // pan × channel mix
+    float floor = 0.0f;                 // retire threshold
+    float fade = 1.0f, fadeStep = 0.0f; // ghost fade-out ramp
+    bool mute = false;                  // decimated: advance, mix nothing
+};
+
+// Renders up to `frames` frames of `v` into args.out*[0..) and returns the
+// frames consumed.  A voice that finished is left in stage kDone (its last
+// audible frame is counted).
+using RunFn = uint32_t (*)(Voice& v, const RunArgs& args, uint32_t frames);
+
+RunFn ScalarRun();
+RunFn Sse2Run();
+RunFn Avx2Run();
+
+// Moves `v` into its first stage with a non-zero length, from `from` on
+// (kAttack or later; a delay is set up by the launch).  Static: each kernel
+// build keeps its own copy.
+static inline void EnterStage(Voice& v, uint8_t from) {
+    if (from <= kAttack && v.attack) { v.stage = kAttack; v.left = v.attack; return; }
+    if (from <= kHold && v.hold) { v.stage = kHold; v.left = v.hold; v.gain = v.target; return; }
+    if (from <= kDecay && v.decay) { v.stage = kDecay; v.left = v.decay; v.gain = v.target; return; }
+    v.stage = kSustain;
+    // Without a decay segment the voice holds its attack peak.
+    if (from <= kDecay) v.gain = v.target;
+    v.left = 0u;
+}
+
+}  // namespace svms::core

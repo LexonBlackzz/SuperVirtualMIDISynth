@@ -1,0 +1,86 @@
+// The v4 synthesis core: channel state, note launch, voices, stealing and
+// rendering behind one call per block.  The host keeps everything around it:
+// ingress, scheduling, audio output and the post chain (limiters, reverb,
+// stage).  Events arrive in the same block arrays RenderScalar::RenderBlock
+// takes, each applied at its exact frame in array order.
+#pragma once
+
+#include "render/RenderEvent.h"
+#include "synth/Config.h"
+#include "synth/SoundFont.h"
+#include "synth/Types.h"
+
+#include <cstdint>
+#include <memory>
+
+namespace svms::core {
+
+// One SoundFont stack in priority order.  Sample indices are absolute in
+// `samples` (each font's regions start at sampleBase[i]); the store and the
+// optional Hilbert companion carry 8 zero frames of padding past `frames`.
+struct CoreFonts {
+    const SF2Data* data[kMaxSoundFontStackEntries]{};
+    uint32_t sampleBase[kMaxSoundFontStackEntries]{};
+    uint32_t count = 0u;
+    const int16_t* samples = nullptr;
+    const int16_t* hilbert = nullptr;
+    uint32_t frames = 0u;
+    const SoundFontRoute* routes = nullptr;
+    uint32_t routeCount = 0u;
+    int8_t channelFont[kChannelCount]{-1, -1, -1, -1, -1, -1, -1, -1,
+                                      -1, -1, -1, -1, -1, -1, -1, -1};
+};
+
+struct CoreConfig {
+    uint32_t maxVoices = 1000u;
+    uint32_t maxFrames = 4096u;
+    uint32_t sampleRate = 48000u;
+    uint32_t renderThreads = 1u;               // 0 = hardware concurrency
+    RenderBackend backend = RenderBackend::Auto;
+    uint32_t rotationMode = 0u;                // phase_rotation.mode, 0..4
+    bool decimation = false;                   // quality.decimation
+    uint32_t renderCapPercent = 0u;            // voices.render_cap_percent
+    bool dropZeroLifeVictims = false;          // voices.drop_zero_life_victims
+    RuntimeConfigSnapshot live{1.0f, 1.0f, 0.0f, 0u, false, false, false,
+                               false, true, true, InterpolationMode::Linear,
+                               FilterType::LowPass2Pole, PanLaw::ConstantPower,
+                               false, true};
+};
+
+struct CoreStats {
+    uint32_t active = 0u, ghosts = 0u, mixed = 0u;
+    uint64_t launches = 0u, steals = 0u, dropped = 0u, resets = 0u;
+};
+
+// A note-on the host still wants (termination fences); null = all.
+using NoteOnAdmit = bool (*)(const RenderEvent& event, void* user);
+
+class Core {
+public:
+    Core();
+    ~Core();
+    Core(const Core&) = delete;
+    Core& operator=(const Core&) = delete;
+
+    bool Init(const CoreConfig& config, const CoreFonts& fonts);
+    void SetAdmit(NoteOnAdmit admit, void* user);
+    void ApplyLive(const RuntimeConfigSnapshot& live);  // next block
+    void SetRenderCap(uint32_t percent);                 // next block
+    void SetDecimation(bool on);                         // next block
+    void SetFonts(const CoreFonts& fonts);               // next block, voices fade
+    void Resize(uint32_t maxVoices);                     // next block, voices fade
+    // Renders `frames` (≤ maxFrames) frames.  Output is overwritten.  With
+    // bus planes every voice mixes into its MIDI channel's plane instead
+    // (planes are overwritten too) and L/R are left zero.
+    void Render(const RenderEvent* events, uint32_t count, float* left,
+                float* right, uint32_t frames, float* const* busLeft = nullptr,
+                float* const* busRight = nullptr);
+    CoreStats Stats() const;
+    const char* BackendName() const;
+
+    struct Impl;
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace svms::core
