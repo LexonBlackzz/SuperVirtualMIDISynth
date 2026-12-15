@@ -1256,7 +1256,7 @@ EngineConfig EngineConfig::Default() {
     cfg.panLaw = PanLaw::ConstantPower;
     cfg.masterVolume = 1.0f;
     cfg.limiterEnabled = true;
-    cfg.limiterAlgorithm = LimiterAlgorithm::Classic;
+    cfg.limiterAlgorithm = LimiterAlgorithm::Adaptive;
     cfg.limiterThreshold = 0.95f;
     cfg.gmVolumeCurve = true;
     cfg.limiterLookaheadMs = 3.0f;

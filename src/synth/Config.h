@@ -342,7 +342,7 @@ struct NonAtomicLiveConfigMailbox {
     float reverbHighCutHz = 16000.0f;
     uint32_t phaseRotationMode = 0u;
     bool  limiterEnabled = true;
-    uint32_t limiterAlgorithm = static_cast<uint32_t>(LimiterAlgorithm::Classic);
+    uint32_t limiterAlgorithm = static_cast<uint32_t>(LimiterAlgorithm::Adaptive);
     float limiterThreshold = 0.95f;
     float limiterAttackCoeff = 0.25f;
     float limiterReleaseCoeff = 0.001f;
@@ -377,7 +377,7 @@ struct LiveConfigMailbox {
 
     // Limiter
     std::atomic<bool>     limiterEnabled{true};
-    std::atomic<uint32_t> limiterAlgorithm{static_cast<uint32_t>(LimiterAlgorithm::Classic)};
+    std::atomic<uint32_t> limiterAlgorithm{static_cast<uint32_t>(LimiterAlgorithm::Adaptive)};
     std::atomic<float>    limiterThreshold{0.95f};
     std::atomic<float>    limiterAttackCoeff{0.25f};
     std::atomic<float>    limiterReleaseCoeff{0.001f};

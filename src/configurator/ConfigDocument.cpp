@@ -142,7 +142,7 @@ ConfigValues ConfigDocument::Defaults() {
     d.velocityFloor = 0.0f;
     d.velocityIgnoreBelow = 0;
     d.limiterEnabled = true;
-    d.limiterAlgorithm = 0u;
+    d.limiterAlgorithm = 1u;
     d.limiterThreshold = 0.95f;
     d.limiterLookaheadMs = 3.0f;
     d.limiterAttackMs = 0.5f;

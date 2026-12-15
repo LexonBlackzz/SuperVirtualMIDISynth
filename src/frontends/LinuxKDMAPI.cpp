@@ -147,7 +147,7 @@ bool LoadOptions(RuntimeOptions& options, std::string& error) {
     options.synth.maxBlockFrames = options.bufferFrames;
     options.synth.masterVolume = 1.0f;
     options.synth.limiterEnabled = true;
-    options.synth.limiterAlgorithm = svms::LimiterAlgorithm::Classic;
+    options.synth.limiterAlgorithm = svms::LimiterAlgorithm::Adaptive;
     options.synth.limiterThreshold = 0.95f;
     options.synth.limiterLookaheadMs = 3.0f;
     options.synth.limiterAttackMs = 0.5f;
@@ -537,7 +537,7 @@ private:
     // audio thread applies them at the next block boundary.
     struct LiveParams {
         std::atomic<float> master{1.0f};
-        std::atomic<uint32_t> limiterEnabled{1u}, limiterAlgorithm{0u};
+        std::atomic<uint32_t> limiterEnabled{1u}, limiterAlgorithm{1u};
         std::atomic<float> limiterThreshold{0.95f}, limiterLookahead{3.0f},
             limiterAttack{0.5f}, limiterRelease{100.0f};
     };

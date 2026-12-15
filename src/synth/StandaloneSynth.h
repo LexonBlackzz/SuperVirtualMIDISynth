@@ -75,7 +75,7 @@ struct StandaloneSynthConfig {
     uint32_t releaseBusMb = 512;   // kernel memory budget
     float masterVolume = 1.0f;
     bool limiterEnabled = true;
-    LimiterAlgorithm limiterAlgorithm = LimiterAlgorithm::Classic;
+    LimiterAlgorithm limiterAlgorithm = LimiterAlgorithm::Adaptive;
     float limiterThreshold = 0.95f;
     float limiterLookaheadMs = 3.0f;
     float limiterAttackMs = 0.5f;

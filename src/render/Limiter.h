@@ -221,7 +221,7 @@ struct LimiterRouterState {
     static constexpr uint32_t kMaxDelayFrames = limiter::Classic::kMaxDelay;
 
     bool enabled = true;
-    uint32_t algorithmTarget = static_cast<uint32_t>(LimiterAlgorithm::Classic);
+    uint32_t algorithmTarget = static_cast<uint32_t>(LimiterAlgorithm::Adaptive);
     float thresholdTarget = 0.95f;
     uint32_t delayFramesTarget = 128u;
     float attackCoeff = 0.25f;
