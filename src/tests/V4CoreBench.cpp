@@ -1,6 +1,7 @@
 // Cost of the v4 core per voice-sample on synthetic voices:
-//   svms_v4_core_bench [voices] [frames] [threads] [loopFrames] [filter 0|1] [release 0|1] [backend 0|1|2]
-// SVMS_V4_GPU=1 renders on the GPU stage (Vulkan device 0).
+//   svms_v4_core_bench [voices] [frames] [threads] [loopFrames] [filter 0|1|2] [release 0|1] [backend 0|1|2]
+// SVMS_V4_GPU=1 renders on the GPU stage (Vulkan device 0); SVMS_V4_PERF=1 runs
+// Performance mode.
 #include "core/Core.h"
 
 #include <chrono>
@@ -33,7 +34,9 @@ int main(int argc, char** argv) {
     r.delayVibLfo = -12000;
     r.startOffset = 0; r.endOffset = int32_t(total) - 1;
     r.loopStartOffset = 1000; r.loopEndOffset = int32_t(1000u + loop);
-    r.initialFilterFc = filter ? 8000 : 13500;
+    // filter: 0 = none, 1 = low-pass at 8000 cents (~840 Hz), 2 = open (13500 cents).
+    r.filterType = uint8_t(filter ? FilterType::LowPass2Pole : FilterType::None);
+    r.initialFilterFc = filter == 1u ? 8000 : 13500;
     d->regionCount = 1u;
     d->presetRegionCount[0] = 1u;
     d->sampleData = store.data();
@@ -49,6 +52,8 @@ int main(int argc, char** argv) {
     c.renderThreads = threads;
     c.backend = RenderBackend(backend);
     if (const char* g = std::getenv("SVMS_V4_GPU")) c.gpu = g[0] == '1';
+    if (const char* p = std::getenv("SVMS_V4_PERF")) c.performance = p[0] == '1';
+    if (const char* h = std::getenv("SVMS_V4_HALF")) c.halfRateTails = h[0] == '1';
     Core core;
     if (!core.Init(c, fonts)) return 1;
     std::vector<float> L(frames), R(frames);

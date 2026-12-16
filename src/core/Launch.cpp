@@ -101,12 +101,13 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
         v.vibDelay = Frames(TimecentsToSeconds(r.delayVibLfo), rate);
 
         const bool lowPass = r.filterType == uint8_t(FilterType::LowPass2Pole);
-        const PreparedVoiceFilter f = (ctl.cutoff != 0 || ctl.resonance != 0)
-            ? PrepareVoiceLowPass(uint8_t(FilterType::LowPass2Pole),
-                                  int16_t((lowPass ? r.initialFilterFc : 13500) + ctl.cutoff),
-                                  int16_t((lowPass ? r.initialFilterQ : 0) + ctl.resonance), sampleRate)
-            : PrepareVoiceLowPass(r.filterType, r.initialFilterFc, r.initialFilterQ, sampleRate);
+        const bool edited = ctl.cutoff != 0 || ctl.resonance != 0;
+        const int fc = edited ? (lowPass ? r.initialFilterFc : 13500) + ctl.cutoff : r.initialFilterFc;
+        const int q = edited ? (lowPass ? r.initialFilterQ : 0) + ctl.resonance : r.initialFilterQ;
+        const PreparedVoiceFilter f = PrepareVoiceLowPass(
+            edited ? uint8_t(FilterType::LowPass2Pole) : r.filterType, int16_t(fc), int16_t(q), sampleRate);
         v.fa0 = f.a0; v.fb1 = f.b1; v.fb2 = f.b2; v.filter = f.enabled != 0u;
+        v.openFilter = int16_t(fc) >= kOpenFilterCents && int16_t(q) <= kOpenFilterQ;
     }
     return count;
 }

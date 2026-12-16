@@ -502,6 +502,29 @@ static void HalfRateTailsStayClose() {
     }
 }
 
+// Open filters (performance mode): a low-pass at 13500 cents is dropped, so
+// the voice renders exactly as one without a filter; a closed one stays, and
+// quality mode keeps both.
+static void OpenFiltersSkipInPerformance() {
+    const std::vector<RenderEvent> ev = {On(60u, 0u), On(67u, 300u), Off(60u, 2000u), Off(67u, 2500u)};
+    auto run = [&](uint8_t type, int16_t fc, bool performance) {
+        TestFont font(16384, true);
+        font.data->regions[0].filterType = type;
+        font.data->regions[0].initialFilterFc = fc;
+        CoreConfig c = Config(16u);
+        c.performance = performance;
+        Core core;
+        CHECK(core.Init(c, font.fonts));
+        return Play(core, ev, 8192u, 512u);
+    };
+    const uint8_t lp = uint8_t(FilterType::LowPass2Pole), none = uint8_t(FilterType::None);
+    const Out bare = run(none, 13500, false);
+    const Out openQ = run(lp, 13500, false), openP = run(lp, 13500, true);
+    CHECK(MaxDiff(openP, bare) == 0.0f);
+    CHECK(MaxDiff(openQ, bare) > 0.0f);
+    CHECK(MaxDiff(run(lp, 8000, true), run(lp, 8000, false)) == 0.0f);
+}
+
 // Short loops are copied out end to end; the output must not change beyond
 // rounding, across pitches, a bend and a stolen voice's ghost.
 static void UnrolledLoopsAreExact() {
@@ -868,6 +891,7 @@ int main() {
         {"CountsVoiceStates", CountsVoiceStates},
         {"RepeatedControllersAreFree", RepeatedControllersAreFree},
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},
+        {"OpenFiltersSkipInPerformance", OpenFiltersSkipInPerformance},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
     };
     for (auto& t : tests) {
