@@ -129,6 +129,32 @@ void TestTelemetryLayout() {
     CHECK_EQ(t.rawIngressCount, 0u, "default raw ingress count must be 0");
 }
 
+void TestOutputScope() {
+    CHECK_EQ(svms::RuntimeLinkScopeOffsetV3(), 1408u, "scope must follow the V3 mapping");
+    CHECK_EQ(svms::RuntimeLinkScopeOffsetV3() % 64, 0u, "scope must be cache-line aligned");
+    CHECK_EQ(svms::RuntimeLinkMappingSizeV3(), 1408u, "the V3 mapping size must not move");
+
+    // 1000 frames of a ramp: every 4 frames average into one scope frame.
+    static svms::OutputScopeRing ring;
+    float block[2000];
+    for (int i = 0; i < 1000; ++i) {
+        block[2 * i] = static_cast<float>(i);
+        block[2 * i + 1] = -static_cast<float>(i);
+    }
+    ring.Push(block, 1000u, 48000u);
+    svms::RuntimeLinkScopeV1 s{};
+    ring.Snapshot(s);
+    CHECK_EQ(s.frames, 250u, "1000 frames decimate to 250");
+    CHECK_EQ(s.position, 250u, "position counts decimated frames");
+    CHECK_EQ(s.sampleRate, 48000u, "scope carries the output rate");
+    CHECK(s.left[0] == 1.5f && s.right[0] == -1.5f, "first frame is the mean of 0..3");
+    CHECK(s.left[249] == 997.5f, "newest frame is last");
+    ring.Push(block, 1000u, 48000u);   // wraps past one window
+    ring.Snapshot(s);
+    CHECK_EQ(s.frames, 256u, "a full window is 256 frames");
+    CHECK(s.left[255] == 997.5f, "window ends on the newest frame");
+}
+
 void TestCommandLayout() {
     CHECK_EQ(sizeof(svms::RuntimeLinkCommandV2) % 64, 0u,
              "RuntimeLinkCommandV2 must be a cache-line multiple");
@@ -386,6 +412,7 @@ int main() {
     TestPODLayout();
     TestLiveDefaults();
     TestTelemetryLayout();
+    TestOutputScope();
     TestCommandLayout();
     TestMappingOffsets();
     TestHeaderCrc();

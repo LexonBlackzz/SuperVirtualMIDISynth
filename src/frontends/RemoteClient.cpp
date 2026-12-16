@@ -155,6 +155,32 @@ SVMS_Result SVMS_CALL RemoteGetTelemetryV3(SVMS_Session session,
     return SVMS_RESULT_OK;
 }
 
+#ifndef SVMS_REMOTE_SCHEMA
+SVMS_Result SVMS_CALL RemoteGetOutputScope(SVMS_Session session,
+                                           SVMS_OutputScope* out) {
+    const std::shared_ptr<Remote> remote = FindRemote(session);
+    if (!remote) return SVMS_RESULT_NOT_INITIALIZED;
+    if (!out || out->struct_size < sizeof(SVMS_OutputScope) ||
+        out->struct_version != SVMS_STRUCT_VERSION_1)
+        return SVMS_RESULT_INVALID_ARGUMENT;
+    svms::RuntimeLinkScopeV1 s{};
+    {
+        std::lock_guard<std::mutex> lock(remote->mutex);
+        // UNSUPPORTED: the host predates the scope section (or it is mid-write).
+        if (!remote->client.ReadScope(s)) return SVMS_RESULT_UNSUPPORTED;
+    }
+    static_assert(SVMS_OUTPUT_SCOPE_FRAMES == svms::kRLScopeFrames,
+                  "scope window sizes must match");
+    out->sample_rate = s.sampleRate;
+    out->decimation = s.decimation;
+    out->frame_count = s.frames;
+    out->position = s.position;
+    std::memcpy(out->left, s.left, sizeof(out->left));
+    std::memcpy(out->right, s.right, sizeof(out->right));
+    return SVMS_RESULT_OK;
+}
+#endif
+
 SVMS_Result SVMS_CALL RemoteGetLiveParams(SVMS_Session session,
                                           SVMS_LiveParams* out) {
     const std::shared_ptr<Remote> remote = FindRemote(session);
@@ -364,6 +390,10 @@ SVMS_PUBLIC SVMS_Result SVMS_CALL SVMS_Remote_Attach(
     table.get_telemetry_v3 = RemoteGetTelemetryV3;
     table.get_live_params = RemoteGetLiveParams;
     table.set_live_params = RemoteSetLiveParams;
+#ifndef SVMS_REMOTE_SCHEMA
+    table.capabilities |= SVMS_CAP_OUTPUT_SCOPE;
+    table.get_output_scope = RemoteGetOutputScope;
+#endif
 #ifdef SVMS_REMOTE_SCHEMA
     table.capabilities |= SVMS_CAP_SCHEMA;
     table.get_schema_json = RemoteGetSchemaJson;

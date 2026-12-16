@@ -591,6 +591,91 @@ inline constexpr uint32_t RuntimeLinkMappingSizeV3() {
     return sizeof(RuntimeLinkSharedMemoryV3);
 }
 
+// ─── Output scope (appended section) ────────────────────────────────────────
+//
+// A short window of the final stereo output for the configurator's logo and
+// scopes. It lives after the V3 structs in the same mapping; the discovery
+// header advertises it in reserved[0] (offset) and reserved[1] (size), words
+// an older driver leaves zero and an older configurator never reads. It is
+// written and read under the same telemetrySequence guard as the telemetry.
+// Each frame is the mean of kRLScopeDecimation consecutive output frames.
+
+inline constexpr uint32_t kRLScopeFrames = 256u;
+inline constexpr uint32_t kRLScopeDecimation = 4u;
+
+struct alignas(64) RuntimeLinkScopeV1 {
+    uint32_t frames     = 0;                    // valid frames, newest last
+    uint32_t decimation = kRLScopeDecimation;
+    uint32_t sampleRate = 0;                    // of the undecimated output
+    uint32_t position   = 0;                    // decimated frames written so far
+    float    left[kRLScopeFrames]  = {};
+    float    right[kRLScopeFrames] = {};
+};
+
+static_assert(std::is_trivially_copyable<RuntimeLinkScopeV1>::value,
+              "RuntimeLinkScopeV1 must be trivially copyable");
+
+inline constexpr uint32_t RuntimeLinkScopeOffsetV3() {
+    return (sizeof(RuntimeLinkSharedMemoryV3) + 63u) & ~63u;
+}
+inline constexpr uint32_t RuntimeLinkMappingSizeWithScopeV3() {
+    return RuntimeLinkScopeOffsetV3() + sizeof(RuntimeLinkScopeV1);
+}
+
+// Audio thread -> control thread hand-off: Push() only averages and stores
+// into a ring; Snapshot() copies the newest window out on the control thread.
+class OutputScopeRing {
+public:
+    static constexpr uint32_t kRing = 1024u;  // power of two
+
+    // Audio thread. `interleaved` is stereo.
+    void Push(const float* interleaved, uint32_t frames, uint32_t sampleRate) {
+        rate_.store(sampleRate, std::memory_order_relaxed);
+        uint32_t w = write_.load(std::memory_order_relaxed);
+        for (uint32_t i = 0u; i < frames; ++i) {
+            accL_ += interleaved[2u * i];
+            accR_ += interleaved[2u * i + 1u];
+            if (++count_ == kRLScopeDecimation) {
+                const float k = 1.0f / static_cast<float>(kRLScopeDecimation);
+                left_[w & (kRing - 1u)].store(accL_ * k, std::memory_order_relaxed);
+                right_[w & (kRing - 1u)].store(accR_ * k, std::memory_order_relaxed);
+                ++w;
+                accL_ = accR_ = 0.0f;
+                count_ = 0u;
+            }
+        }
+        write_.store(w, std::memory_order_release);
+    }
+
+    // Control thread.
+    void Snapshot(RuntimeLinkScopeV1& out) const {
+        const uint32_t w = write_.load(std::memory_order_acquire);
+        const uint32_t n = w < kRLScopeFrames ? w : kRLScopeFrames;
+        out.decimation = kRLScopeDecimation;
+        out.sampleRate = rate_.load(std::memory_order_relaxed);
+        out.position = w;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint32_t at = (w - n + i) & (kRing - 1u);
+            out.left[i] = left_[at].load(std::memory_order_relaxed);
+            out.right[i] = right_[at].load(std::memory_order_relaxed);
+        }
+        // The writer would need 768 more frames (~64 ms) to lap what was just
+        // copied; a lapped window is reported empty rather than torn.
+        const bool lapped = write_.load(std::memory_order_acquire) - w > kRing - n;
+        out.frames = lapped ? 0u : n;
+    }
+
+private:
+    std::atomic<uint32_t> write_{0u};
+    std::atomic<uint32_t> rate_{0u};
+    std::atomic<float> left_[kRing]{};
+    std::atomic<float> right_[kRing]{};
+    float accL_ = 0.0f, accR_ = 0.0f;  // audio thread only
+    uint32_t count_ = 0u;
+};
+
+inline OutputScopeRing g_outputScopeRing;
+
 inline uint32_t RLV3_HeaderCrc(const RuntimeDiscoveryHeaderV3& h) {
     // The stable prefix ends immediately before headerCrc. Heartbeats and
     // command/telemetry sequence words intentionally do not affect identity.

@@ -35,6 +35,8 @@ struct ThemeSettings {
     // Settings > Look. The load meter fire (session 4) and the welcome tour read these.
     bool fire = true;
     bool tourAtStart = true;
+    // What the logo in the top bar shows (click to cycle): 0 bars, 1 oscilloscope, 2 vectorscope.
+    int logoView = 0;
     // The last colour picked with the Custom swatch, kept while a preset is active.
     bool hasCustomAccent = false;
     ImVec4 customAccent = ImVec4(1.0f, 0.698f, 0.243f, 1.0f);

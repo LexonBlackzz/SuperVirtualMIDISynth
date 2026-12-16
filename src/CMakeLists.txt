@@ -549,6 +549,7 @@ if(NOT WIN32)
                 configurator/Theme.cpp
                 configurator/Widgets.cpp
                 configurator/Anim.cpp
+                configurator/LogoScope.cpp
                 configurator/ModernWidgets.cpp
                 configurator/SettingsRegistry.cpp
                 configurator/EasterEggs.cpp
@@ -1233,6 +1234,7 @@ if(NOT SVMS_XP_COMPAT)
         configurator/Theme.cpp
         configurator/Widgets.cpp
         configurator/Anim.cpp
+        configurator/LogoScope.cpp
         configurator/ModernWidgets.cpp
         configurator/SettingsRegistry.cpp
         configurator/WasapiDevices.cpp

@@ -12,6 +12,7 @@
 #include "configurator/SettingsRegistry.h"
 #include "imgui.h"
 #include "configurator/LiveParam.h"
+#include "configurator/LogoScope.h"
 
 #include <algorithm>
 #include <memory>
@@ -115,6 +116,8 @@ private:
     svms::EngineLink rlClient_;
     SVMS_TelemetryV3 rlTelemetry_{};
     bool rlConnected_ = false;
+    SVMS_OutputScope rlScope_{};
+    LogoScope logoScope_;
     float rlPollTimer_ = 0.0f;
     static constexpr float kRlPollInterval = 1.0f / 30.0f;
 

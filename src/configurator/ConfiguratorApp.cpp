@@ -530,20 +530,25 @@ void ConfiguratorApp::DrawTopBar() {
     dl->AddRectFilled(ImVec2(0, 0), ImVec2(W, H), k.side);
     dl->AddLine(ImVec2(0, H - 0.5f), ImVec2(W, H - 0.5f), k.line);
 
-    // Brand: four EQ bars (moving only while connected), name, version.
+    // Brand: the logo's four bars follow the engine's output (click: bars,
+    // oscilloscope, vectorscope), then name and version.
     float x = 18.0f * s;
-    const float amp = AnimEase(ImGui::GetID("##eqamp"), rlConnected_ ? 1.0f : 0.0f, 0.3f);
-    static const float kPhase[4] = {0.0f, -0.3f, -0.6f, -0.15f};
-    for (int i = 0; i < 4; ++i) {
-        float wave = 0.4f;
-        if (GetMotion() != Motion::Off) {
-            const float ph = static_cast<float>(std::fmod(now - kPhase[i] + 10.0, 1.1) / 1.1);
-            wave = 0.3f + 0.7f * (0.5f - 0.5f * std::cos(2.0f * kPi * ph));
+    {
+        const bool still = GetMotion() == Motion::Off;
+        logoScope_.Tick(ImGui::GetIO().DeltaTime, rlConnected_ && !still);
+        const int view = GetThemeSettings().logoView;
+        ImGui::SetCursorScreenPos(ImVec2(x - 2.0f * s, cy - 12.0f * s));
+        if (ImGui::InvisibleButton("##logo", ImVec2(26.0f * s, 24.0f * s))) {
+            EditThemeSettings().logoView = (view + 1) % LogoScope::kViews;
+            std::string error;
+            const bool portable = std::string(GetThemeSourceName()).rfind("Portable", 0) == 0;
+            SaveTheme(portable ? ThemeStorage::Portable : ThemeStorage::AppData, &error);
         }
-        const float h = (0.4f + amp * (wave - 0.4f)) * 18.0f * s;
-        const float bx = x + i * 6.0f * s;
-        dl->AddRectFilled(ImVec2(bx, cy + 9.0f * s - h), ImVec2(bx + 4.0f * s, cy + 9.0f * s),
-                          k.acc, 2.0f * s);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("Click to switch the logo between level bars, oscilloscope and vectorscope.");
+        }
+        logoScope_.Draw(dl, x, cy - 9.0f * s, 22.0f * s, 18.0f * s, s, view, k.acc, still);
     }
     ui::PushText(3, 16.0f);
     float tx = x + 32.0f * s;
@@ -1233,6 +1238,7 @@ void ConfiguratorApp::PollRuntimeLink() {
     }
 
     rlClient_.ReadTelemetry(rlTelemetry_);
+    if (rlClient_.ReadScope(rlScope_)) logoScope_.Feed(rlScope_);
 }
 
 // The stage settings as the driver reads them. The page keeps unrelated fields beside these.
