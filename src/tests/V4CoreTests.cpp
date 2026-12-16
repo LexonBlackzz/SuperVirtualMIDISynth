@@ -546,6 +546,30 @@ static void VoiceLimitChangesLive() {
     CHECK(core.Stats().active <= 50u);           // new notes steal, never add
 }
 
+// 31-EDO: key 155 is middle C (the same voice as key 60 in 12-EDO), key 158
+// sounds 3 x 12/31 semitones above it, and the drum channel stays 12-EDO.
+static void Edo31Tunes() {
+    TestFont font(16384, true, 0, 40000u);       // 480 Hz sine at key 60
+    auto play = [&](uint32_t edo, uint8_t key, uint8_t ch) {
+        CoreConfig c = Config(16u);
+        c.tuningEdo = edo;
+        Core core;
+        CHECK(core.Init(c, font.fonts));
+        return Play(core, {On(key, 0u, ch)}, 8192u, 1024u);
+    };
+    auto hz = [](const Out& o) {
+        uint32_t crossings = 0u;
+        for (uint32_t i = 2049u; i < 8192u; ++i) crossings += (o.l[i - 1u] < 0.0f) != (o.l[i] < 0.0f);
+        return crossings * 0.5 * 48000.0 / (8192.0 - 2049.0);
+    };
+    CHECK(MaxDiff(play(31u, 155u, 0u), play(12u, 60u, 0u)) == 0.0f);
+    const double want = 480.0 * std::pow(2.0, (158.0 * 12.0 / 31.0 - 60.0) / 12.0);
+    const double got = hz(play(31u, 158u, 0u));
+    if (std::fabs(got / want - 1.0) > 0.01) std::fprintf(stderr, "  31-EDO key 158: %.1f Hz, want %.1f\n", got, want);
+    CHECK(std::fabs(got / want - 1.0) <= 0.01);
+    CHECK(MaxDiff(play(31u, 60u, 9u), play(12u, 60u, 9u)) == 0.0f);
+}
+
 static void PoolGrowsOnDemand() {
     TestFont font;
     auto notes = [](uint32_t from, uint32_t n) {
@@ -602,6 +626,7 @@ int main() {
         {"MergedNoteOnLaunchesEach", MergedNoteOnLaunchesEach},
         {"LaunchCacheFollowsChanges", LaunchCacheFollowsChanges},
         {"PoolGrowsOnDemand", PoolGrowsOnDemand},
+        {"Edo31Tunes", Edo31Tunes},
         {"VoiceLimitChangesLive", VoiceLimitChangesLive},
         {"UnrolledLoopsAreExact", UnrolledLoopsAreExact},
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},

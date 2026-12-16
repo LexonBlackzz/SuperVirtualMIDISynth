@@ -1337,6 +1337,7 @@ public:
         c.renderThreads = o.renderThreads;
         c.backend = o.backend;
         c.rotationMode = o.phaseRotationMode;
+        c.tuningEdo = o.tuningEdo;
         c.live.masterVolume = 1.0f;   // the host applies master volume after
         // Performance mode offline: SVMS_CORRECTNESS_MODE=0, as for the driver.
         if (const char* mode = std::getenv("SVMS_CORRECTNESS_MODE")) c.performance = mode[0] == '0';

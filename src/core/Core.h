@@ -51,6 +51,7 @@ struct CoreConfig {
     bool dropZeroLifeVictims = false;          // voices.drop_zero_life_victims
     bool keyMerge = false;                     // voices.key_merge (performance mode only)
     bool halfRateTails = false;                // voices.half_rate_tails (performance mode only)
+    uint32_t tuningEdo = 12u;                  // tuning.edo: 12 or 31 (melodic channels)
     bool unrollLoops = true;                   // short loops copied out (same output; tests turn it off)
     RuntimeConfigSnapshot live{1.0f, 1.0f, 0.0f, 0u, false, false, false,
                                false, true, true, InterpolationMode::Linear,

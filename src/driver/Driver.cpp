@@ -746,6 +746,7 @@ bool Driver::Initialize() {
         c.dropZeroLifeVictims = cfg.dropZeroLifeVictims;
         c.keyMerge = cfg.keyMerge;
         c.halfRateTails = cfg.halfRateTails;
+        c.tuningEdo = cfg.tuningEdo;
         c.live = *configSnapshot;
         v4Core_.reset(new (std::nothrow) core::Core());
         if (!v4Core_ || !v4Core_->Init(c, core::CoreFonts{})) {

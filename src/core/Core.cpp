@@ -20,6 +20,7 @@
 #include "render/PhaseRotation.h"
 #include "render/RenderCap.h"
 #include "synth/ChannelCache.h"
+#include "synth/Tuning.h"
 
 #include <algorithm>
 #include <atomic>
@@ -210,6 +211,16 @@ struct Core::Impl {
     std::vector<float> unroll;
     struct Unrolled { uint32_t loopEnd = 0u, end = 0u, at = 0u, copies = 0u; };
     std::unordered_map<uint64_t, Unrolled> unrolled;
+    // 31-EDO (melodic channels): key k plays pitch k x 12/31 semitones.  The
+    // region is the one at the nearest 12-EDO key; the step is then retuned
+    // from that key to the exact pitch, as the v3 core does.
+    bool Edo31(uint8_t c) const { return cfg.tuningEdo == 31u && !channels.IsPercussion(c); }
+    uint8_t RegionKey(uint8_t c, uint8_t key) const { return MidiRegionKey(key, Edo31(c)); }
+    void Retune(VoiceInit& in, uint8_t c, uint8_t key) const {
+        if (!Edo31(c)) return;
+        const uint8_t region = MidiRegionKey(key, true);
+        in.baseStep *= std::pow(2.0f, (MidiKeyPitch(key, true) - float(region)) * in.bendScale / 12.0f);
+    }
     const float* Samples(const Voice& v) const { return (v.flags & kUnrolled) ? unroll.data() : storeData; }
     void Unroll(VoiceInit& in) {
         if (!cfg.unrollLoops || cfg.rotationMode != 0u || in.loopMode != 1u || in.loopStart < in.start || in.loopEnd > in.end ||
@@ -672,9 +683,9 @@ struct Core::Impl {
         if (k.cutoff | k.resonance | k.attack | k.release) {
             scratchLayers.resize(kMaxLayers);
             layers = scratchLayers.data();
-            n = BuildNoteLaunch(fonts, selFont[c], preset, channels, k, cfg.sampleRate, vg, key,
+            n = BuildNoteLaunch(fonts, selFont[c], preset, channels, k, cfg.sampleRate, vg, RegionKey(c, key),
                                 vel, scratchLayers.data(), kMaxLayers);
-            for (uint32_t i = 0u; i < n; ++i) Unroll(scratchLayers[i]);
+            for (uint32_t i = 0u; i < n; ++i) { Retune(scratchLayers[i], c, key); Unroll(scratchLayers[i]); }
         } else {
             const uint64_t id = uint64_t(selFont[c]) << 32 | uint64_t(preset) << 14 | uint64_t(key) << 7 | vel;
             Launched& e = launched[id];
@@ -683,9 +694,12 @@ struct Core::Impl {
                 e.at = uint32_t(launchedLayers.size());
                 launchedLayers.resize(e.at + kMaxLayers);
                 e.n = BuildNoteLaunch(fonts, selFont[c], preset, channels, k, cfg.sampleRate, vg,
-                                      key, vel, launchedLayers.data() + e.at, kMaxLayers);
+                                      RegionKey(c, key), vel, launchedLayers.data() + e.at, kMaxLayers);
                 launchedLayers.resize(e.at + e.n);
-                for (uint32_t i = 0u; i < e.n; ++i) Unroll(launchedLayers[e.at + i]);
+                for (uint32_t i = 0u; i < e.n; ++i) {
+                    Retune(launchedLayers[e.at + i], c, key);
+                    Unroll(launchedLayers[e.at + i]);
+                }
             }
             layers = launchedLayers.data() + e.at;
             n = e.n;
