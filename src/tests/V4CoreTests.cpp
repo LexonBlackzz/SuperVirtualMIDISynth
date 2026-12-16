@@ -523,6 +523,29 @@ static void UnrolledLoopsAreExact() {
     }
 }
 
+// The voice limit changes live: raised, the pool grows to it; lowered, the
+// quietest voices over it release quickly and new notes steal.
+static void VoiceLimitChangesLive() {
+    TestFont font;
+    auto notes = [](uint32_t from, uint32_t n) {
+        std::vector<RenderEvent> ev;
+        for (uint32_t i = 0u; i < n; ++i) ev.push_back(On(uint8_t(i % 128u), from, uint8_t(i / 128u % 8u)));
+        return ev;
+    };
+    Core core;
+    CHECK(core.Init(Config(100u), font.fonts));
+    Play(core, notes(0u, 500u), 256u, 256u);
+    CHECK(core.Stats().active == 100u);
+    core.SetVoiceLimit(300u);
+    Play(core, notes(0u, 500u), 256u, 256u);
+    CHECK(core.Stats().active == 300u);
+    core.SetVoiceLimit(50u);
+    Play(core, {}, 4096u, 256u);                 // the excess fades out quickly
+    CHECK(core.Stats().active == 50u);
+    Play(core, notes(0u, 600u), 256u, 256u);
+    CHECK(core.Stats().active <= 50u);           // new notes steal, never add
+}
+
 static void PoolGrowsOnDemand() {
     TestFont font;
     auto notes = [](uint32_t from, uint32_t n) {
@@ -579,6 +602,7 @@ int main() {
         {"MergedNoteOnLaunchesEach", MergedNoteOnLaunchesEach},
         {"LaunchCacheFollowsChanges", LaunchCacheFollowsChanges},
         {"PoolGrowsOnDemand", PoolGrowsOnDemand},
+        {"VoiceLimitChangesLive", VoiceLimitChangesLive},
         {"UnrolledLoopsAreExact", UnrolledLoopsAreExact},
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},

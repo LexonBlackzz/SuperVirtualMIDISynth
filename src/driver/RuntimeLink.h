@@ -195,7 +195,8 @@ private:
                     strncpy_s(resultText, kRuntimeLinkResultTextCapacity,
                               "voice cap must be at least 1", _TRUNCATE);
                     skipHandler = true;
-                } else if (capacity != 0u && requested > capacity) {
+                } else if (capacity != 0u && requested > capacity &&
+                           !g_runtimeVoicesUnbounded.load(std::memory_order_relaxed)) {
                     result = RLResult::RestartRequired;
                     std::snprintf(resultText, kRuntimeLinkResultTextCapacity,
                                   "voice cap %u exceeds startup pool %u",

@@ -690,6 +690,12 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
 #if !defined(SVMS_XP_COMPAT)
     } else if (core::Core* v4 = self->v4Core_.get()) {
         // Live settings changed (mailbox, or the master's copy on a shard).
+        // A live voice limit (RuntimeLink): the core takes it at its next block.
+        if (const uint32_t limit = RequestedRuntimeVoiceLimit(); limit != 0u && limit != self->v4MaxVoices_) {
+            v4->SetVoiceLimit(limit);
+            self->v4MaxVoices_ = limit;
+            PublishAppliedRuntimeVoiceLimit(limit);
+        }
         if (std::memcmp(snap, &self->v4Live_, sizeof(RuntimeConfigSnapshot)) != 0) {
             if (snap->correctnessMode != self->v4Live_.correctnessMode)
                 v4->SetPerformance(!snap->correctnessMode);

@@ -56,6 +56,9 @@ inline uint32_t RuntimeAllocatedVoicePoolCapacity() noexcept {
     return g_runtimeVoicePoolCapacity.load(std::memory_order_acquire);
 }
 
+// The v4 core has no pool ceiling: a live voice limit is the user's number.
+inline std::atomic<bool> g_runtimeVoicesUnbounded{false};
+
 inline void RequestRuntimeVoiceLimit(uint32_t limit) noexcept {
     g_runtimeRequestedVoiceLimit.store(limit, std::memory_order_release);
 }

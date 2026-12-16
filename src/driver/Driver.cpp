@@ -756,6 +756,11 @@ bool Driver::Initialize() {
         v4Core_->SetAdmit(&Driver::V4Admit, this);
         v4Live_ = *configSnapshot;
         v4MaxVoices_ = cfg.maxVoices;
+        // The live limit starts at the configured one (the idle v3 manager
+        // published its own small pool), and v4 has no ceiling to check.
+        g_runtimeVoicesUnbounded.store(true, std::memory_order_relaxed);
+        RequestRuntimeVoiceLimit(cfg.maxVoices);
+        PublishAppliedRuntimeVoiceLimit(cfg.maxVoices);
         LOG("v4 core (experimental): %u voices, backend %s, %u threads",
             cfg.maxVoices, v4Core_->BackendName(), renderThreads);
         // Settings the v4 core does not have (yet): they stay in the config
@@ -984,6 +989,7 @@ void Driver::Shutdown() {
 #endif
 #if !defined(SVMS_XP_COMPAT)
     v4Core_.reset();
+    g_runtimeVoicesUnbounded.store(false, std::memory_order_relaxed);
 #endif
     delete renderScalar; renderScalar = nullptr;
     ConfigureRuntimeVoiceGrowthCeiling(kRuntimeVoiceGrowthCeiling);

@@ -240,6 +240,7 @@ struct Core::Impl {
     bool fontsPending = false;
     uint32_t pendingVoices = 0u;
     uint32_t growCeiling = UINT32_MAX;      // lowered when an allocation fails
+    std::atomic<uint32_t> pendingLimit{0u};  // SetVoiceLimit, applied at the next block
     RuntimeConfigSnapshot live{}, pendingLive{};
     bool livePending = false;
     float floorGain = kVoiceRetireThreshold;
@@ -549,7 +550,9 @@ struct Core::Impl {
     // is dropped) when the quietest is out of reach: voices launched this
     // block, or still in delay/attack/hold, are never stolen.
     uint32_t Take(uint32_t frame, uint32_t protect, const Incoming& in) {
-        if (!freeList.empty()) {
+        // Under a lowered limit the pool can hold more slots than the limit:
+        // new notes steal until the voices fit again.
+        if (!freeList.empty() && active.size() < cfg.maxVoices) {
             const uint32_t s = freeList.back();
             freeList.pop_back();
             activePos[s] = uint32_t(active.size());
@@ -1149,12 +1152,13 @@ struct Core::Impl {
         for (uint8_t c = 0; c < kChannelCount; ++c) { chanStart[c] = chan[c]; ops[c].clear(); }
 
         // Load management at block start: decimation mutes the quietest
-        // carried voices; a voice budget below the pool sheds the quietest.
+        // carried voices; a voice budget below the pool sheds the quietest,
+        // and so does a voice limit lowered under the voices playing.
         const uint32_t step = decimation ? ComputeDecimationStep(uint32_t(active.size())) : 1u;
-        const uint32_t voiceBudget = cap.VoiceBudget();
+        const uint32_t voiceBudget = (std::min)(cap.VoiceBudget(), cfg.maxVoices);
         if (step > 1u || (voiceBudget != RenderCapGovernor::kUnlimited && active.size() > voiceBudget)) {
             BuildCandidates();
-            if (voiceBudget != RenderCapGovernor::kUnlimited && candidates.size() > 0u) {
+            if (active.size() > voiceBudget && candidates.size() > 0u) {
                 const size_t shed = active.size() > voiceBudget ? active.size() - voiceBudget : 0u;
                 for (size_t i = 0u; i < shed && candidateAt < candidates.size(); ++i)
                     Release(candidates[candidateAt++], 0u, true);
@@ -1318,6 +1322,7 @@ void Core::SetFonts(const CoreFonts& fonts) {
     impl_->fontsPending = true;
 }
 void Core::Resize(uint32_t maxVoices) { impl_->pendingVoices = maxVoices; }
+void Core::SetVoiceLimit(uint32_t maxVoices) { impl_->pendingLimit.store((std::max)(1u, maxVoices)); }
 
 void Core::Render(const RenderEvent* events, uint32_t count, float* left, float* right,
                   uint32_t frames, float* const* busLeft, float* const* busRight) {
@@ -1340,6 +1345,10 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
         for (uint8_t c = 0; c < kChannelCount; ++c) m.chan[c] = m.Snapshot(c);
     }
     if (m.pendingCap != UINT32_MAX) { m.cap.SetPercent(m.pendingCap); m.pendingCap = UINT32_MAX; }
+    if (const uint32_t limit = m.pendingLimit.exchange(0u)) {
+        m.cfg.maxVoices = limit;
+        m.growCeiling = UINT32_MAX;   // a raised limit may try growing again
+    }
     if (m.pendingDecimation >= 0) { m.decimation = m.pendingDecimation != 0; m.pendingDecimation = -1; }
     if (m.pendingPerformance >= 0) {
         m.performance = m.pendingPerformance != 0;

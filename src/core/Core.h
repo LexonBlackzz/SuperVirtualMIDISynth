@@ -86,6 +86,8 @@ public:
     void SetPerformance(bool on);                        // next block
     void SetFonts(const CoreFonts& fonts);               // next block, voices fade
     void Resize(uint32_t maxVoices);                     // next block, voices fade
+    void SetVoiceLimit(uint32_t maxVoices);              // live, next block: the pool grows to it, or
+                                                         // new notes steal until under it
     // Renders `frames` (≤ maxFrames) frames.  Output is overwritten.  With
     // bus planes every voice mixes into its MIDI channel's plane instead
     // (planes are overwritten too) and L/R are left zero.
