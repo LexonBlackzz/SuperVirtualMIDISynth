@@ -926,6 +926,7 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
         self->limiter.Process(output, numFrames, 2, self->postHighPass);
 #if !defined(SVMS_XP_COMPAT)
         self->liveRecorder_.Capture(output, numFrames);
+        g_outputScopeRing.Push(output, numFrames, self->sampleRate);
 #endif
     }
 

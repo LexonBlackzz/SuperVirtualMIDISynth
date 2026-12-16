@@ -107,6 +107,15 @@ public:
         return true;
     }
 
+    // The newest window of the engine's output; false when the host does not
+    // publish one.
+    bool ReadScope(SVMS_OutputScope& out) {
+        if (!IsOpen() || !table_.get_output_scope) return false;
+        out.struct_size = sizeof(out);
+        out.struct_version = SVMS_STRUCT_VERSION_1;
+        return table_.get_output_scope(session_, &out) == SVMS_RESULT_OK;
+    }
+
     bool IsHostAlive(uint32_t timeoutMs) const {
         if (!IsOpen()) return false;
         uint32_t alive = 0u;

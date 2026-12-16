@@ -257,9 +257,15 @@ private:
     void PublishTelemetryV3(const RuntimeLinkTelemetryV2& snap) {
         if (!v3View_) return;
         volatile RuntimeDiscoveryHeaderV3* h = &v3View_->header;
+        // The scope window is gathered first (a few KB) so the guarded window
+        // stays a plain copy.
+        RuntimeLinkScopeV1 scope{};
+        g_outputScopeRing.Snapshot(scope);
         h->telemetrySequence = v3TelemetrySeq_ | 1u;
         RLV2_MemBarrier();
         v3View_->telemetry = snap;
+        *reinterpret_cast<RuntimeLinkScopeV1*>(
+            reinterpret_cast<uint8_t*>(v3View_) + RuntimeLinkScopeOffsetV3()) = scope;
         RLV2_MemBarrier();
         v3TelemetrySeq_ += 2u;
         h->telemetrySequence = v3TelemetrySeq_;
@@ -278,7 +284,7 @@ private:
         RLV3_MutexName(pid_, mutexName, 128);
         RLV3_CmdEventName(pid_, evtName, 128);
 
-        const uint32_t mapSize = RuntimeLinkMappingSizeV3();
+        const uint32_t mapSize = RuntimeLinkMappingSizeWithScopeV3();
         v3Map_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
                                     PAGE_READWRITE, 0, mapSize, memName);
         if (!v3Map_) {
@@ -331,6 +337,8 @@ private:
         h.accessFlags = kRuntimeAccessTelemetryRead |
                         kRuntimeAccessCommandWrite;
         h.capabilityFlags = build::kDriverCapabilities;
+        h.reserved[0] = RuntimeLinkScopeOffsetV3();
+        h.reserved[1] = sizeof(RuntimeLinkScopeV1);
         h.headerCrc = RLV3_HeaderCrc(h);
         h.sessionId = sessionId_;
         h.telemetrySequence = 2u;
@@ -641,6 +649,26 @@ public:
         return true;
     }
 
+    // The newest output window. False when the host predates the scope
+    // section or the frame was mid-write (the caller keeps its last window).
+    bool ReadScope(RuntimeLinkScopeV1& out) {
+        if (!header_ || !mapping_) return false;
+        volatile RuntimeDiscoveryHeaderV3* h = header_;
+        const uint32_t offset = h->reserved[0];
+        const uint32_t size = h->reserved[1];
+        if (offset < peer_.headerSize || size < sizeof(RuntimeLinkScopeV1) ||
+            offset + size > peer_.totalSize)
+            return false;
+        const uint32_t seq = h->telemetrySequence;
+        if ((seq & 1u) != 0u) return false;
+        RuntimeLinkScopeV1 copy;
+        std::memcpy(&copy, mapping_ + offset, sizeof(copy));
+        RLV2_MemBarrier();
+        if (h->telemetrySequence != seq) return false;
+        out = copy;
+        return true;
+    }
+
     bool IsHostAlive(uint32_t timeoutMs) const {
         if (!header_ || qpcFreq_ == 0u) return false;
         const uint64_t heartbeat = header_->heartbeatQpc;
@@ -935,6 +963,10 @@ public:
 
     bool ReadTelemetry(RuntimeLinkTelemetryV2& out) {
         return IsOpen() && v3_.ReadTelemetry(out);
+    }
+
+    bool ReadScope(RuntimeLinkScopeV1& out) {
+        return IsOpen() && v3_.ReadScope(out);
     }
 
     bool IsHostAlive(uint32_t timeoutMs) const {

@@ -215,6 +215,8 @@ bool LoadThemeFile(const fs::path& path,
             t.fire = root["fire"].get<bool>();
         if (root.contains("tour_at_start") && root["tour_at_start"].is_boolean())
             t.tourAtStart = root["tour_at_start"].get<bool>();
+        if (root.contains("logo_view") && root["logo_view"].is_number_integer())
+            t.logoView = (std::max)(0, (std::min)(2, root["logo_view"].get<int>()));
         if (root.contains("custom_accent")) {
             ImVec4 parsed = t.customAccent;
             if (ParseColor(root["custom_accent"], parsed)) {
@@ -266,6 +268,7 @@ nlohmann::json ThemeToJson(const ThemeSettings& t) {
         {"ui_scale", t.uiScale},
         {"fire", t.fire},
         {"tour_at_start", t.tourAtStart},
+        {"logo_view", t.logoView},
         {"custom_accent", t.hasCustomAccent ? ColorToHex(t.customAccent) : std::string()},
     };
 }

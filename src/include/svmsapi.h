@@ -83,7 +83,10 @@ enum {
     SVMS_CAP_SCHEMA = UINT64_C(1) << 22,
     /* set_offline_soundfonts / set_offline_channel_soundfont: an offline
      * session can hold a priority-ordered SoundFont stack. */
-    SVMS_CAP_OFFLINE_SOUNDFONT_STACK = UINT64_C(1) << 23
+    SVMS_CAP_OFFLINE_SOUNDFONT_STACK = UINT64_C(1) << 23,
+    /* get_output_scope: a short window of the engine's final stereo output
+     * (remote sessions on a host that publishes it). */
+    SVMS_CAP_OUTPUT_SCOPE = UINT64_C(1) << 24
 };
 
 enum {
@@ -458,6 +461,24 @@ typedef struct SVMS_TelemetryV3 {
     uint32_t reserved[2];
 } SVMS_TelemetryV3;
 
+/* The newest window of the engine's final (post-limiter) stereo output
+ * (SVMS_CAP_OUTPUT_SCOPE). Each of the `frame_count` frames is the mean of
+ * `decimation` consecutive output frames, oldest first, so the window spans
+ * frame_count * decimation / sample_rate seconds. `position` counts frames
+ * the engine has produced; it stops moving when audio stops. */
+#define SVMS_OUTPUT_SCOPE_FRAMES 256u
+typedef struct SVMS_OutputScope {
+    uint32_t struct_size;
+    uint32_t struct_version;
+    uint32_t sample_rate;
+    uint32_t decimation;
+    uint32_t frame_count;
+    uint32_t position;
+    uint32_t reserved[2];
+    float left[SVMS_OUTPUT_SCOPE_FRAMES];
+    float right[SVMS_OUTPUT_SCOPE_FRAMES];
+} SVMS_OutputScope;
+
 /* One record per real-time audio callback (SVMS_CAP_CALLBACK_TRACE). The
  * engine keeps the most recent 8192 in a ring while tracing is enabled;
  * readers drain it with read_callback_trace. Durations are wall time in
@@ -746,6 +767,9 @@ typedef SVMS_Result (SVMS_CALL *SVMS_SetOfflineSoundFontEntriesFn)(
 typedef SVMS_Result (SVMS_CALL *SVMS_SetOfflineChannelSoundFontFn)(
     SVMS_Session session, uint32_t channel, uint32_t font);
 
+typedef SVMS_Result (SVMS_CALL *SVMS_GetOutputScopeFn)(
+    SVMS_Session session, SVMS_OutputScope* scope);
+
 typedef struct SVMS_Interface {
     uint32_t struct_size;
     uint32_t struct_version;
@@ -803,6 +827,7 @@ typedef struct SVMS_Interface {
     SVMS_SetOfflineSoundFontsFn set_offline_soundfonts;
     SVMS_SetOfflineChannelSoundFontFn set_offline_channel_soundfont;
     SVMS_SetOfflineSoundFontEntriesFn set_offline_soundfont_entries;
+    SVMS_GetOutputScopeFn get_output_scope;
 } SVMS_Interface;
 
 /* ── Remote attach (SVMS_CAP_REMOTE) ──────────────────────────────────────
