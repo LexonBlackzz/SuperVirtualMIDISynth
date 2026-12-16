@@ -67,6 +67,7 @@ struct CoreStats {
     uint32_t capacity = 0u;                    // slots allocated now (<= the limit)
     uint64_t halfRateBlocks = 0u;              // half-rate tails: voice-blocks rendered at half rate
     uint64_t merged = 0u;                      // key merging: note-ons joined to a recent one
+    uint32_t releasing = 0u, held = 0u;        // last block: voices releasing / held by a pedal
 };
 
 // A note-on the host still wants (termination fences); null = all.

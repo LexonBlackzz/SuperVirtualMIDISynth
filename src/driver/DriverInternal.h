@@ -1010,7 +1010,7 @@ private:
     std::unique_ptr<core::Core> v4Core_;
     RuntimeConfigSnapshot v4Live_{};
     SoundFontBundle* v4HeldBundle_ = nullptr;
-    uint32_t v4Active_ = 0u, v4Steals_ = 0u, v4MaxVoices_ = 0u;
+    uint32_t v4Active_ = 0u, v4Steals_ = 0u, v4MaxVoices_ = 0u, v4Releasing_ = 0u, v4Held_ = 0u;
     static bool V4Admit(const RenderEvent& event, void* user);
     void PushFontsToV4() noexcept;
 #endif
@@ -1031,6 +1031,12 @@ private:
         if (v4Core_) return v4Core_->Threads();
 #endif
         return renderScalar ? renderScalar->GetRenderThreadCount() : 0u;
+    }
+    uint32_t ReleasingHere() const noexcept {
+#if !defined(SVMS_XP_COMPAT)
+        if (v4Core_) return v4Releasing_;
+#endif
+        return voiceManager ? voiceManager->GetReleasingCount() : 0u;
     }
     uint32_t StealsHere() const noexcept {
 #if !defined(SVMS_XP_COMPAT)

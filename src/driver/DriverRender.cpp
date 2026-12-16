@@ -727,6 +727,8 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
         const core::CoreStats stats = v4->Stats();
         self->v4Active_ = stats.active;
         self->v4Steals_ = uint32_t(stats.steals);
+        self->v4Releasing_ = stats.releasing;
+        self->v4Held_ = stats.held;
 #endif
     } else {
         render->RenderBlock(*vm, *cc, sd, hd, self->sampleDataFrames,
@@ -992,7 +994,7 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
         r.compiled_backlog =
             static_cast<uint32_t>(self->compiledPages_.ReadyEventCount());
         r.active_voices = self->ActiveVoicesHere();
-        r.releasing_voices = vm->GetReleasingCount();
+        r.releasing_voices = self->ReleasingHere();
         r.render_paths = render->GetLastRenderPaths();
         r.note_ons = self->sf2Telemetry_.noteOns;
         r.voice_steals = self->StealsHere();
@@ -1180,10 +1182,16 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
                 // diagnostics; the releasing count comes from the exact
                 // transition counter (VoiceManager::releasingCount_), so
                 // only the sustain-held tally still needs a walk.
-                const uint32_t releasingVoices = vm->GetReleasingCount() +
+                const uint32_t releasingVoices = self->ReleasingHere() +
                     static_cast<uint32_t>(self->SumShards([](const Driver& c) {
-                        return c.voiceManager->GetReleasingCount(); }));
+                        return c.ReleasingHere(); }));
                 uint32_t sustainHeldVoices = 0;
+#if !defined(SVMS_XP_COMPAT)
+                if (self->v4Core_) {
+                    sustainHeldVoices = self->v4Held_ + static_cast<uint32_t>(
+                        self->SumShards([](const Driver& c) { return c.v4Held_; }));
+                } else
+#endif
                 for (uint32_t position = 0; position < vm->activeCount_; ++position) {
                     const uint32_t voice = vm->activeList_[position];
                     sustainHeldVoices += vm->v.heldBySustain[voice] != 0;
@@ -1278,9 +1286,9 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
         as.activeVoices.store(self->ActiveVoicesHere() + self->ShardsActiveVoices(),
                               std::memory_order_relaxed);
         as.releasingVoices.store(
-            vm->GetReleasingCount() +
+            self->ReleasingHere() +
                 static_cast<uint32_t>(self->SumShards([](const Driver& c) {
-                    return c.voiceManager->GetReleasingCount(); })),
+                    return c.ReleasingHere(); })),
             std::memory_order_relaxed);
         as.freeTop.store(vm->freeTop_ + static_cast<uint32_t>(
                              self->SumShards([](const Driver& c) {

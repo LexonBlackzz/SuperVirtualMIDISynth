@@ -1,4 +1,4 @@
-﻿// Tests for the v4 core, on small SoundFonts built in memory.
+// Tests for the v4 core, on small SoundFonts built in memory.
 #include "core/Core.h"
 
 #include <algorithm>
@@ -552,6 +552,22 @@ static void RepeatedControllersAreFree() {
     }
 }
 
+// Diagnostics: the core reports how many voices a pedal holds and how many
+// are releasing.
+static void CountsVoiceStates() {
+    TestFont font(16384, true);                  // looping: voices sustain
+    Core core;
+    CHECK(core.Init(Config(64u), font.fonts));
+    std::vector<RenderEvent> ev;
+    ev.push_back(CC(64u, 127u, 0u));
+    for (uint8_t k = 0; k < 10u; ++k) ev.push_back(On(uint8_t(40u + k), 1u));
+    for (uint8_t k = 0; k < 10u; ++k) ev.push_back(Off(uint8_t(40u + k), 100u));
+    Play(core, ev, 1024u, 1024u);
+    CHECK(core.Stats().held == 10u && core.Stats().releasing == 0u);
+    Play(core, {CC(64u, 0u, 0u)}, 64u, 64u);       // shorter than the release
+    CHECK(core.Stats().held == 0u && core.Stats().releasing == 10u);
+}
+
 // The voice limit changes live: raised, the pool grows to it; lowered, the
 // quietest voices over it release quickly and new notes steal.
 static void VoiceLimitChangesLive() {
@@ -658,6 +674,7 @@ int main() {
         {"Edo31Tunes", Edo31Tunes},
         {"VoiceLimitChangesLive", VoiceLimitChangesLive},
         {"UnrolledLoopsAreExact", UnrolledLoopsAreExact},
+        {"CountsVoiceStates", CountsVoiceStates},
         {"RepeatedControllersAreFree", RepeatedControllersAreFree},
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},

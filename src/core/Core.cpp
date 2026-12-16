@@ -1104,6 +1104,7 @@ struct Core::Impl {
     static inline thread_local float* halfR = nullptr;
     static inline thread_local std::vector<float> halfStore;
     std::atomic<uint64_t> halfVoiceBlocks{0u};
+    std::atomic<uint32_t> releasing{0u}, held{0u};   // this block's voices, for diagnostics
     void RenderJob(uint32_t job, float* outL, float* outR, float* const* busL, float* const* busR) {
         counted = segs = halfCount = 0u;
         const uint32_t half = stretchFrames / 2u;
@@ -1118,6 +1119,7 @@ struct Core::Impl {
         const size_t last = (std::min)(items.size(), first + kJobVoices);
         std::vector<uint32_t>& gone = retired[job];
         gone.clear();
+        uint32_t nReleasing = 0u, nHeld = 0u;
         for (size_t i = first; i < last; ++i) {
             const uint32_t item = items[i];
             if (item & 0x80000000u) {
@@ -1140,9 +1142,14 @@ struct Core::Impl {
                                           touched && fastRelease[s], kNone, 0u, false, c.vibPhase,
                                           c.vibDelay, c.vibCents, c.vibStep, r,
                                           touched && mute[s], outL, outR, busL, busR);
-            if (!alive) gone.push_back(s);
-            else rank[s] = Rank(hot[s]);
+            if (!alive) { gone.push_back(s); continue; }
+            const Voice& v = hot[s];
+            rank[s] = Rank(v);
+            nReleasing += v.stage == kRelease;
+            nHeld += (v.flags & (kHeldSustain | kHeldSostenuto)) != 0u;
         }
+        releasing += nReleasing;
+        held += nHeld;
         // Linear upsampling: half-rate sample i sits at frame 2i; the odd
         // frames take the midpoint (the block's last one holds).
         if (halfL && halfCount) {
@@ -1235,6 +1242,8 @@ struct Core::Impl {
         for (uint32_t g = 0u; g < ghosts.size(); ++g) items.push_back(g | 0x80000000u);
         const uint32_t jobs = uint32_t((items.size() + kJobVoices - 1u) / kJobVoices);
         if (retired.size() < (std::max)(jobs, 1u)) retired.resize((std::max)(jobs, 1u));
+        releasing = 0u;
+        held = 0u;
         if (jobs) workers.Run(jobs, frames, &JobThunk, this, L, R, busL, busR);
 
         const auto rendered = std::chrono::steady_clock::now();
@@ -1441,6 +1450,8 @@ CoreStats Core::Stats() const {
     s.voiceSamples = impl_->voiceSamples.load();
     s.halfRateBlocks = impl_->halfVoiceBlocks.load();
     s.segments = impl_->segments.load();
+    s.releasing = impl_->releasing.load();
+    s.held = impl_->held.load();
     s.capacity = uint32_t(impl_->hot.size());
     return s;
 }
