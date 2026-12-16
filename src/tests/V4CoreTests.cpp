@@ -523,6 +523,35 @@ static void UnrolledLoopsAreExact() {
     }
 }
 
+// A controller resent at the value it already has must not change the sound:
+// Black MIDIs resend volume and expression thousands of times a second.
+static void RepeatedControllersAreFree() {
+    TestFont font(16384, true, 0, 200u);
+    auto run = [&](bool repeats, RenderBackend b) {
+        std::vector<RenderEvent> ev;
+        ev.push_back(CC(7u, 100u, 0u));
+        for (uint32_t i = 0u; i < 24u; ++i) ev.push_back(On(uint8_t(30u + i * 3u), 1u + i * 97u));
+        for (uint32_t i = 0u; i < 24u; ++i) ev.push_back(Off(uint8_t(30u + i * 3u), 3000u + i * 61u));
+        ev.push_back(CC(7u, 80u, 4000u));        // a real change still lands
+        if (repeats)
+            for (uint32_t f = 5u; f < 8000u; f += 37u) {
+                ev.push_back(CC(7u, f < 4000u ? 100u : 80u, f));
+                ev.push_back(CC(11u, 127u, f));
+            }
+        std::stable_sort(ev.begin(), ev.end(), [](const RenderEvent& x, const RenderEvent& y) {
+            return x.frameOffset < y.frameOffset;
+        });
+        Core core;
+        CHECK(core.Init(Config(16u, b), font.fonts));
+        return Play(core, ev, 8192u, 256u);
+    };
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2}) {
+        const Out plain = run(false, b), repeated = run(true, b);
+        // Scalar: bit for bit.  SIMD chunks break at other frames than before.
+        CHECK(b == RenderBackend::Scalar ? MaxDiff(plain, repeated) == 0.0f : MaxDiff(plain, repeated) <= 1e-6f);
+    }
+}
+
 // The voice limit changes live: raised, the pool grows to it; lowered, the
 // quietest voices over it release quickly and new notes steal.
 static void VoiceLimitChangesLive() {
@@ -629,6 +658,7 @@ int main() {
         {"Edo31Tunes", Edo31Tunes},
         {"VoiceLimitChangesLive", VoiceLimitChangesLive},
         {"UnrolledLoopsAreExact", UnrolledLoopsAreExact},
+        {"RepeatedControllersAreFree", RepeatedControllersAreFree},
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
     };

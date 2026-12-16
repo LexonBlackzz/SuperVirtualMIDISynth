@@ -823,7 +823,15 @@ struct Core::Impl {
     }
 
     void PushOp(uint8_t c, uint32_t frame, uint32_t ordinal) {
-        chan[c] = Snapshot(c);
+        const ChanState next = Snapshot(c);
+        // A controller resent at the value it already has changes nothing, so
+        // it does not cut the channel's voices.  Black MIDIs resend volume and
+        // expression constantly (Hypernova: 96% of its channel events).  With
+        // vibrato up an op also restarts the vibrato window, so those stay.
+        if (next.depth == 0.0f && chan[c].depth == 0.0f &&
+            std::memcmp(&next, &chan[c], sizeof(ChanState)) == 0)
+            return;
+        chan[c] = next;
         ops[c].push_back(Op{frame, ordinal, chan[c]});
     }
 
