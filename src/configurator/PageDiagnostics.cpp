@@ -105,11 +105,14 @@ std::string GpuName() {
 }
 
 // The backend the engine picks on this CPU when the config says Auto.
-const char* DetectedBackend() {
+// Only the v4 core has an AVX-512 kernel.
+const char* DetectedBackend(bool v4) {
 #ifdef _WIN32
+    if (v4 && IsProcessorFeaturePresent(41 /* PF_AVX512F_INSTRUCTIONS_AVAILABLE */)) return "AVX-512";
     if (IsProcessorFeaturePresent(40 /* PF_AVX2_INSTRUCTIONS_AVAILABLE */)) return "AVX2";
     return "SSE2";
 #elif defined(__GNUC__)
+    if (v4 && __builtin_cpu_supports("avx512f")) return "AVX-512";
     return __builtin_cpu_supports("avx2") ? "AVX2" : "SSE2";
 #else
     return "SSE2";
@@ -283,7 +286,7 @@ void DrawDiagnosticsPage(ConfigDocument& doc) {
     }
     ui::CardHeaderEnd();
     const std::string logical = std::to_string(std::thread::hardware_concurrency());
-    const std::string backend = std::string(DetectedBackend());
+    const std::string backend = std::string(DetectedBackend(w.v4Core));
     char gpuStage[96];
     if (t && t->gpu_mode == 2u)
         std::snprintf(gpuStage, sizeof(gpuStage), "On: %.0f%% of blocks, %u voices on the GPU, %u late",

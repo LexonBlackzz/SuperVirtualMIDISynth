@@ -1479,6 +1479,7 @@ CoreStats Core::Stats() const {
     return s;
 }
 const char* Core::BackendName() const { return impl_->backendName; }
+RenderBackend Core::Backend() const { return impl_->cfg.backend; }
 uint32_t Core::Threads() const { return impl_->threads; }
 
 }  // namespace svms::core

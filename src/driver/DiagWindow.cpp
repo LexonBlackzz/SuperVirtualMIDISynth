@@ -213,7 +213,8 @@ static void OnPaint(HWND hwnd) {
     DrawStat(memDC, kPadX, y, L"Note-on collapse: ", buf);
     y += kLineH;
 
-    const wchar_t* renderer = s.renderBackend == RenderBackend::AVX2 ? L"AVX2"
+    const wchar_t* renderer = s.renderBackend == RenderBackend::AVX512 ? L"AVX-512"
+        : s.renderBackend == RenderBackend::AVX2 ? L"AVX2"
         : s.renderBackend == RenderBackend::SSE2 ? L"SSE2" : L"scalar";
     wchar_t gpuText[96] = L"";
     const uint32_t gpuMode = g_gpuMode.load(std::memory_order_relaxed);

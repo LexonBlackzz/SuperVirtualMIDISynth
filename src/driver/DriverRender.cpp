@@ -1240,7 +1240,7 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
                                    self->sampleRate, self->bufferFrames,
                                    snap->masterVolume,
                                   UsesXPWaveOut(self->audioOutput),
-                                  render->GetRenderBackend(),
+                                  self->v4Core_ ? self->v4Core_->Backend() : render->GetRenderBackend(),
                                   self->RenderThreadsHere() + static_cast<uint32_t>(
                                       self->SumShards([](const Driver& c) {
                                           return c.RenderThreadsHere(); })),

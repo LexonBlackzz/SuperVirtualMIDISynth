@@ -98,6 +98,7 @@ public:
                 float* const* busRight = nullptr);
     CoreStats Stats() const;
     const char* BackendName() const;
+    RenderBackend Backend() const;
     uint32_t Threads() const;
 
     struct Impl;
