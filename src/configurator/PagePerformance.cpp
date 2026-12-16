@@ -627,6 +627,15 @@ void DrawPerformancePageV4(ConfigDocument& doc) {
         if (ui::Toggle("##halfrate", &w.halfRateTails, 0.08f)) doc.MarkDirty();
         ui::EndRow();
     }
+    {
+        const ChipDef c[] = {{"Saves a lot of CPU", ChipKind::Cpu}, {"Tails lose >6 kHz", ChipKind::Bad}};
+        ui::BeginRow("quarterRate", "Quarter-rate tails",
+                     "Fading notes render every fourth sample. Faster than half-rate tails; wins over it. "
+                     "Applies on restart.",
+                     toggle, c, 2);
+        if (ui::Toggle("##quarterrate", &w.quarterRateTails, 0.08f)) doc.MarkDirty();
+        ui::EndRow();
+    }
     ImGui::EndDisabled();
     ui::EndCard();
 

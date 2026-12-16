@@ -238,6 +238,29 @@ static bool ToFloat(const CoreFonts& f, std::vector<float>& out) {
     return true;
 }
 
+// Adds a low-rate plane (sample i at frame f x i) to `out`, Catmull-Rom
+// between samples.  The block's edge samples repeat.  Straight lines would
+// dull the tails' mids and leave images of them in the highs.
+template <uint32_t f>
+static void Upsample(const float* lo, uint32_t n, float* out) {
+    static const auto w = [] {
+        struct { float c[f][4]; } t{};
+        for (uint32_t k = 0u; k < f; ++k) {
+            const float x = float(k) / float(f), x2 = x * x, x3 = x2 * x;
+            t.c[k][0] = -0.5f * x3 + x2 - 0.5f * x;
+            t.c[k][1] = 1.5f * x3 - 2.5f * x2 + 1.0f;
+            t.c[k][2] = -1.5f * x3 + 2.0f * x2 + 0.5f * x;
+            t.c[k][3] = 0.5f * x3 - 0.5f * x2;
+        }
+        return t;
+    }();
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint32_t a = i ? i - 1u : 0u, b = i + 1u < n ? i + 1u : i, c = i + 2u < n ? i + 2u : b;
+        for (uint32_t k = 0u; k < f; ++k)
+            out[f * i + k] += w.c[k][0] * lo[a] + w.c[k][1] * lo[i] + w.c[k][2] * lo[b] + w.c[k][3] * lo[c];
+    }
+}
+
 struct Core::Impl {
     CoreConfig cfg;
     CoreFonts fonts, pendingFonts;
@@ -1050,34 +1073,36 @@ struct Core::Impl {
         ChanState st = chanStart[c];
         size_t op = 0u;
         while (op < list.size() && list[op].ordinal < startOrd) st = list[op++].state;
-        // Half-rate tails (performance mode): a fading voice no event touches
-        // this block renders every other frame, at twice the step and the
-        // squared release decay, into the job's half-rate planes; the job
-        // upsamples them once (linear).  Nothing above 12 kHz survives in it.
+        // Low-rate tails (performance mode): a fading voice no event touches
+        // this block renders every other frame (half rate: twice the step,
+        // the squared release decay) or every fourth (quarter rate) into the
+        // job's low-rate planes; the job upsamples them once.  Nothing above
+        // 12 kHz (half) or 6 kHz (quarter) survives in the tail.
         if (halfL && start == 0u && release == kNone && end >= stretchFrames && list.empty() &&
             !r && !muted && !busL && (stretchFrames & 1u) == 0u && !(v.flags & kFilter) &&
             !(vibStep != 0.0f && vibCents > 0.0f && st.depth > 0.0f) &&
             v.stage == kRelease && (v.relLeft == UINT32_MAX || v.relLeft >= 4u)) {
+            const bool quarter = quarterL && (stretchFrames & 3u) == 0u && (v.relLeft == UINT32_MAX || v.relLeft >= 8u);
+            const uint32_t f = quarter ? 4u : 2u;
             RunArgs h;
             h.samples = Samples(v);
             h.floor = floorGain;
-            h.outL = halfL;
-            h.outR = halfR;
+            h.outL = quarter ? quarterL : halfL;
+            h.outR = quarter ? quarterR : halfR;
             h.mixL = v.gainL * st.mixL;
             h.mixR = v.gainR * st.mixR;
             const float step = v.step, decay = v.releaseDecay;
-            const uint32_t rel = v.relLeft, relHalf = rel == UINT32_MAX ? rel : rel / 2u;
-            v.step = step * 2.0f;
-            v.releaseDecay = decay * decay;
-            v.relLeft = relHalf;
-            const uint32_t half = stretchFrames / 2u;
-            const uint32_t got = run(v, h, half);
+            const uint32_t rel = v.relLeft, relLow = rel == UINT32_MAX ? rel : rel / f;
+            v.step = step * float(f);
+            v.releaseDecay = quarter ? (decay * decay) * (decay * decay) : decay * decay;
+            v.relLeft = relLow;
+            const uint32_t got = run(v, h, stretchFrames / f);
             v.step = step;
             v.releaseDecay = decay;
-            if (rel != UINT32_MAX && v.stage != kDone) v.relLeft = rel - 2u * (relHalf - v.relLeft);
+            if (rel != UINT32_MAX && v.stage != kDone) v.relLeft = rel - f * (relLow - v.relLeft);
             counted += got;
             ++segs;
-            ++halfCount;
+            ++(quarter ? quarterCount : halfCount);
             if (v.stage == kDone) return false;
             v.level = v.gain * (v.gainL * st.mixL + v.gainR * st.mixR);
             return true;
@@ -1153,21 +1178,28 @@ struct Core::Impl {
     }
 
     std::atomic<uint64_t> voiceSamples{0u}, segments{0u};
-    static inline thread_local uint64_t counted = 0u, segs = 0u, halfCount = 0u;
+    static inline thread_local uint64_t counted = 0u, segs = 0u, halfCount = 0u, quarterCount = 0u;
     static inline thread_local float* halfL = nullptr;
     static inline thread_local float* halfR = nullptr;
+    static inline thread_local float* quarterL = nullptr;
+    static inline thread_local float* quarterR = nullptr;
     static inline thread_local std::vector<float> halfStore;
-    std::atomic<uint64_t> halfVoiceBlocks{0u};
+    std::atomic<uint64_t> halfVoiceBlocks{0u}, quarterVoiceBlocks{0u};
     std::atomic<uint32_t> releasing{0u}, held{0u};   // this block's voices, for diagnostics
     void RenderJob(uint32_t job, float* outL, float* outR, float* const* busL, float* const* busR) {
-        counted = segs = halfCount = 0u;
-        const uint32_t half = stretchFrames / 2u;
-        halfL = halfR = nullptr;
-        if (performance && cfg.halfRateTails && !busL) {
-            if (halfStore.size() < size_t(half) * 2u + 16u) halfStore.resize(size_t(half) * 2u + 16u);
-            std::fill(halfStore.begin(), halfStore.begin() + size_t(half) * 2u + 16u, 0.0f);
+        counted = segs = halfCount = quarterCount = 0u;
+        const uint32_t half = stretchFrames / 2u, quarter = stretchFrames / 4u;
+        halfL = halfR = quarterL = quarterR = nullptr;
+        if (performance && (cfg.halfRateTails || cfg.quarterRateTails) && !busL) {
+            const size_t need = size_t(half) * 2u + size_t(quarter) * 2u + 32u;
+            if (halfStore.size() < need) halfStore.resize(need);
+            std::fill(halfStore.begin(), halfStore.begin() + need, 0.0f);
             halfL = halfStore.data();
-            halfR = halfStore.data() + half + 8u;
+            halfR = halfL + half + 8u;
+            if (cfg.quarterRateTails) {
+                quarterL = halfR + half + 8u;
+                quarterR = quarterL + quarter + 8u;
+            }
         }
         const size_t first = size_t(job) * kJobVoices;
         const size_t last = (std::min)(items.size(), first + kJobVoices);
@@ -1204,18 +1236,10 @@ struct Core::Impl {
         }
         releasing += nReleasing;
         held += nHeld;
-        // Linear upsampling: half-rate sample i sits at frame 2i; the odd
-        // frames take the midpoint (the block's last one holds).
-        if (halfL && halfCount) {
-            for (uint32_t i = 0u; i < half; ++i) {
-                const uint32_t j = i + 1u < half ? i + 1u : i;
-                outL[2u * i] += halfL[i];
-                outR[2u * i] += halfR[i];
-                outL[2u * i + 1u] += 0.5f * (halfL[i] + halfL[j]);
-                outR[2u * i + 1u] += 0.5f * (halfR[i] + halfR[j]);
-            }
-        }
+        if (halfL && halfCount) Upsample<2u>(halfL, half, outL), Upsample<2u>(halfR, half, outR);
+        if (quarterL && quarterCount) Upsample<4u>(quarterL, quarter, outL), Upsample<4u>(quarterR, quarter, outR);
         halfVoiceBlocks += halfCount;
+        quarterVoiceBlocks += quarterCount;
         voiceSamples += counted;
         segments += segs;
     }
@@ -1704,6 +1728,7 @@ CoreStats Core::Stats() const {
     CoreStats s = impl_->stats;
     s.voiceSamples = impl_->voiceSamples.load();
     s.halfRateBlocks = impl_->halfVoiceBlocks.load();
+    s.quarterRateBlocks = impl_->quarterVoiceBlocks.load();
     s.segments = impl_->segments.load();
     s.releasing = impl_->releasing.load();
     s.held = impl_->held.load();

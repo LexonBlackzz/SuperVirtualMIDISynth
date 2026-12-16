@@ -51,6 +51,7 @@ struct CoreConfig {
     bool dropZeroLifeVictims = false;          // voices.drop_zero_life_victims
     bool keyMerge = false;                     // voices.key_merge (performance mode only)
     bool halfRateTails = false;                // voices.half_rate_tails (performance mode only)
+    bool quarterRateTails = false;             // voices.quarter_rate_tails: tails at quarter rate (performance mode only)
     uint32_t tuningEdo = 12u;                  // tuning.edo: 12 or 31 (melodic channels)
     bool unrollLoops = true;                   // short loops copied out (same output; tests turn it off)
     // Voices live and render on the GPU (Vulkan device `gpuDevice` in the
@@ -73,6 +74,7 @@ struct CoreStats {
     uint64_t voiceSamples = 0u, segments = 0u, ghostsLost = 0u;
     uint32_t capacity = 0u;                    // slots allocated now (<= the limit)
     uint64_t halfRateBlocks = 0u;              // half-rate tails: voice-blocks rendered at half rate
+    uint64_t quarterRateBlocks = 0u;           // deep tails: voice-blocks rendered at quarter rate
     uint64_t merged = 0u;                      // key merging: note-ons joined to a recent one
     uint32_t releasing = 0u, held = 0u;        // last block: voices releasing / held by a pedal
     bool gpu = false;                          // voices render on the GPU

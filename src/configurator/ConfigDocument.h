@@ -151,6 +151,7 @@ struct ConfigValues {
     bool dropZeroLifeVictims = false;
     bool keyMerge = false;
     bool halfRateTails = false;
+    bool quarterRateTails = false;
     // Experimental: pick steal victims from a bounded sample of voices instead
     // of the quietest one (needs restart).
     bool sampledSteal = false;

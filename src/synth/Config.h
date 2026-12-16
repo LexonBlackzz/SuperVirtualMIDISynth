@@ -172,6 +172,8 @@ struct EngineConfig {
     // v4 core, Performance mode only: fading voices render at half rate
     // (nothing above 12 kHz in them).  Applied at engine init.  Off by default.
     bool halfRateTails;
+    // The same at quarter rate (nothing above 6 kHz); wins over half rate.
+    bool quarterRateTails;
     // Experimental: staged steal relaunches with deferred ghost copies (bit-
     // identical audio). Applied at engine init. Off by default.
     bool launchStaging;
