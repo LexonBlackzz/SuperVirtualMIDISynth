@@ -46,6 +46,11 @@ public:
 
     // Returns false once the user has asked to quit.
     virtual bool PumpEvents() = 0;
+    // True once after the user asked to close while the config has unsaved
+    // edits; the window stays open until the app calls Quit().
+    virtual bool TakeCloseRequest() = 0;
+    // Closes the window (ends PumpEvents) without asking.
+    virtual void Quit() = 0;
     virtual bool IsMinimized() const = 0;
     virtual void WaitForEvent() = 0;
     virtual void SetTitle(const wchar_t* title) = 0;
