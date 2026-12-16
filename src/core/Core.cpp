@@ -14,6 +14,8 @@
 // cleared at its frame.
 #include "core/Core.h"
 
+#include "core/Gpu.h"
+#include "core/GpuLayout.h"
 #include "core/Kernel.h"
 #include "core/Launch.h"
 #include "render/Envelope.h"
@@ -29,8 +31,10 @@
 #include <mutex>
 #include <cmath>
 #include <cstdio>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -97,6 +101,29 @@ struct Op {
 };
 
 struct Retire { uint32_t slot; };
+
+// The GPU stage's shader reads these records and rules through GpuLayout.h.
+#define SVMS_GV(field, word) static_assert(offsetof(Voice, field) == 4u * (word), "GpuLayout.h: Voice::" #field);
+SVMS_GV(pos, GV_POS) SVMS_GV(step, GV_STEP) SVMS_GV(baseStep, GV_BASESTEP) SVMS_GV(bendScale, GV_BENDSCALE)
+SVMS_GV(gain, GV_GAIN) SVMS_GV(target, GV_TARGET) SVMS_GV(sustain, GV_SUSTAIN) SVMS_GV(attackStep, GV_ATTACKSTEP)
+SVMS_GV(decaySlope, GV_DECAYSLOPE) SVMS_GV(releaseDecay, GV_RELEASEDECAY) SVMS_GV(left, GV_LEFT)
+SVMS_GV(relLeft, GV_RELLEFT) SVMS_GV(attack, GV_ATTACK) SVMS_GV(hold, GV_HOLD) SVMS_GV(decay, GV_DECAY)
+SVMS_GV(start, GV_START) SVMS_GV(end, GV_END) SVMS_GV(loopStart, GV_LOOPSTART) SVMS_GV(loopEnd, GV_LOOPEND)
+SVMS_GV(gainL, GV_GAINL) SVMS_GV(gainR, GV_GAINR) SVMS_GV(fa0, GV_FA0) SVMS_GV(fb1, GV_FB1) SVMS_GV(fb2, GV_FB2)
+SVMS_GV(z1, GV_Z1) SVMS_GV(z2, GV_Z2) SVMS_GV(level, GV_LEVEL)
+#undef SVMS_GV
+static_assert(offsetof(Voice, stage) == 4u * GV_BYTES && offsetof(Voice, loop) == 4u * GV_BYTES + 1u &&
+              offsetof(Voice, channel) == 4u * GV_BYTES + 2u && offsetof(Voice, flags) == 4u * GV_BYTES + 3u,
+              "GpuLayout.h: the voice's byte word");
+static_assert(sizeof(Voice) == 4u * GV_VOICE_WORDS, "GpuLayout.h: Voice size");
+static_assert(kDelay == GS_DELAY && kAttack == GS_ATTACK && kHold == GS_HOLD && kDecay == GS_DECAY &&
+              kSustain == GS_SUSTAIN && kRelease == GS_RELEASE && kDone == GS_DONE, "GpuLayout.h: stages");
+static_assert(kFilter == GF_FILTER && kReleaseKillsLoop == GF_RELEASE_KILLS_LOOP, "GpuLayout.h: flags");
+static_assert(kGhostFadeFrames == G_GHOST_FADE && kVibratoWindow == G_VIBRATO_WINDOW && kNone == G_NONE,
+              "GpuLayout.h: constants");
+static_assert(sizeof(ChanState) == 4u * GI_CHAN_WORDS && sizeof(Op) == 4u * GI_OP_WORDS &&
+              offsetof(Op, state) == 8u && kChannelCount == G_CHANNELS, "GpuLayout.h: channel state");
+static_assert(sizeof(GpuPush) == 19u * 4u, "Gpu.comp push constants");
 
 // Persistent render threads.  The caller runs jobs too; every thread mixes
 // into its own planes, summed into the output in thread order afterwards.
@@ -274,6 +301,13 @@ struct Core::Impl {
     float floorGain = kVoiceRetireThreshold;
     RunFn run = nullptr;
     const char* backendName = "scalar";
+    // GPU stage: every voice and ghost lives on the GPU (see Gpu.comp).  The
+    // records here keep what the plan reads (static fields, and stage and
+    // level read back after each block).
+    std::unique_ptr<Gpu> gpu;
+    std::string gpuError;
+    std::vector<uint32_t> gpuPatches;   // key-merge gain changes this block
+    uint32_t gpuPrevGhosts = 0u;
     NoteOnAdmit admit = nullptr;
     void* admitUser = nullptr;
 
@@ -536,6 +570,7 @@ struct Core::Impl {
         Ghost g;
         g.v = hot[s];
         const bool touched = stamp[s] == block;
+        g.gpuSrc = touched && startOrdinal[s] != 0u ? kNone : s;   // launched this block: not on the GPU yet
         g.startFrame = touched ? startFrame[s] : 0u;
         g.startOrdinal = touched ? startOrdinal[s] : 0u;
         g.releaseFrame = touched ? releaseFrame[s] : kNone;
@@ -778,6 +813,7 @@ struct Core::Impl {
             v.gainL *= boost;
             v.gainR *= boost;
             v.level *= boost;
+            if (gpu) gpuPatches.push_back(s);
             any = true;
         }
         if (!any) return false;   // the note was released or stolen: launch anew
@@ -1257,11 +1293,16 @@ struct Core::Impl {
         items.clear();
         items.insert(items.end(), active.begin(), active.end());
         for (uint32_t g = 0u; g < ghosts.size(); ++g) items.push_back(g | 0x80000000u);
-        const uint32_t jobs = uint32_t((items.size() + kJobVoices - 1u) / kJobVoices);
+        uint32_t jobs = uint32_t((items.size() + kJobVoices - 1u) / kJobVoices);
         if (retired.size() < (std::max)(jobs, 1u)) retired.resize((std::max)(jobs, 1u));
         releasing = 0u;
         held = 0u;
-        if (jobs) workers.Run(jobs, frames, &JobThunk, this, L, R, busL, busR);
+        if (gpu) {
+            jobs = 1u;
+            GpuRender(L, R, busL, busR);
+        } else if (jobs) {
+            workers.Run(jobs, frames, &JobThunk, this, L, R, busL, busR);
+        }
 
         const auto rendered = std::chrono::steady_clock::now();
         stats.renderSeconds += std::chrono::duration<double>(rendered - planned).count();
@@ -1270,7 +1311,8 @@ struct Core::Impl {
             for (uint32_t s : retired[j]) Free(s);
         Compact();
         size_t keep = 0u;
-        for (Ghost& g : ghosts) {
+        for (size_t i = 0u; i < ghosts.size(); ++i) {
+            Ghost& g = ghosts[i];
             if (g.kill || g.fadeLeft == 0u) continue;
             if (g.endFrame < frames) {
                 const uint32_t used = frames - g.endFrame;
@@ -1281,9 +1323,11 @@ struct Core::Impl {
             g.startOrdinal = 0u;
             g.releaseFrame = kNone;   // applied during the render
             g.endFrame = 0u;
+            g.gpuSrc = GI_GHOST | uint32_t(i);
             ghosts[keep++] = g;
         }
         ghosts.resize(keep);
+        gpuPrevGhosts = uint32_t(keep);
         for (uint8_t c = 0; c < kChannelCount; ++c) chan[c] = Snapshot(c);
         framesDone += frames;
         stats.active = uint32_t(active.size());
@@ -1295,6 +1339,156 @@ struct Core::Impl {
         stats.postSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - rendered).count();
     }
     uint64_t lastOffered = 0u, lastAdmitted = 0u, lastOthers = 0u;
+
+    // Renders the stretch's voices and ghosts on the GPU: one input buffer
+    // (GpuLayout.h), one submit, then the mix and each item's stage and level.
+    std::vector<uint32_t> gpuExt;   // item behind each extended record
+    void GpuRender(float* L, float* R, float* const* busL, float* const* busR) {
+        const uint32_t frames = stretchFrames;
+        std::vector<uint32_t>& gone = retired[0];
+        gone.clear();
+        // Items: those with events this block (and every ghost) get a record.
+        gpuExt.clear();
+        uint32_t nPlain = 0u, nUploads = uint32_t(gpuPatches.size());
+        for (uint32_t s : active) {
+            if (stamp[s] == block) {
+                gpuExt.push_back(s);
+                if (startOrdinal[s] != 0u) ++nUploads;
+            } else {
+                ++nPlain;
+            }
+        }
+        for (uint32_t g = 0u; g < ghosts.size(); ++g) {
+            gpuExt.push_back(g | GI_GHOST);
+            if (ghosts[g].gpuSrc == kNone) ++nUploads;
+        }
+        size_t nOps = 0u;
+        for (const std::vector<Op>& o : ops) nOps += o.size();
+        GpuPush p;
+        p.frames = frames;
+        p.nExt = uint32_t(gpuExt.size());
+        p.nItems = p.nExt + nPlain;
+        p.nGhosts = uint32_t(ghosts.size());
+        p.nUploads = nUploads;
+        p.planes = busL ? 2u * kChannelCount : 2u;
+        p.oPlain = p.nExt * GI_EXT_WORDS;
+        p.oGhost = p.oPlain + nPlain;
+        p.oUpload = p.oGhost + p.nGhosts;
+        p.oChan = p.oUpload + nUploads * GI_UPLOAD_WORDS;
+        p.oOps = p.oChan + kChannelCount * GI_CHAN_WORDS + kChannelCount + 1u;
+        p.oRead = p.planes * frames;
+        p.floorGain = floorGain;
+        p.fastDecay = fastReleaseDecay;
+        p.fastFrames = fastReleaseFrames;
+        uint32_t* in = gpu->Input(size_t(p.oOps) + nOps * GI_OP_WORDS);
+        if (!in) { GpuLost(); return; }
+        auto record = [&](uint32_t* to, const Voice& v, float vibCents, float vibStep, float vibPhase, uint32_t vibDelay) {
+            std::memcpy(to, &v, sizeof(Voice));
+            std::memcpy(to + GV_VIBCENTS, &vibCents, 4u);
+            std::memcpy(to + GV_VIBSTEP, &vibStep, 4u);
+            std::memcpy(to + GV_VIBPHASE, &vibPhase, 4u);
+            to[GV_VIBDELAY] = vibDelay;
+        };
+        uint32_t* up = in + p.oUpload;
+        for (uint32_t i = 0u; i < p.nExt; ++i) {
+            uint32_t* r = in + size_t(i) * GI_EXT_WORDS;
+            const uint32_t item = gpuExt[i];
+            if (item & GI_GHOST) {
+                const Ghost& g = ghosts[item & ~GI_GHOST];
+                const uint32_t rec[GI_EXT_WORDS] = {item, g.startFrame, g.startOrdinal, g.releaseFrame, g.endFrame,
+                                                    g.fadeLeft, (g.fastRelease ? GI_FAST : 0u) | (g.kill ? GI_KILL : 0u), 0u};
+                std::memcpy(r, rec, sizeof(rec));
+            } else {
+                const uint32_t rec[GI_EXT_WORDS] = {item, startFrame[item], startOrdinal[item], releaseFrame[item], kNone,
+                                                    0u, (fastRelease[item] ? GI_FAST : 0u) | (mute[item] ? GI_MUTE : 0u), 0u};
+                std::memcpy(r, rec, sizeof(rec));
+                if (startOrdinal[item] != 0u) {   // launched this block: the whole record goes up
+                    const VoiceCold& c = cold[item];
+                    up[0] = item;
+                    record(up + 1, hot[item], c.vibCents, c.vibStep, c.vibPhase, c.vibDelay);
+                    up += GI_UPLOAD_WORDS;
+                }
+            }
+        }
+        for (uint32_t s : gpuPatches) {
+            up[0] = (activePos[s] != kNone && !(stamp[s] == block && startOrdinal[s] != 0u)) ? (s | GI_PATCH) : kNone;
+            record(up + 1, hot[s], 0.0f, 0.0f, 0.0f, 0u);
+            up += GI_UPLOAD_WORDS;
+        }
+        gpuPatches.clear();
+        uint32_t* plain = in + p.oPlain;
+        for (uint32_t s : active)
+            if (stamp[s] != block) *plain++ = s;
+        for (uint32_t g = 0u; g < p.nGhosts; ++g) {
+            const Ghost& gh = ghosts[g];
+            if (gh.gpuSrc != kNone) { in[p.oGhost + g] = gh.gpuSrc; continue; }
+            in[p.oGhost + g] = GI_INLINE | uint32_t((up - (in + p.oUpload)) / GI_UPLOAD_WORDS);
+            up[0] = kNone;
+            record(up + 1, gh.v, gh.vibCents, gh.vibStep, gh.vibPhase, gh.vibDelay);
+            up += GI_UPLOAD_WORDS;
+        }
+        std::memcpy(in + p.oChan, chanStart, sizeof(chanStart));
+        uint32_t* opStart = in + p.oChan + kChannelCount * GI_CHAN_WORDS;
+        uint32_t* o = in + p.oOps;
+        uint32_t at = 0u;
+        for (uint32_t c = 0u; c < kChannelCount; ++c) {
+            opStart[c] = at;
+            if (!ops[c].empty()) std::memcpy(o + size_t(at) * GI_OP_WORDS, ops[c].data(), ops[c].size() * sizeof(Op));
+            at += uint32_t(ops[c].size());
+        }
+        opStart[kChannelCount] = at;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!gpu->Run(p, uint32_t(hot.size()), gpuPrevGhosts)) { GpuLost(); return; }
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * cfg.sampleRate > frames)
+            ++stats.gpuLate;
+
+        const uint32_t* out = gpu->Output();
+        const float* mix = reinterpret_cast<const float*>(out);
+        if (busL) {
+            for (uint32_t c = 0u; c < kChannelCount; ++c)
+                for (uint32_t i = 0u; i < frames; ++i) {
+                    busL[c][i] += mix[(2u * c) * frames + i];
+                    busR[c][i] += mix[(2u * c + 1u) * frames + i];
+                }
+        } else {
+            for (uint32_t i = 0u; i < frames; ++i) { L[i] += mix[i]; R[i] += mix[frames + i]; }
+        }
+        const uint32_t* back = out + p.oRead;
+        uint32_t nReleasing = 0u, nHeld = 0u;
+        auto voice = [&](uint32_t s, const uint32_t* r) {
+            if (!(r[1] & 256u)) { gone.push_back(s); return; }
+            Voice& v = hot[s];
+            std::memcpy(&v.level, r, 4u);
+            v.stage = uint8_t(r[1] & 255u);
+            rank[s] = Rank(v);
+            nReleasing += v.stage == kRelease;
+            nHeld += (v.flags & (kHeldSustain | kHeldSostenuto)) != 0u;
+        };
+        for (uint32_t i = 0u; i < p.nExt; ++i) {
+            const uint32_t item = gpuExt[i];
+            const uint32_t* r = back + size_t(i) * GO_WORDS;
+            if (!(item & GI_GHOST)) { voice(item, r); continue; }
+            if (!(r[1] & 256u)) { Ghost& g = ghosts[item & ~GI_GHOST]; g.fadeLeft = 0u; g.kill = true; }
+        }
+        uint32_t i = p.nExt;
+        for (uint32_t s : active)
+            if (stamp[s] != block) voice(s, back + size_t(i++) * GO_WORDS);
+        releasing += nReleasing;
+        held += nHeld;
+        voiceSamples += uint64_t(p.nItems) * frames;   // what the GPU had to walk
+        segments += p.nItems;
+    }
+
+    // The device is gone: its voices go with it, and the core goes on on the
+    // CPU from silence.
+    void GpuLost() {
+        gpu.reset();
+        gpuError = "the GPU stopped responding; its voices were dropped";
+        for (size_t i = active.size(); i-- > 0u;) if (Live(i)) Free(active[i]);
+        Compact();
+        ghosts.clear();
+        retired[0].clear();
+    }
 
     void ResetAll() {
         for (size_t i = active.size(); i-- > 0u;) if (Live(i)) Free(active[i]);
@@ -1349,6 +1543,19 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     m.backendName = b == RenderBackend::AVX512 ? "avx512" : b == RenderBackend::AVX2 ? "avx2"
                   : b == RenderBackend::SSE2 ? "sse2" : "scalar";
     m.cfg.backend = b;
+    if (m.cfg.gpu) {
+        if (m.cfg.rotationMode != 0u) {
+            m.gpuError = "phase rotation renders on the CPU";
+        } else {
+            m.gpu = Gpu::Create(m.cfg.gpuDevice, m.gpuError);
+            if (m.gpu && !m.gpu->SetSamples(fonts.samples, fonts.frames)) {
+                m.gpu.reset();
+                m.gpuError = "the sample store does not fit on the GPU";
+            }
+            // The GPU reads the plain store; unrolled loops only help the CPU kernels.
+            if (m.gpu) m.cfg.unrollLoops = false;
+        }
+    }
     if (!m.Allocate((std::min)(m.cfg.maxVoices, (std::max)(1u, config.initialVoices)))) return false;
     m.ResetChannels();
     BuildVelocityTable(m.channels, m.live, m.velGain);
@@ -1424,6 +1631,10 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
             m.launchedLayers.clear();
             m.unrolled.clear();
             std::vector<float>().swap(m.unroll);
+            if (m.gpu && !m.gpu->SetSamples(m.fonts.samples, m.fonts.frames)) {
+                m.GpuLost();
+                m.gpuError = "the sample store does not fit on the GPU";
+            }
         }
         if (m.pendingVoices != 0u && m.pendingVoices != m.cfg.maxVoices) {
             const uint32_t start = (std::max)(1u, m.cfg.initialVoices);
@@ -1476,9 +1687,11 @@ CoreStats Core::Stats() const {
     s.releasing = impl_->releasing.load();
     s.held = impl_->held.load();
     s.capacity = uint32_t(impl_->hot.size());
+    s.gpu = impl_->gpu != nullptr;
     return s;
 }
-const char* Core::BackendName() const { return impl_->backendName; }
+const char* Core::BackendName() const { return impl_->gpu ? impl_->gpu->Name() : impl_->backendName; }
+const char* Core::GpuError() const { return impl_->gpuError.c_str(); }
 RenderBackend Core::Backend() const { return impl_->cfg.backend; }
 uint32_t Core::Threads() const { return impl_->threads; }
 

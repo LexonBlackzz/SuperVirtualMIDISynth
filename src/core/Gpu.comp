@@ -1,0 +1,415 @@
+// The v4 GPU stage: the per-voice render of Core.cpp (RenderItem) and
+// Kernel.inl (Frame, Envelope) for one voice or ghost per thread.  Every
+// function below is a line-for-line copy of its CPU twin at the scalar
+// kernel's one frame per step; keep them in step (svms_v4_core_tests runs
+// every scenario on both and compares).
+//
+// One shader, four kernels picked by MODE:
+//   0  copy this block's ghosts into the current ghost bank
+//   1  write uploaded records (launches, gain patches) into the voice slots
+//   2  render: every thread walks its item over the block, frame by frame;
+//      frames are summed per subgroup, per workgroup, then per group plane
+//   3  sum the group planes in order into the output
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_GOOGLE_include_directive : require
+#include "GpuLayout.h"
+
+layout(local_size_x = G_GROUP) in;
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(push_constant) uniform Push {
+    uint frames, nExt, nItems, nGhosts, nUploads, groups, passes, planes;
+    uint oPlain, oGhost, oUpload, oChan, oOps, oRead, prevBase, curBase;
+    float floorGain, fastDecay;
+    uint fastFrames;
+};
+
+layout(std430, binding = 0) readonly buffer Samples { uint smp[]; };   // int16 pairs
+layout(std430, binding = 1) buffer State { uint st[]; };               // slots | ghosts | ghosts
+layout(std430, binding = 2) readonly buffer Input { uint inp[]; };
+layout(std430, binding = 3) buffer Partial { float part[]; };
+layout(std430, binding = 4) buffer Output { uint outp[]; };
+
+// ------------------------------------------------------------------ voice
+struct V {
+    uint64_t pos;
+    float step, baseStep, bendScale, gain, target, sustain, attackStep, decaySlope, releaseDecay;
+    uint left, relLeft, attack, hold, decay, start, end, loopStart, loopEnd;
+    float gainL, gainR, fa0, fb1, fb2, z1, z2, level;
+    uint stage, loop, channel, flags;
+};
+V v;
+
+#define F(o) uintBitsToFloat(st[base + o])
+void Load(uint base) {
+    v.pos = uint64_t(st[base + GV_POS]) | (uint64_t(st[base + GV_POS + 1]) << 32);
+    v.step = F(GV_STEP); v.baseStep = F(GV_BASESTEP); v.bendScale = F(GV_BENDSCALE);
+    v.gain = F(GV_GAIN); v.target = F(GV_TARGET); v.sustain = F(GV_SUSTAIN);
+    v.attackStep = F(GV_ATTACKSTEP); v.decaySlope = F(GV_DECAYSLOPE); v.releaseDecay = F(GV_RELEASEDECAY);
+    v.left = st[base + GV_LEFT]; v.relLeft = st[base + GV_RELLEFT];
+    v.attack = st[base + GV_ATTACK]; v.hold = st[base + GV_HOLD]; v.decay = st[base + GV_DECAY];
+    v.start = st[base + GV_START]; v.end = st[base + GV_END];
+    v.loopStart = st[base + GV_LOOPSTART]; v.loopEnd = st[base + GV_LOOPEND];
+    v.gainL = F(GV_GAINL); v.gainR = F(GV_GAINR);
+    v.fa0 = F(GV_FA0); v.fb1 = F(GV_FB1); v.fb2 = F(GV_FB2); v.z1 = F(GV_Z1); v.z2 = F(GV_Z2);
+    v.level = F(GV_LEVEL);
+    const uint b = st[base + GV_BYTES];
+    v.stage = b & 255u; v.loop = (b >> 8) & 255u; v.channel = (b >> 16) & 255u; v.flags = b >> 24;
+}
+#undef F
+#define S(o, x) st[base + o] = floatBitsToUint(x)
+// Writes back what a render can change.
+void Store(uint base) {
+    st[base + GV_POS] = uint(v.pos); st[base + GV_POS + 1] = uint(v.pos >> 32);
+    S(GV_STEP, v.step); S(GV_GAIN, v.gain); S(GV_RELEASEDECAY, v.releaseDecay);
+    st[base + GV_LEFT] = v.left; st[base + GV_RELLEFT] = v.relLeft;
+    S(GV_Z1, v.z1); S(GV_Z2, v.z2); S(GV_LEVEL, v.level);
+    st[base + GV_BYTES] = v.stage | (v.loop << 8) | (v.channel << 16) | (v.flags << 24);
+}
+#undef S
+
+// ---------------------------------------------------- Kernel.h / Kernel.inl
+uint Index(uint64_t p) { return uint(p >> 32); }
+float Weight(uint64_t p) { return float(uint(p) >> 8) * (1.0 / 16777216.0); }
+float Sample(uint i) {
+    const uint w = smp[i >> 1];
+    return float((i & 1u) != 0u ? int(w) >> 16 : int(w << 16) >> 16) * (1.0 / 32768.0);
+}
+// uint64_t(double(s) * 2^32), without doubles: s = m 2^e exactly.
+uint64_t StepFx(float s) {
+    int e;
+    const float m = frexp(s, e);
+    const uint64_t mi = uint64_t(m * 16777216.0);
+    const int sh = e + 8;
+    return sh >= 0 ? mi << sh : mi >> (-sh);
+}
+
+void EnterStage(uint from) {
+    if (from <= GS_ATTACK && v.attack != 0u) { v.stage = GS_ATTACK; v.left = v.attack; return; }
+    if (from <= GS_HOLD && v.hold != 0u) { v.stage = GS_HOLD; v.left = v.hold; v.gain = v.target; return; }
+    if (from <= GS_DECAY && v.decay != 0u) { v.stage = GS_DECAY; v.left = v.decay; v.gain = v.target; return; }
+    v.stage = GS_SUSTAIN;
+    if (from <= GS_DECAY) v.gain = v.target;
+    v.left = 0u;
+}
+
+bool Envelope() {
+    switch (v.stage) {
+    case GS_DELAY:
+        if (--v.left == 0u) EnterStage(GS_ATTACK);
+        return false;
+    case GS_ATTACK:
+        v.gain += v.attackStep;
+        if (v.gain > v.target) v.gain = v.target;
+        if (--v.left == 0u) { v.gain = v.target; EnterStage(GS_HOLD); }
+        return false;
+    case GS_HOLD:
+        if (--v.left == 0u) EnterStage(GS_DECAY);
+        return false;
+    case GS_DECAY:
+        v.gain *= v.decaySlope;
+        if (v.gain < v.sustain) v.gain = v.sustain;
+        if (--v.left == 0u) { v.gain = v.sustain; v.stage = GS_SUSTAIN; }
+        return false;
+    case GS_RELEASE:
+        v.gain *= v.releaseDecay;
+        if (v.relLeft == G_NONE) return v.gain < floorGain;
+        return --v.relLeft == 0u;
+    default:
+        return false;
+    }
+}
+
+// One frame: the sample before mix gains in x; false when the sample ran out.
+bool Frame(uint64_t step, out float x, out bool done) {
+    x = 0.0;
+    done = false;
+    uint idx = Index(v.pos);
+    if (idx + 1u >= v.end) {
+        if (v.loop == 0u) { done = true; return false; }
+        v.pos = uint64_t(v.loopStart) << 32;
+        idx = v.loopStart;
+    }
+    uint next = idx + 1u;
+    if (v.loop != 0u && next >= v.loopEnd) next = v.loopStart;
+    if (next >= v.end) next = v.end - 1u;
+    const float w = Weight(v.pos);
+    const float s0 = Sample(v.start + idx);
+    const float s1 = Sample(v.start + next);
+    precise float s = s0 + (s1 - s0) * w;
+    if ((v.flags & GF_FILTER) != 0u) {
+        precise float y = s * v.fa0 + v.z1;
+        precise float z1 = s * (2.0 * v.fa0) + v.z2 - v.fb1 * y;
+        precise float z2 = s * v.fa0 - v.fb2 * y;
+        v.z1 = z1;
+        v.z2 = z2;
+        s = y;
+    }
+    done = Envelope();
+    precise float g = s * v.gain;
+    x = g;
+    v.pos += step;
+    if (v.loop != 0u && Index(v.pos) >= v.loopEnd) {
+        const uint64_t span = uint64_t(v.loopEnd - v.loopStart) << 32;
+        v.pos -= span * ((v.pos - (uint64_t(v.loopStart) << 32)) / span);
+    }
+    return true;
+}
+
+// ------------------------------------------------------------ RenderItem
+float ChanF(uint c, uint k) { return uintBitsToFloat(inp[oChan + c * GI_CHAN_WORDS + k]); }
+float OpF(uint o, uint k) { return uintBitsToFloat(inp[oOps + o * GI_OP_WORDS + 2u + k]); }
+uint OpBegin(uint c) { return inp[oChan + G_CHANNELS * GI_CHAN_WORDS + c]; }
+
+// The item's walk (Core.cpp RenderItem), advanced one frame per call.
+float semis, ratioC, mixLc, mixRc, depth;   // channel state `st`
+uint op, opEnd, cursor, stopF, next, window, endF, fadeLeft, releaseF, itemFlags;
+uint64_t stepFx;
+float ratio, vibCents, vibStep, vibPhase, fade, fadeStep, mixL, mixR;
+uint vibDelay, fadeEnd;
+bool released, vib, fading, live, finished;
+
+void TakeOp(uint o) {
+    semis = OpF(o, 0u); ratioC = OpF(o, 1u); mixLc = OpF(o, 2u); mixRc = OpF(o, 3u); depth = OpF(o, 4u);
+}
+float Ratio() { return v.bendScale == 1.0 ? ratioC : pow(2.0, semis * v.bendScale / 12.0); }
+float VibratoStep(float step, float cents) {
+    if (vibDelay != 0u) return step;
+    const float t = vibPhase * 4.0;
+    const float tri = t < 1.0 ? t : (t < 3.0 ? 2.0 - t : t - 4.0);
+    return step * exp2(cents * tri / 1200.0);
+}
+void AdvanceLfo(uint n) {
+    if (vibDelay >= n) { vibDelay -= n; return; }
+    n -= vibDelay;
+    vibDelay = 0u;
+    precise float ph = vibPhase + vibStep * float(n);
+    vibPhase = ph;
+    vibPhase -= floor(vibPhase);
+}
+
+void Level() {
+    precise float l = v.gain * (v.gainL * mixLc + v.gainR * mixRc);
+    v.level = l;
+}
+
+// The top of RenderItem's segment loop at `cursor`.
+void Boundary() {
+    if (!released && cursor >= releaseF) {
+        if (v.stage != GS_RELEASE) {
+            v.stage = GS_RELEASE;
+            if ((itemFlags & GI_FAST) != 0u) { v.relLeft = fastFrames; v.releaseDecay = fastDecay; }
+            if ((v.flags & GF_RELEASE_KILLS_LOOP) != 0u) v.loop = 0u;
+        }
+        released = true;
+    }
+    bool changed = false;
+    while (op < opEnd && inp[oOps + op * GI_OP_WORDS] <= cursor && cursor < stopF) { TakeOp(op++); changed = true; }
+    if (changed) { ratio = Ratio(); v.step = v.baseStep * ratio; window = 0u; }
+    if (cursor >= stopF) {
+        // Main walk over: the level for the steal score, then a ghost's fade.
+        Level();
+        live = false;
+        if (endF >= frames) return;   // carried on: nothing after the block
+        if ((itemFlags & GI_KILL) != 0u || fadeLeft == 0u) { finished = true; return; }
+        fading = true;
+        live = true;
+        fadeEnd = stopF + min(fadeLeft, frames - stopF);
+        mixL = v.gainL * mixLc;
+        mixR = v.gainR * mixRc;
+        fade = float(fadeLeft) / float(G_GHOST_FADE);
+        fadeStep = 1.0 / float(G_GHOST_FADE);
+        stepFx = StepFx(v.step);
+        return;
+    }
+    next = stopF;
+    if (!released && releaseF < next) next = releaseF;
+    if (op < opEnd && inp[oOps + op * GI_OP_WORDS] < next) next = inp[oOps + op * GI_OP_WORDS];
+    if (vib && depth > 0.0) {
+        if (window == 0u) {
+            window = G_VIBRATO_WINDOW;
+            v.step = VibratoStep(v.baseStep * ratio, depth * vibCents);
+        }
+        if (cursor + window < next) next = cursor + window;
+    } else if (window != 0u) {
+        window = 0u;
+        v.step = v.baseStep * ratio;
+    }
+    mixL = v.gainL * mixLc;
+    mixR = v.gainR * mixRc;
+    stepFx = StepFx(v.step);
+    live = true;
+}
+
+// Ends the segment [cursor, next) and opens the next one.
+void SegmentEnd() {
+    const uint want = next - cursor;
+    if (vib) {
+        AdvanceLfo(want);
+        window -= want < window ? want : window;
+    }
+    cursor = next;
+    Boundary();
+}
+
+void Step(uint f, out float x) {
+    x = 0.0;
+    if (!fading && live && f == next) SegmentEnd();
+    if (!live) return;
+    if (fading && f >= fadeEnd) { live = false; return; }
+    if (!fading && f < cursor) return;   // before the start frame
+    float s;
+    bool done;
+    const bool produced = Frame(stepFx, s, done);
+    if (produced && (fading || (itemFlags & GI_MUTE) == 0u)) {
+        precise float y = s * fade;
+        x = y;
+    }
+    if (fading) fade -= fadeStep;
+    if (done) { v.stage = GS_DONE; live = false; finished = true; }
+}
+
+shared float sh[2u * G_CHANNELS * G_MAX_SUBGROUPS * G_TILE];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint gid = gl_GlobalInvocationID.x;
+    if (MODE == 0u) {
+        if (gid >= nGhosts) return;
+        const uint src = inp[oGhost + gid];
+        const uint to = (curBase + gid) * GV_WORDS;
+        if ((src & GI_GHOST) != 0u) {
+            const uint from = (prevBase + (src & ~GI_GHOST)) * GV_WORDS;
+            for (uint k = 0u; k < GV_WORDS; ++k) st[to + k] = st[from + k];
+        } else if ((src & GI_INLINE) != 0u) {
+            const uint from = oUpload + (src & ~GI_INLINE) * GI_UPLOAD_WORDS + 1u;
+            for (uint k = 0u; k < GV_WORDS; ++k) st[to + k] = inp[from + k];
+        } else {
+            for (uint k = 0u; k < GV_WORDS; ++k) st[to + k] = st[src * GV_WORDS + k];
+        }
+        return;
+    }
+    if (MODE == 1u) {
+        if (gid >= nUploads) return;
+        const uint rec = oUpload + gid * GI_UPLOAD_WORDS;
+        const uint slot = inp[rec];
+        if (slot == G_NONE) return;
+        if ((slot & GI_PATCH) != 0u) {
+            const uint to = (slot & ~GI_PATCH) * GV_WORDS;
+            st[to + GV_GAINL] = inp[rec + 1u + GV_GAINL];
+            st[to + GV_GAINR] = inp[rec + 1u + GV_GAINR];
+            st[to + GV_LEVEL] = inp[rec + 1u + GV_LEVEL];
+            return;
+        }
+        for (uint k = 0u; k < GV_WORDS; ++k) st[slot * GV_WORDS + k] = inp[rec + 1u + k];
+        return;
+    }
+    if (MODE == 3u) {
+        if (gid >= planes * frames) return;
+        float sum = 0.0;
+        for (uint g = 0u; g < groups; ++g) sum += part[g * planes * frames + gid];
+        outp[gid] = floatBitsToUint(sum);
+        return;
+    }
+
+    // MODE 2: render.
+    const uint sg = gl_SubgroupID, nsg = gl_NumSubgroups;
+    for (uint pass = 0u; pass < passes; ++pass) {
+        const uint item = (pass * groups + gl_WorkGroupID.x) * G_GROUP + t;
+        bool have = item < nItems;
+        uint base = 0u, start = 0u, startOrd = 0u;
+        releaseF = G_NONE; endF = G_NONE; fadeLeft = 0u; itemFlags = 0u;
+        if (have) {
+            uint index;
+            if (item < nExt) {
+                const uint r = item * GI_EXT_WORDS;
+                index = inp[r];
+                start = inp[r + 1u]; startOrd = inp[r + 2u]; releaseF = inp[r + 3u];
+                endF = inp[r + 4u]; fadeLeft = inp[r + 5u]; itemFlags = inp[r + 6u];
+            } else {
+                index = inp[oPlain + item - nExt];
+            }
+            base = ((index & GI_GHOST) != 0u ? curBase + (index & ~GI_GHOST) : index) * GV_WORDS;
+            Load(base);
+            vibCents = uintBitsToFloat(st[base + GV_VIBCENTS]);
+            vibStep = uintBitsToFloat(st[base + GV_VIBSTEP]);
+            vibPhase = uintBitsToFloat(st[base + GV_VIBPHASE]);
+            vibDelay = st[base + GV_VIBDELAY];
+            const uint c = v.channel;
+            semis = ChanF(c, 0u); ratioC = ChanF(c, 1u); mixLc = ChanF(c, 2u); mixRc = ChanF(c, 3u); depth = ChanF(c, 4u);
+            op = OpBegin(c);
+            opEnd = OpBegin(c + 1u);
+            while (op < opEnd && inp[oOps + op * GI_OP_WORDS + 1u] < startOrd) TakeOp(op++);
+            released = releaseF == G_NONE;
+            cursor = start;
+            stopF = min(endF, frames);
+            ratio = Ratio();
+            window = 0u;
+            vib = vibStep != 0.0 && vibCents > 0.0;
+            fading = false;
+            finished = false;
+            fade = 1.0;
+            fadeStep = 0.0;
+            Boundary();
+        } else {
+            live = false;
+        }
+        const uint ch = have ? v.channel : G_NONE;
+        for (uint f0 = 0u; f0 < frames; f0 += G_TILE) {
+            for (uint k = 0u; k < G_TILE; ++k) {
+                float x = 0.0;
+                if (have && f0 + k < frames) Step(f0 + k, x);
+                const float xl = x * mixL, xr = x * mixR;
+                if (planes == 2u) {
+                    const float l = subgroupAdd(xl), r = subgroupAdd(xr);
+                    if (subgroupElect()) { sh[sg * G_TILE + k] = l; sh[(G_MAX_SUBGROUPS + sg) * G_TILE + k] = r; }
+                } else {
+                    for (uint c = 0u; c < G_CHANNELS; ++c) {
+                        float l = 0.0, r = 0.0;
+                        if (subgroupAny(ch == c)) {
+                            l = subgroupAdd(ch == c ? xl : 0.0);
+                            r = subgroupAdd(ch == c ? xr : 0.0);
+                        }
+                        if (subgroupElect()) {
+                            sh[((2u * c) * G_MAX_SUBGROUPS + sg) * G_TILE + k] = l;
+                            sh[((2u * c + 1u) * G_MAX_SUBGROUPS + sg) * G_TILE + k] = r;
+                        }
+                    }
+                }
+            }
+            barrier();
+            // The workgroup's sums, subgroups in order, into its group plane.
+            for (uint i = t; i < planes * G_TILE; i += G_GROUP) {
+                const uint p = i / G_TILE, k = i % G_TILE, f = f0 + k;
+                if (f >= frames) continue;
+                float sum = 0.0;
+                for (uint s = 0u; s < nsg; ++s) sum += sh[(p * G_MAX_SUBGROUPS + s) * G_TILE + k];
+                const uint at = (gl_WorkGroupID.x * planes + p) * frames + f;
+                part[at] = pass == 0u ? sum : part[at] + sum;
+            }
+            barrier();
+        }
+        if (!have) continue;
+        // A carried voice that reached the block end closes its last segment.
+        if (live && !fading && !finished) {
+            const uint want = next - cursor;
+            if (vib) AdvanceLfo(want);
+            cursor = next;
+            Level();
+        }
+        // A ghost whose fade ended inside the block is done.
+        if (fading && fadeLeft <= fadeEnd - stopF) finished = true;
+        const bool alive = !finished && v.stage != GS_DONE;
+        if (alive) {
+            Store(base);
+            st[base + GV_VIBPHASE] = floatBitsToUint(vibPhase);
+            st[base + GV_VIBDELAY] = vibDelay;
+        }
+        outp[oRead + item * GO_WORDS] = floatBitsToUint(v.level);
+        outp[oRead + item * GO_WORDS + 1u] = v.stage | (alive ? 256u : 0u);
+    }
+}

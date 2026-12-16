@@ -354,9 +354,28 @@ endif()
 if(NOT SVMS_XP_COMPAT)
     add_library(svms_core STATIC
         core/Core.cpp core/Launch.cpp core/KernelScalar.cpp
-        core/KernelSSE2.cpp core/KernelAVX2.cpp core/KernelAVX512.cpp
+        core/KernelSSE2.cpp core/KernelAVX2.cpp core/KernelAVX512.cpp core/Gpu.cpp
         synth/Config.cpp synth/SoundFont.cpp synth/SfzLoader.cpp)
     target_include_directories(svms_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    # The v4 GPU stage's shader (core/Gpu.comp), compiled to SPIR-V and
+    # embedded.  Without the SDK core/Gpu.cpp builds a stub that reports it.
+    if(SVMS_VULKAN_INCLUDE AND SVMS_GLSLC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(SVMS_CORE_GPU_GEN "${CMAKE_CURRENT_BINARY_DIR}/core_gpu")
+        add_custom_command(
+            OUTPUT "${SVMS_CORE_GPU_GEN}/CoreGpu_spv.h"
+            COMMAND "${CMAKE_COMMAND}" "-DGLSLC=${SVMS_GLSLC}"
+                    "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/core/Gpu.comp"
+                    "-DOUT=${SVMS_CORE_GPU_GEN}/CoreGpu_spv.h" -DNAME=core_gpu -DTARGET_ENV=vulkan1.1
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/render/gpu/BuildSpvHeader.cmake"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/core/Gpu.comp" "${CMAKE_CURRENT_SOURCE_DIR}/core/GpuLayout.h"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/render/gpu/BuildSpvHeader.cmake"
+            COMMENT "Compiling the v4 GPU stage shader"
+            VERBATIM)
+        set_source_files_properties(core/Gpu.cpp PROPERTIES
+            OBJECT_DEPENDS "${SVMS_CORE_GPU_GEN}/CoreGpu_spv.h"
+            COMPILE_DEFINITIONS SVMS_HAVE_VULKAN=1
+            INCLUDE_DIRECTORIES "${SVMS_CORE_GPU_GEN};${SVMS_VULKAN_INCLUDE}")
+    endif()
     if(MSVC)
         set_source_files_properties(core/KernelAVX2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         set_source_files_properties(core/KernelAVX512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
@@ -693,7 +712,7 @@ set(SOURCES
 if(NOT SVMS_XP_COMPAT)
     list(APPEND SOURCES render/RenderKernelsAVX2.cpp synth/LiveRecorder.cpp
          core/Core.cpp core/Launch.cpp core/KernelScalar.cpp
-         core/KernelSSE2.cpp core/KernelAVX2.cpp core/KernelAVX512.cpp
+         core/KernelSSE2.cpp core/KernelAVX2.cpp core/KernelAVX512.cpp core/Gpu.cpp
          render/GpuSynth.cpp render/GpuDevice.cpp
          render/GpuStage.cpp render/GpuBackendGL.cpp render/StageTracerVulkan.cpp render/StageHrtfData.cpp)
 endif()

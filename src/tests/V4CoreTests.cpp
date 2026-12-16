@@ -80,9 +80,13 @@ static RenderEvent CC(uint8_t cc, uint8_t v, uint32_t frame, uint8_t ch = 0) {
     return Ev(RenderEventType::ControlChange, ch, cc, v, frame);
 }
 
+// The second pass of main() runs every test with the voices on the GPU.
+static bool g_gpu = false;
+
 static CoreConfig Config(uint32_t voices = 64u, RenderBackend b = RenderBackend::Scalar,
                          uint32_t threads = 1u) {
     CoreConfig c;
+    c.gpu = g_gpu;
     c.maxVoices = voices;
     c.maxFrames = 4096u;
     c.backend = b;
@@ -650,8 +654,194 @@ static void PoolGrowsOnDemand() {
     CHECK(MaxDiff(a, b) == 0.0f);
 }
 
+static bool GpuAvailable() {
+    TestFont font;
+    CoreConfig c = Config();
+    c.gpu = true;
+    Core core;
+    if (!core.Init(c, font.fonts)) return false;
+    if (!core.Stats().gpu) std::printf("  GPU stage unavailable: %s\n", core.GpuError());
+    else std::printf("  GPU stage: %s\n", core.BackendName());
+    return core.Stats().gpu;
+}
+
+// Renders with channel buses: the 32 bus planes, then L and R.
+static std::vector<float> PlayBuses(Core& core, std::vector<RenderEvent> ev, uint32_t total, uint32_t block) {
+    std::vector<float> planes(34u * size_t(total), 0.0f);
+    size_t at = 0u;
+    for (uint32_t f = 0u; f < total; f += block) {
+        const uint32_t n = std::min(block, total - f);
+        std::vector<RenderEvent> part;
+        while (at < ev.size() && ev[at].frameOffset < f + n) {
+            RenderEvent e = ev[at++];
+            e.frameOffset -= f;
+            part.push_back(e);
+        }
+        float* bl[kChannelCount];
+        float* br[kChannelCount];
+        for (uint32_t c = 0u; c < kChannelCount; ++c) {
+            bl[c] = planes.data() + size_t(2u * c) * total + f;
+            br[c] = planes.data() + size_t(2u * c + 1u) * total + f;
+        }
+        core.Render(part.data(), uint32_t(part.size()), planes.data() + 32u * size_t(total) + f,
+                    planes.data() + 33u * size_t(total) + f, n, bl, br);
+    }
+    return planes;
+}
+
+static void Sorted(std::vector<RenderEvent>& ev) {
+    std::stable_sort(ev.begin(), ev.end(),
+                     [](const RenderEvent& a, const RenderEvent& b) { return a.frameOffset < b.frameOffset; });
+}
+
+// The GPU stage against the scalar kernel, over every voice behaviour:
+// launches, releases (normal and exclusive-class fast), channel controllers,
+// pitch bend, vibrato windows, ghosts and their fade, kills, pedals,
+// envelopes, filters, one-shots, retirement, decimation, key merging, buses,
+// block sizes, a font swap and a lowered voice limit.  The plan is the same
+// code on both, so the counts must match exactly.
+static void GpuMatchesCpu() {
+    if (!GpuAvailable()) { std::printf("  skipped: no GPU stage\n"); return; }
+    TestFont sine(12000, true), vib(12000, true, 100), env(12000, true), filt(12000, true),
+        oneShot(12000, true, 0, 3000u), excl(12000, true), tuned(12000, true), other(6000, true);
+    SFSampleRegion& e = env.data->regions[0];
+    e.delayVolEnv = -7000; e.attackVolEnv = -4000; e.holdVolEnv = -6000; e.decayVolEnv = -3000;
+    e.sustainVolEnv = 200; e.releaseVolEnv = -2000;
+    filt.data->regions[0].initialFilterFc = 6000;
+    filt.data->regions[0].initialFilterQ = 120;
+    filt.data->regions[0].releaseVolEnv = -1500;
+    oneShot.data->regions[0].loopMode = 0u;
+    excl.data->regions[0].exclusiveClass = 1;
+    excl.data->regions[0].releaseVolEnv = 0;
+    tuned.data->regions[0].scaleTuning = 50;
+
+    std::vector<RenderEvent> notes, ctl, storm, kills, pedals, vibEv, merge, many;
+    for (uint32_t i = 0u; i < 60u; ++i) {
+        notes.push_back(On(uint8_t(36 + i % 40), i * 61u, uint8_t(i % 5u), uint8_t(30 + i)));
+        if (i > 4u) notes.push_back(Off(uint8_t(36 + (i - 4u) % 40), i * 61u + 33u, uint8_t((i - 4u) % 5u)));
+    }
+    ctl = notes;
+    for (uint32_t i = 0u; i < 40u; ++i) {
+        const uint8_t ch = uint8_t(i % 5u);
+        ctl.push_back(Ev(RenderEventType::PitchBend, ch, uint8_t(i * 3u), uint8_t(40 + i), i * 97u + 7u));
+        ctl.push_back(CC(7, uint8_t(60 + i), i * 89u + 3u, ch));
+        ctl.push_back(CC(10, uint8_t(20 + 2u * i), i * 83u + 11u, ch));
+        ctl.push_back(CC(11, uint8_t(127 - i), i * 79u + 5u, ch));
+    }
+    ctl.push_back(Ev(RenderEventType::MasterVolume, 0, 0, 90, 1500u));
+    ctl.push_back(Ev(RenderEventType::MasterFineTune, 0, 0, 70, 2100u));
+    ctl.push_back(Ev(RenderEventType::MasterTranspose, 0, 66, 0, 2900u));
+    Sorted(ctl);
+    for (uint32_t i = 0u; i < 12u; ++i) storm.push_back(On(uint8_t(50 + i), i * 3u, 0, 30));
+    for (uint32_t i = 0u; i < 80u; ++i) storm.push_back(On(uint8_t(40 + i % 50), 600u + i * 37u, uint8_t(i % 3u), uint8_t(60 + i % 60)));
+    Sorted(storm);
+    kills = notes;
+    kills.push_back(CC(120, 0, 777u, 1));
+    kills.push_back(CC(123, 0, 1501u, 2));
+    kills.push_back(Ev(RenderEventType::Reset, 0, 0, 0, 2600u));
+    kills.push_back(On(60, 2700u));
+    Sorted(kills);
+    pedals = {CC(64, 127, 0), On(60, 10), On(62, 20), Off(60, 30), Off(62, 40), On(64, 300), CC(66, 127, 310),
+              Off(64, 320), On(67, 400), Off(67, 420), CC(64, 0, 900), CC(66, 0, 1700), On(70, 1800), Off(70, 2300)};
+    vibEv = notes;
+    for (uint32_t i = 0u; i < 20u; ++i) vibEv.push_back(CC(1, uint8_t(i * 6u), i * 151u, uint8_t(i % 5u)));
+    vibEv.push_back(Ev(RenderEventType::ChannelPressure, 1, 100, 0, 1234u));
+    Sorted(vibEv);
+    for (uint32_t i = 0u; i < 40u; ++i) merge.push_back(On(60u, i * 10u));
+    for (uint32_t i = 0u; i < 39u; ++i) merge.push_back(Off(60u, 1000u + i));
+    merge.push_back(On(64u, 1200u));
+    merge.push_back(Off(60u, 3000u));
+    Sorted(merge);
+    for (uint32_t i = 0u; i < 11000u; ++i) many.push_back(On(uint8_t(20 + i % 100), i % 7u, uint8_t(i % 8u), uint8_t(1 + i % 127)));
+    Sorted(many);
+
+    struct Case {
+        const char* name; TestFont* font; const std::vector<RenderEvent>* ev; uint32_t total, block, voices;
+        bool perf, decimation, merge, bus;
+    };
+    const Case cases[] = {
+        {"notes", &sine, &notes, 4096, 512, 64, false, false, false, false},
+        {"controllers", &sine, &ctl, 4096, 512, 64, false, false, false, false},
+        {"controllers/64", &sine, &ctl, 4096, 64, 64, false, false, false, false},
+        {"controllers/4096", &sine, &ctl, 4096, 4096, 64, false, false, false, false},
+        {"bend scale", &tuned, &ctl, 4096, 500, 64, false, false, false, false},
+        {"vibrato", &vib, &vibEv, 6144, 512, 64, false, false, false, false},
+        {"steal storm", &sine, &storm, 4096, 256, 8, false, false, false, false},
+        {"kills", &sine, &kills, 4096, 512, 64, false, false, false, false},
+        {"pedals", &sine, &pedals, 4096, 512, 64, false, false, false, false},
+        {"envelope", &env, &notes, 12288, 1024, 64, false, false, false, false},
+        {"filter", &filt, &ctl, 4096, 512, 16, false, false, false, false},
+        {"one-shot", &oneShot, &notes, 8192, 512, 64, false, false, false, false},
+        {"exclusive class", &excl, &notes, 4096, 512, 64, false, false, false, false},
+        {"decimation", &sine, &many, 1536, 512, 12000, false, true, false, false},
+        {"key merge", &sine, &merge, 4096, 512, 64, true, false, true, false},
+        {"buses", &sine, &ctl, 4096, 512, 64, false, false, false, true},
+    };
+    for (const Case& k : cases) {
+        std::vector<float> got[2];
+        CoreStats st[2];
+        for (int g = 0; g < 2; ++g) {
+            CoreConfig c = Config(k.voices);
+            c.gpu = g == 1;
+            c.performance = k.perf;
+            c.keyMerge = k.merge;
+            c.decimation = k.decimation;
+            Core core;
+            CHECK(core.Init(c, k.font->fonts));
+            CHECK(core.Stats().gpu == (g == 1));
+            if (k.bus) {
+                got[g] = PlayBuses(core, *k.ev, k.total, k.block);
+            } else {
+                const Out o = Play(core, *k.ev, k.total, k.block);
+                got[g] = o.l;
+                got[g].insert(got[g].end(), o.r.begin(), o.r.end());
+            }
+            st[g] = core.Stats();
+        }
+        float d = 0.0f;
+        size_t at = 0u;
+        for (size_t i = 0u; i < got[0].size(); ++i)
+            if (std::fabs(got[0][i] - got[1][i]) > d) { d = std::fabs(got[0][i] - got[1][i]); at = i; }
+        const bool same = st[0].launches == st[1].launches && st[0].steals == st[1].steals &&
+                          st[0].dropped == st[1].dropped && st[0].active == st[1].active &&
+                          st[0].ghosts == st[1].ghosts && st[0].merged == st[1].merged;
+        double energy = 0.0;
+        for (float x : got[0]) energy += double(x) * x;
+        std::printf("  %-16s max diff %.3g, rms %.3g, %llu launches\n", k.name, d,
+                    std::sqrt(energy / double(got[0].size())), (unsigned long long)st[0].launches);
+        if (d > 2e-4f || !same)
+            std::printf("  %s: max diff %g at %zu; launches %llu/%llu steals %llu/%llu active %u/%u ghosts %u/%u\n",
+                        k.name, d, at, (unsigned long long)st[0].launches, (unsigned long long)st[1].launches,
+                        (unsigned long long)st[0].steals, (unsigned long long)st[1].steals, st[0].active,
+                        st[1].active, st[0].ghosts, st[1].ghosts);
+        CHECK(d <= 2e-4f);
+        CHECK(same);
+    }
+
+    // A font swap fades every voice out on the old store, and a lowered
+    // limit sheds voices; both through the GPU's records.
+    std::vector<float> got[2];
+    for (int g = 0; g < 2; ++g) {
+        CoreConfig c = Config(64u);
+        c.gpu = g == 1;
+        Core core;
+        CHECK(core.Init(c, sine.fonts));
+        Out a = Play(core, notes, 2048, 512);
+        core.SetFonts(other.fonts);
+        Out b = Play(core, notes, 2048, 512);
+        core.SetVoiceLimit(3u);
+        Out d = Play(core, notes, 2048, 512);
+        for (const Out* o : {&a, &b, &d}) got[g].insert(got[g].end(), o->l.begin(), o->l.end());
+    }
+    float d = 0.0f;
+    for (size_t i = 0u; i < got[0].size(); ++i) d = std::max(d, std::fabs(got[0][i] - got[1][i]));
+    if (d > 2e-4f) std::printf("  font swap / limit: max diff %g\n", d);
+    CHECK(d <= 2e-4f);
+}
+
 int main() {
     struct { const char* name; void (*fn)(); } tests[] = {
+        {"GpuMatchesCpu", GpuMatchesCpu},
         {"OnsetAtExactFrame", OnsetAtExactFrame},
         {"ReleaseAtExactFrame", ReleaseAtExactFrame},
         {"SameFrameOrder", SameFrameOrder},
@@ -684,6 +874,17 @@ int main() {
         const int before = g_failures;
         t.fn();
         std::printf("%s %s\n", g_failures == before ? "ok  " : "FAIL", t.name);
+    }
+    // Every test again with the voices on the GPU (rotation stays on the CPU).
+    if (GpuAvailable()) {
+        g_gpu = true;
+        for (auto& t : tests) {
+            // Half-rate tails are a CPU shortcut: the GPU renders every voice at full rate.
+            if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose) continue;
+            const int before = g_failures;
+            t.fn();
+            std::printf("%s %s [gpu]\n", g_failures == before ? "ok  " : "FAIL", t.name);
+        }
     }
     std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;

@@ -1,5 +1,6 @@
 // Cost of the v4 core per voice-sample on synthetic voices:
 //   svms_v4_core_bench [voices] [frames] [threads] [loopFrames] [filter 0|1] [release 0|1] [backend 0|1|2]
+// SVMS_V4_GPU=1 renders on the GPU stage (Vulkan device 0).
 #include "core/Core.h"
 
 #include <chrono>
@@ -47,6 +48,7 @@ int main(int argc, char** argv) {
     c.maxFrames = frames;
     c.renderThreads = threads;
     c.backend = RenderBackend(backend);
+    if (const char* g = std::getenv("SVMS_V4_GPU")) c.gpu = g[0] == '1';
     Core core;
     if (!core.Init(c, fonts)) return 1;
     std::vector<float> L(frames), R(frames);
@@ -75,7 +77,8 @@ int main(int argc, char** argv) {
     for (int b = 0; b < blocks; ++b) core.Render(nullptr, 0u, L.data(), R.data(), frames);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const double vs = double(core.Stats().active) * frames * blocks;
-    std::printf("%s active %u: %.2f ns/voice-sample (%.2f cycles @4.5GHz, x%u threads)\n", core.BackendName(),
-                core.Stats().active, s * 1e9 / vs, s * 4.5e9 / vs * threads, threads);
+    std::printf("%s active %u: %.2f ns/voice-sample (%.2f cycles @4.5GHz, x%u threads), %.2f ms/block = %.0f%% of realtime\n",
+                core.BackendName(), core.Stats().active, s * 1e9 / vs, s * 4.5e9 / vs * threads, threads,
+                s * 1e3 / blocks, 100.0 * s / blocks / (frames / 48000.0));
     return 0;
 }

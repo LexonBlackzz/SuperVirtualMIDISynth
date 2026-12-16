@@ -1011,6 +1011,8 @@ private:
     RuntimeConfigSnapshot v4Live_{};
     SoundFontBundle* v4HeldBundle_ = nullptr;
     uint32_t v4Active_ = 0u, v4Steals_ = 0u, v4MaxVoices_ = 0u, v4Releasing_ = 0u, v4Held_ = 0u;
+    // v4 GPU stage for diagnostics: 0 off, 1 requested but unavailable, 2 on.
+    uint32_t v4Gpu_ = 0u, v4GpuLate_ = 0u;
     static bool V4Admit(const RenderEvent& event, void* user);
     void PushFontsToV4() noexcept;
 #endif

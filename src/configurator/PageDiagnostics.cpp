@@ -288,7 +288,10 @@ void DrawDiagnosticsPage(ConfigDocument& doc) {
     const std::string logical = std::to_string(std::thread::hardware_concurrency());
     const std::string backend = std::string(DetectedBackend(w.v4Core));
     char gpuStage[96];
-    if (t && t->gpu_mode == 2u)
+    if (t && t->gpu_mode == 2u && w.v4Core)
+        std::snprintf(gpuStage, sizeof(gpuStage), "On: %u voices on the GPU, %u late blocks", t->gpu_rows,
+                      t->gpu_late_blocks);
+    else if (t && t->gpu_mode == 2u)
         std::snprintf(gpuStage, sizeof(gpuStage), "On: %.0f%% of blocks, %u voices on the GPU, %u late",
                       t->gpu_share_percent, t->gpu_rows, t->gpu_late_blocks);
     else if (t && t->gpu_mode == 1u)

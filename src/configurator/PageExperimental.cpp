@@ -101,8 +101,12 @@ void DrawExperimentalPage(ConfigDocument& doc) {
     {
         static const char* labels[6] = {"Off", "Auto", "OpenGL", "Vulkan", "D3D11", "CUDA"};
         int idx = static_cast<int>((std::min)(5u, w.gpuApi));
-        const bool picksDevice = w.gpuApi == 3u || w.gpuApi == 5u;
-        const char* desc = w.gpuApi == 1u || w.gpuApi == 2u
+        const bool picksDevice = w.gpuApi == 3u || (w.gpuApi == 5u && !w.v4Core);
+        const char* desc = w.v4Core
+            ? (w.gpuApi == 0u || w.gpuApi == 1u || w.gpuApi == 3u
+                   ? "Every voice renders on the GPU (Vulkan). A slow GPU block cannot fall back: use large buffers."
+                   : "The v4 core renders on the GPU through Vulkan only.")
+            : w.gpuApi == 1u || w.gpuApi == 2u
             ? "OpenGL runs on the GPU Windows gives the app. Use Vulkan or CUDA to pick one."
             : "Sustained voices render on the GPU. No D3D11 yet.";
         ui::BeginRow("gpuStage", "GPU rendering", desc, ui::SegmentedSize(labels, 6));

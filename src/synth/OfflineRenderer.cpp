@@ -1338,6 +1338,7 @@ public:
         c.backend = o.backend;
         c.rotationMode = o.phaseRotationMode;
         c.tuningEdo = o.tuningEdo;
+        c.gpu = o.gpuApi == 1u || o.gpuApi == 3u;   // the v4 GPU stage is Vulkan only
         c.live.masterVolume = 1.0f;   // the host applies master volume after
         // Performance mode offline: SVMS_CORRECTNESS_MODE=0, as for the driver.
         if (const char* mode = std::getenv("SVMS_CORRECTNESS_MODE")) c.performance = mode[0] == '0';
@@ -1345,6 +1346,7 @@ public:
         if (const char* half = std::getenv("SVMS_HALF_RATE_TAILS")) c.halfRateTails = half[0] == '1';
         if (const char* cap = std::getenv("SVMS_RENDER_CAP")) c.renderCapPercent = uint32_t(std::strtoul(cap, nullptr, 10));
         if (!core_.Init(c, fonts)) { error = "v4 core: out of memory"; return false; }
+        if (c.gpu && !core_.Stats().gpu) std::fprintf(stderr, "v4 GPU stage off: %s\n", core_.GpuError());
         maxFrames_ = c.maxFrames;
         return true;
     }

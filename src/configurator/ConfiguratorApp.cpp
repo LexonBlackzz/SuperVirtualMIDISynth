@@ -553,8 +553,8 @@ void ConfiguratorApp::DrawCoreSwitch() {
         ui::PushText(0, 14.0f);
         ImGui::PushStyleColor(ImGuiCol_Text, ui::Tok().muted);
         ImGui::TextWrapped("%s", toV4
-            ? "v4 is a newer, shorter synth core with no voice ceiling. It is experimental: no GPU rendering, "
-              "per-key cap or ghost budget yet. Its settings pages look different. "
+            ? "v4 is a newer, shorter synth core with no voice ceiling. It is experimental: no "
+              "per-key cap or ghost budget yet, and it renders on the GPU through Vulkan only. Its settings pages look different. "
               "You can switch back at any time here on Home."
             : "v3 is the established core, with every feature and setting. "
               "You can switch to v4 again at any time here on Home.");

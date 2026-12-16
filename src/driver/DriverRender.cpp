@@ -729,6 +729,8 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
         self->v4Steals_ = uint32_t(stats.steals);
         self->v4Releasing_ = stats.releasing;
         self->v4Held_ = stats.held;
+        self->v4Gpu_ = stats.gpu ? 2u : *v4->GpuError() ? 1u : 0u;
+        self->v4GpuLate_ = uint32_t(stats.gpuLate);
 #endif
     } else {
         render->RenderBlock(*vm, *cc, sd, hd, self->sampleDataFrames,
@@ -1197,6 +1199,12 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
                     sustainHeldVoices += vm->v.heldBySustain[voice] != 0;
                 }
 #if defined(SVMS_GPU_STAGE)
+                if (self->v4Core_) {   // every voice is on the GPU while it runs
+                    DiagWindow_SetGpu(self->v4Gpu_, self->v4Gpu_ == 2u ? 100.0f : 0.0f,
+                                      self->v4Gpu_ == 2u ? self->ActiveVoicesHere() + self->ShardsActiveVoices() : 0u);
+                } else
+#endif
+#if defined(SVMS_GPU_STAGE)
                 if (self->gpuStage) {
                     const GpuStageStats& g = self->gpuStage->Stats();
                     DiagWindow_SetGpu(2u, g.considered != 0u
@@ -1397,6 +1405,15 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
             static uint64_t s_gpuPrevOffered = 0u;
             static uint64_t s_gpuPrevBlocks = 0u;
             static float s_gpuShare = 0.0f;
+            if (self->v4Core_) {   // every voice is on the GPU while it runs
+                const bool on = self->v4Gpu_ == 2u;
+                as.gpuMode.store(self->v4Gpu_, std::memory_order_relaxed);
+                as.gpuSharePercentBits.store(FloatToU32Bits(on ? 100.0f : 0.0f), std::memory_order_relaxed);
+                as.gpuRows.store(on ? self->ActiveVoicesHere() + self->ShardsActiveVoices() : 0u,
+                                 std::memory_order_relaxed);
+                as.gpuLateBlocks.store(self->v4GpuLate_ + static_cast<uint32_t>(
+                    self->SumShards([](const Driver& c) { return c.v4GpuLate_; })), std::memory_order_relaxed);
+            } else
             if (self->gpuStage) {
                 const GpuStageStats& g = self->gpuStage->Stats();
                 if (g.considered > s_gpuPrevOffered) {

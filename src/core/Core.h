@@ -53,6 +53,12 @@ struct CoreConfig {
     bool halfRateTails = false;                // voices.half_rate_tails (performance mode only)
     uint32_t tuningEdo = 12u;                  // tuning.edo: 12 or 31 (melodic channels)
     bool unrollLoops = true;                   // short loops copied out (same output; tests turn it off)
+    // Voices live and render on the GPU (Vulkan device `gpuDevice` in the
+    // configurator's order).  No CPU fallback: a late GPU block is a late
+    // block, so this suits large buffers.  Phase rotation keeps the core on
+    // the CPU; a lost device drops its voices and the core goes on on the CPU.
+    bool gpu = false;
+    uint32_t gpuDevice = 0u;
     RuntimeConfigSnapshot live{1.0f, 1.0f, 0.0f, 0u, false, false, false,
                                false, true, true, InterpolationMode::Linear,
                                FilterType::LowPass2Pole, PanLaw::ConstantPower,
@@ -62,12 +68,14 @@ struct CoreConfig {
 struct CoreStats {
     uint32_t active = 0u, ghosts = 0u, mixed = 0u;
     uint64_t launches = 0u, steals = 0u, dropped = 0u, resets = 0u;
+    uint64_t gpuLate = 0u;   // GPU blocks that took longer than their audio
     double planSeconds = 0.0, renderSeconds = 0.0, postSeconds = 0.0;
     uint64_t voiceSamples = 0u, segments = 0u, ghostsLost = 0u;
     uint32_t capacity = 0u;                    // slots allocated now (<= the limit)
     uint64_t halfRateBlocks = 0u;              // half-rate tails: voice-blocks rendered at half rate
     uint64_t merged = 0u;                      // key merging: note-ons joined to a recent one
     uint32_t releasing = 0u, held = 0u;        // last block: voices releasing / held by a pedal
+    bool gpu = false;                          // voices render on the GPU
 };
 
 // A note-on the host still wants (termination fences); null = all.
@@ -98,6 +106,8 @@ public:
                 float* const* busRight = nullptr);
     CoreStats Stats() const;
     const char* BackendName() const;
+    const char* GpuError() const;                        // why CoreConfig::gpu is not running, or ""
+
     RenderBackend Backend() const;
     uint32_t Threads() const;
 

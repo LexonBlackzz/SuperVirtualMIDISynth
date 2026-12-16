@@ -748,6 +748,9 @@ bool Driver::Initialize() {
         c.halfRateTails = cfg.halfRateTails;
         c.tuningEdo = cfg.tuningEdo;
         c.live = *configSnapshot;
+        // The v4 GPU stage runs on Vulkan: Auto takes the first device.
+        c.gpu = cfg.gpuApi == 1u || cfg.gpuApi == 3u;
+        c.gpuDevice = cfg.gpuApi == 3u ? cfg.gpuDeviceIndex : 0u;
         v4Core_.reset(new (std::nothrow) core::Core());
         if (!v4Core_ || !v4Core_->Init(c, core::CoreFonts{})) {
             LOG("FAILED: v4 core could not allocate %u voices", cfg.maxVoices);
@@ -764,10 +767,12 @@ bool Driver::Initialize() {
         PublishAppliedRuntimeVoiceLimit(cfg.maxVoices);
         LOG("v4 core (experimental): %u voices, backend %s, %u threads",
             cfg.maxVoices, v4Core_->BackendName(), renderThreads);
+        if (c.gpu && !v4Core_->Stats().gpu)
+            LOG("v4 GPU stage off: %s", v4Core_->GpuError());
         // Settings the v4 core does not have (yet): they stay in the config
         // and come back with the v3 core.
         struct { bool on; const char* key; } const ignored[] = {
-            {cfg.gpuApi != 0u, "synth.gpu_api"},
+            {cfg.gpuApi > 1u && cfg.gpuApi != 3u, "synth.gpu_api (the v4 GPU stage is Vulkan only)"},
             {cfg.perKeyVoiceCap != 0u, "voices.per_key_voice_cap"},
             {cfg.ghostBudget != 0u, "voices.ghost_budget"},
             {cfg.bulkAdmissionPercent != 0u, "voices.bulk_admission_percent"},

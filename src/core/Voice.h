@@ -72,6 +72,9 @@ struct Ghost {
     float vibCents = 0.0f, vibStep = 0.0f, vibPhase = 0.0f;
     uint32_t vibDelay = 0u;
     uint32_t rotation = UINT32_MAX;
+    // GPU stage: where the ghost's record is on the GPU (GpuLayout.h ghost
+    // sources); kNone = launched this block, so `v` itself is uploaded.
+    uint32_t gpuSrc = UINT32_MAX;
     bool kill = false, fastRelease = false;
 };
 
