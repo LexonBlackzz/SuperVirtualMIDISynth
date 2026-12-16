@@ -128,6 +128,7 @@ int main() {
         return g_failures == 0 ? 0 : 1;
     }
     TestCoreClassSplit();
+    TestSf2FilterCutoffModulators();
     TestMidiByteStream();
     TestReExciteKey();
     TestReExciteRenderDifferential(128u, 0);

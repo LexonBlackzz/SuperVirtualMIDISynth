@@ -61,6 +61,25 @@ static uint32_t seek_pad(uint32_t size) {
     return (size + 1) & ~1u;
 }
 
+// Appends a pmod or imod table to outData->modulators.
+static void ReadModulators(FILE* f, SF2Data* outData, uint32_t subSize) {
+    uint32_t count = subSize / 10;
+    const uint32_t startIdx = outData->modulatorCount;
+    if (startIdx + count > kMaxGenerators) count = kMaxGenerators - startIdx;
+    uint32_t i = 0;
+    for (; i < count; ++i) {
+        uint8_t buf[10];
+        if (fread(buf, 1, 10, f) != 10) break;
+        SF2Modulator& m = outData->modulators[startIdx + i];
+        m.srcOper = read_u16(buf);
+        m.destOper = read_u16(buf + 2);
+        m.amount = static_cast<int16_t>(read_u16(buf + 4));
+        m.amtSrcOper = read_u16(buf + 6);
+        m.transformOper = read_u16(buf + 8);
+    }
+    outData->modulatorCount = startIdx + i;
+}
+
 static bool sf2_load_file(FILE* f, SF2Data* outData) {
     std::memset(outData, 0, sizeof(SF2Data));
 
@@ -144,7 +163,8 @@ static bool sf2_load_file(FILE* f, SF2Data* outData) {
                         }
                         outData->presetZoneCount = count;
                     } else if (subId == 0x646F6D70) {  // "pmod"
-                        fseek(f, seek_pad(subSize), 1);
+                        ReadModulators(f, outData, subSize);
+                        outData->pmodCount = outData->modulatorCount;
                     } else if (subId == 0x6E656770) {  // "pgen"
                         uint32_t count = subSize / 4;
                         if (count > kMaxGenerators) count = kMaxGenerators;
@@ -171,16 +191,17 @@ static bool sf2_load_file(FILE* f, SF2Data* outData) {
                         uint32_t count = subSize / 4;
                         if (count > kMaxZones) count = kMaxZones;
                         uint16_t igenBase = static_cast<uint16_t>(outData->generatorCount);
+                        uint16_t imodBase = static_cast<uint16_t>(outData->modulatorCount);
                         for (uint32_t i = 0; i < count; ++i) {
                             uint8_t buf[4];
                             if (fread(buf, 1, 4, f) != 4) break;
                             uint32_t idx = outData->instrumentZoneCount;
                             outData->instrumentZones[idx].generatorIndex = read_u16(buf) + igenBase;
-                            outData->instrumentZones[idx].modulatorIndex = read_u16(buf + 2);
+                            outData->instrumentZones[idx].modulatorIndex = read_u16(buf + 2) + imodBase;
                             outData->instrumentZoneCount++;
                         }
-                    } else if (subId == 0x6F646D69) {  // "imod"
-                        fseek(f, seek_pad(subSize), 1);
+                    } else if (subId == 0x646F6D69) {  // "imod"
+                        ReadModulators(f, outData, subSize);
                     } else if (subId == 0x6E656769) {  // "igen"
                         uint32_t count = subSize / 4;
                         uint32_t startIdx = outData->generatorCount;
@@ -910,8 +931,36 @@ static int16_t ClampVolumeEnvelopeSustain(int32_t value) {
     return static_cast<int16_t>(value);
 }
 
+// Cutoff modulators of the zone [begin, end) merged into `list`: one with the
+// same sources, destination and transform replaces the earlier entry.
+static void MergeZoneFilterMods(const SF2Data* data, uint32_t begin, uint32_t end,
+                                std::vector<SF2Modulator>& list) {
+    if (end > data->modulatorCount) end = data->modulatorCount;
+    for (uint32_t i = begin; i < end; ++i) {
+        const SF2Modulator& m = data->modulators[i];
+        if (m.destOper != Gen_InitialFilterFc) continue;
+        bool replaced = false;
+        for (SF2Modulator& e : list) {
+            if (e.srcOper == m.srcOper && e.amtSrcOper == m.amtSrcOper &&
+                e.transformOper == m.transformOper) {
+                e = m;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) list.push_back(m);
+    }
+}
+
+// Velocity, key number or no controller: known at note-on.
+static bool IsNoteOnModSource(uint16_t src) {
+    const uint16_t index = src & 0x7Fu;
+    return (src & 0x80u) == 0u && (index == 0u || index == 2u || index == 3u);
+}
+
 static void AppendCompiledRegion(SF2Data* data, uint32_t presetIndex,
-                                 const ZoneGenState& merged) {
+                                 const ZoneGenState& merged,
+                                 const std::vector<SF2Modulator>& filterMods) {
     if (merged.sampleIndex >= data->sampleCount) return;
     if (data->regionCount >= SF2Data::kMaxCompiledRegions) {
         data->regionOverflow = true;
@@ -985,6 +1034,17 @@ static void AppendCompiledRegion(SF2Data* data, uint32_t presetIndex,
     region.modLfoToVolume = merged.modLfoToVolume;
     region.exclusiveClass = merged.exclusiveClass;
     region.offByClass = merged.exclusiveClass;
+    // Modulators onto the cutoff that note-on fixes (velocity, key); ones
+    // driven by controllers are not applied.
+    std::memset(region.filterFcMods, 0, sizeof(region.filterFcMods));
+    uint32_t mods = 0;
+    for (const SF2Modulator& m : filterMods) {
+        if (mods == 2u || m.amount == 0 || m.transformOper != 0u ||
+            !IsNoteOnModSource(m.srcOper) || !IsNoteOnModSource(m.amtSrcOper))
+            continue;
+        region.filterFcMods[mods++] = SFFilterMod{m.srcOper, m.amtSrcOper, m.amount};
+    }
+    if (mods) region.filterType = static_cast<uint8_t>(FilterType::LowPass2Pole);
 }
 
 void sf2_build_regions(SF2Data* data) {
@@ -1004,7 +1064,18 @@ void sf2_build_regions(SF2Data* data) {
             ? data->presets[pi + 1].zoneIndex
             : static_cast<uint16_t>(data->presetZoneCount);
         ZoneGenState presetGlobal;
+        std::vector<SF2Modulator> presetGlobalMods;
         std::vector<std::pair<uint16_t, ZoneGenState>> presetLocal;
+        std::vector<uint16_t> presetLocalZone;
+        // A zone's modulators run up to the next zone's first one.
+        auto presetModEnd = [&](uint32_t zi) {
+            return zi + 1u < data->presetZoneCount ? data->presetZones[zi + 1].modulatorIndex
+                                                   : data->pmodCount;
+        };
+        auto instrumentModEnd = [&](uint32_t zi) {
+            return zi + 1u < data->instrumentZoneCount ? data->instrumentZones[zi + 1].modulatorIndex
+                                                       : data->modulatorCount;
+        };
 
         for (uint16_t zi = pBegin; zi < pEnd; ++zi) {
             // The bag at pEnd belongs to the next preset (or the terminal
@@ -1014,9 +1085,11 @@ void sf2_build_regions(SF2Data* data) {
                 ? data->presetZones[zi + 1].generatorIndex
                 : static_cast<uint16_t>(data->pgenCount);
             ZoneGenState zone = ParseZone(data, data->presetZones[zi].generatorIndex, next);
-            if (!ZoneHasGenerator(data, data->presetZones[zi].generatorIndex, next, Gen_Instrument))
+            if (!ZoneHasGenerator(data, data->presetZones[zi].generatorIndex, next, Gen_Instrument)) {
                 mergeZoneInto(presetGlobal, zone);
-            else {
+                MergeZoneFilterMods(data, data->presetZones[zi].modulatorIndex, presetModEnd(zi),
+                                    presetGlobalMods);
+            } else {
                 uint32_t instrumentIndex = UINT32_MAX;
                 for (uint16_t g = data->presetZones[zi].generatorIndex; g < next; ++g) {
                     if (data->generators[g].genOper == Gen_Instrument) {
@@ -1024,19 +1097,26 @@ void sf2_build_regions(SF2Data* data) {
                         break;
                     }
                 }
-                if (instrumentIndex != UINT32_MAX)
+                if (instrumentIndex != UINT32_MAX) {
                     presetLocal.emplace_back(static_cast<uint16_t>(instrumentIndex), zone);
+                    presetLocalZone.push_back(zi);
+                }
             }
         }
 
-        for (const auto& presetZone : presetLocal) {
+        for (size_t pz = 0; pz < presetLocal.size(); ++pz) {
+            const auto& presetZone = presetLocal[pz];
             const uint32_t instrumentIndex = presetZone.first;
+            std::vector<SF2Modulator> presetMods = presetGlobalMods;
+            MergeZoneFilterMods(data, data->presetZones[presetLocalZone[pz]].modulatorIndex,
+                                presetModEnd(presetLocalZone[pz]), presetMods);
             if (instrumentIndex >= data->instrumentCount) continue;
             const uint16_t iBegin = data->instruments[instrumentIndex].zoneIndex;
             const uint16_t iEnd = (instrumentIndex + 1 < data->instrumentCount)
                 ? data->instruments[instrumentIndex + 1].zoneIndex
                 : static_cast<uint16_t>(data->instrumentZoneCount);
             ZoneGenState instrumentGlobal;
+            std::vector<SF2Modulator> instrumentGlobalMods;
 
             for (uint16_t izi = iBegin; izi < iEnd; ++izi) {
                 // As with pbag, the first bag of the next instrument is the
@@ -1047,6 +1127,8 @@ void sf2_build_regions(SF2Data* data) {
                 ZoneGenState zone = ParseZone(data, data->instrumentZones[izi].generatorIndex, next);
                 if (!ZoneHasGenerator(data, data->instrumentZones[izi].generatorIndex, next, Gen_SampleID)) {
                     mergeZoneInto(instrumentGlobal, zone);
+                    MergeZoneFilterMods(data, data->instrumentZones[izi].modulatorIndex,
+                                        instrumentModEnd(izi), instrumentGlobalMods);
                     continue;
                 }
                 // Resolve each level on its own (local overrides global),
@@ -1056,8 +1138,25 @@ void sf2_build_regions(SF2Data* data) {
                 ZoneGenState presetLevel = presetGlobal;
                 overlayZone(presetLevel, presetZone.second);
                 addPresetLevel(merged, presetLevel);
+                // Modulators: local replaces global per level, and the preset
+                // level adds onto the instrument level.
+                std::vector<SF2Modulator> mods = instrumentGlobalMods;
+                MergeZoneFilterMods(data, data->instrumentZones[izi].modulatorIndex,
+                                    instrumentModEnd(izi), mods);
+                for (const SF2Modulator& m : presetMods) {
+                    bool added = false;
+                    for (SF2Modulator& e : mods) {
+                        if (e.srcOper == m.srcOper && e.amtSrcOper == m.amtSrcOper &&
+                            e.transformOper == m.transformOper) {
+                            e.amount = static_cast<int16_t>((std::max)(-32768, (std::min)(32767, e.amount + m.amount)));
+                            added = true;
+                            break;
+                        }
+                    }
+                    if (!added) mods.push_back(m);
+                }
                 if (merged.keyLo <= merged.keyHi && merged.velLo <= merged.velHi)
-                    AppendCompiledRegion(data, pi, merged);
+                    AppendCompiledRegion(data, pi, merged, mods);
             }
         }
         data->presetRegionCount[pi] =

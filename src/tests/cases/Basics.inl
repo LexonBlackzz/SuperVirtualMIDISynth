@@ -191,6 +191,93 @@ void TestRegionValidationAndLiveConfiguration() {
     Check(peak > 0.1f, "a validated live region produces non-silent scalar output");
 }
 
+// SF2 modulators onto the filter cutoff: the loader keeps the note-on ones
+// (velocity, key), a local one replaces the identical global one, the preset
+// level adds onto the instrument level, and controller-driven ones are left out.
+void TestSf2FilterCutoffModulators() {
+    auto put16 = [](std::vector<uint8_t>& b, uint32_t v) { b.push_back(uint8_t(v)); b.push_back(uint8_t(v >> 8)); };
+    auto put32 = [&](std::vector<uint8_t>& b, uint32_t v) { put16(b, v & 0xFFFFu); put16(b, v >> 16); };
+    auto name = [](std::vector<uint8_t>& b, const char* n) { char s[20] = {}; std::strncpy(s, n, 19); b.insert(b.end(), s, s + 20); };
+    auto chunk = [&](const char* id, const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> c(id, id + 4);
+        put32(c, uint32_t(body.size()));
+        c.insert(c.end(), body.begin(), body.end());
+        if (body.size() & 1u) c.push_back(0);
+        return c;
+    };
+    auto list = [&](const char* type, const std::vector<std::vector<uint8_t>>& parts) {
+        std::vector<uint8_t> body(type, type + 4);
+        for (const auto& p : parts) body.insert(body.end(), p.begin(), p.end());
+        return chunk("LIST", body);
+    };
+    auto mod = [&](std::vector<uint8_t>& b, uint16_t src, int16_t amount) {
+        put16(b, src); put16(b, 8u); put16(b, uint16_t(amount)); put16(b, 0u); put16(b, 0u);
+    };
+    std::vector<uint8_t> ifil, phdr, pbag, pmod, pgen, inst, ibag, imod, igen, shdr, smpl;
+    put16(ifil, 2); put16(ifil, 1);
+    name(phdr, "p"); put16(phdr, 0); put16(phdr, 0); put16(phdr, 0); put32(phdr, 0); put32(phdr, 0); put32(phdr, 0);
+    name(phdr, "EOP"); put16(phdr, 0); put16(phdr, 0); put16(phdr, 2); put32(phdr, 0); put32(phdr, 0); put32(phdr, 0);
+    put16(pbag, 0); put16(pbag, 0);          // global zone: modulator 0
+    put16(pbag, 0); put16(pbag, 1);          // instrument zone: no modulators
+    put16(pbag, 1); put16(pbag, 1);
+    mod(pmod, 0x0002u, 1000);                // velocity -> cutoff, preset level
+    mod(pmod, 0u, 0);
+    put16(pgen, 41); put16(pgen, 0);
+    put16(pgen, 0); put16(pgen, 0);
+    name(inst, "i"); put16(inst, 0);
+    name(inst, "EOI"); put16(inst, 3);
+    put16(ibag, 0); put16(ibag, 0);          // global: cutoff 4335, velocity +12400
+    put16(ibag, 1); put16(ibag, 1);          // keys 0-63: a CC7 modulator only
+    put16(ibag, 3); put16(ibag, 2);          // keys 64-127: velocity +6000, key +600
+    put16(ibag, 5); put16(ibag, 4);
+    mod(imod, 0x0002u, 12400);
+    mod(imod, 0x0087u, 5000);
+    mod(imod, 0x0002u, 6000);
+    mod(imod, 0x0003u, 600);
+    mod(imod, 0u, 0);
+    put16(igen, 8); put16(igen, 4335);
+    put16(igen, 43); put16(igen, 0u | (63u << 8)); put16(igen, 53); put16(igen, 0);
+    put16(igen, 43); put16(igen, 64u | (127u << 8)); put16(igen, 53); put16(igen, 0);
+    put16(igen, 0); put16(igen, 0);
+    for (int i = 0; i < 246; ++i) put16(smpl, uint16_t(int16_t(i < 200 ? 8000 : 0)));
+    name(shdr, "s"); put32(shdr, 0); put32(shdr, 200); put32(shdr, 50); put32(shdr, 150);
+    put32(shdr, 44100); shdr.push_back(60); shdr.push_back(0); put16(shdr, 0); put16(shdr, 1);
+    name(shdr, "EOS"); for (int i = 0; i < 5; ++i) put32(shdr, 0); shdr.push_back(0); shdr.push_back(0); put16(shdr, 0); put16(shdr, 0);
+    std::vector<uint8_t> body{'s', 'f', 'b', 'k'};
+    for (const auto& part : {list("INFO", {chunk("ifil", ifil)}), list("sdta", {chunk("smpl", smpl)}),
+                             list("pdta", {chunk("phdr", phdr), chunk("pbag", pbag), chunk("pmod", pmod),
+                                           chunk("pgen", pgen), chunk("inst", inst), chunk("ibag", ibag),
+                                           chunk("imod", imod), chunk("igen", igen), chunk("shdr", shdr)})})
+        body.insert(body.end(), part.begin(), part.end());
+    const std::vector<uint8_t> riff = chunk("RIFF", body);
+    const std::string path = (std::filesystem::current_path() / "sf2_filter_mods_test.sf2").string();
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        std::fwrite(riff.data(), 1, riff.size(), f);
+        std::fclose(f);
+    }
+    auto data = std::make_unique<svms::SF2Data>();
+    const bool loaded = svms::sf2_load(path.c_str(), data.get());
+    std::remove(path.c_str());
+    Check(loaded, "a SoundFont with cutoff modulators loads");
+    if (!loaded) return;
+    svms::sf2_build_regions(data.get());
+    Check(data->regionCount == 2u, "both instrument zones compile to regions");
+    if (data->regionCount != 2u) return;
+    const svms::SFSampleRegion& low = data->regions[0];
+    const svms::SFSampleRegion& high = data->regions[1];
+    Check(low.filterType == uint8_t(svms::FilterType::LowPass2Pole) && low.initialFilterFc == 4335,
+          "the global cutoff reaches the region");
+    Check(svms::SF2FilterFcModCents(low, 60, 127) == 13400 && svms::SF2FilterFcModCents(low, 60, 0) == 0 &&
+              svms::SF2FilterFcModCents(low, 60, 64) == 6753,
+          "velocity opens the cutoff: instrument 12400 + preset 1000 cents, the CC modulator left out");
+    Check(svms::SF2FilterFcModCents(high, 127, 127) == 7600 && svms::SF2FilterFcModCents(high, 0, 0) == 0,
+          "a local modulator replaces the global one; key number adds its own");
+    Check(svms::SF2NoteOnSource(0x0102u, 60, 127) == 0.0f && svms::SF2NoteOnSource(0x0102u, 60, 0) == 1.0f &&
+              svms::SF2NoteOnSource(0x0202u, 60, 0) == -1.0f && svms::SF2NoteOnSource(0x0402u, 60, 127) == 1.0f &&
+              svms::SF2NoteOnSource(0x0C02u, 60, 63) == 0.0f && svms::SF2NoteOnSource(0x0C02u, 60, 64) == 1.0f,
+          "modulator sources follow direction, polarity and curve");
+}
+
 void TestShippedGmSoundFontSmoke() {
     const std::filesystem::path gmPath = std::filesystem::current_path() / "bin" / "gm.sf2";
     if (!std::filesystem::exists(gmPath)) {
