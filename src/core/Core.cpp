@@ -43,6 +43,7 @@ namespace {
 constexpr uint32_t kClasses = 128u;     // exclusive classes tracked per channel
 constexpr uint32_t kBuckets = 128u;     // steal-score buckets (quarter octaves)
 constexpr uint32_t kJobVoices = 256u;   // voices per worker job
+constexpr uint32_t kUnrollFrames = 2048u; // short loops are copied out to at least this
 constexpr uint32_t kMergeMs = 20u;      // performance mode: one note per key per this many ms
 
 bool CpuHasAvx2() {
@@ -198,6 +199,44 @@ struct Core::Impl {
     // padding: the kernels read it without converting per sample.
     std::vector<float> store, pendingStore;
     const float* storeData = nullptr;   // store.data() or the host's floats
+
+    // Short loops, copied end to end until the loop is at least
+    // kUnrollFrames long: the vector path only stops at a loop wrap, and a
+    // repeated loop holds the same samples at the same fractional positions,
+    // so the scalar output is unchanged bit for bit (SIMD within rounding: its
+    // chunks break at other frames).  Built once per (sample, loop)
+    // the first time a note uses it; rotating voices keep the plain store
+    // (their companion store has no unrolled copy).
+    std::vector<float> unroll;
+    struct Unrolled { uint32_t loopEnd = 0u, end = 0u, at = 0u, copies = 0u; };
+    std::unordered_map<uint64_t, Unrolled> unrolled;
+    const float* Samples(const Voice& v) const { return (v.flags & kUnrolled) ? unroll.data() : storeData; }
+    void Unroll(VoiceInit& in) {
+        if (!cfg.unrollLoops || cfg.rotationMode != 0u || in.loopMode != 1u || in.loopStart < in.start || in.loopEnd > in.end ||
+            in.loopEnd <= in.loopStart + 1u || in.end > fonts.frames)
+            return;
+        const uint32_t len = in.loopEnd - in.loopStart;
+        if (len >= kUnrollFrames) return;
+        const uint32_t head = in.loopStart - in.start, tail = in.end - in.loopEnd;
+        Unrolled& u = unrolled[uint64_t(in.start) << 32 | in.loopStart];
+        if (u.copies == 0u || u.loopEnd != in.loopEnd || u.end != in.end) {
+            const uint32_t copies = (kUnrollFrames + len - 1u) / len;
+            const size_t at = unroll.size(), total = size_t(head) + size_t(len) * copies + tail;
+            if (at + total + 8u > UINT32_MAX) return;
+            try { unroll.resize(at + total + 8u, 0.0f); } catch (...) { return; }   // 8 zero frames of padding
+            float* dst = unroll.data() + at;
+            const float* src = storeData + in.start;
+            std::copy(src, src + head, dst);
+            for (uint32_t k = 0u; k < copies; ++k) std::copy(src + head, src + head + len, dst + head + size_t(k) * len);
+            std::copy(src + head + len, src + head + len + tail, dst + head + size_t(len) * copies);
+            u = Unrolled{in.loopEnd, in.end, uint32_t(at), copies};
+        }
+        in.start = u.at;
+        in.loopStart = u.at + head;
+        in.loopEnd = in.loopStart + len * u.copies;
+        in.end = in.loopEnd + tail;
+        in.unrolled = true;
+    }
     bool fontsPending = false;
     uint32_t pendingVoices = 0u;
     uint32_t growCeiling = UINT32_MAX;      // lowered when an allocation fails
@@ -574,9 +613,11 @@ struct Core::Impl {
         v.channel = channel;
         v.key = key;
         v.velocity = velocity;
-        v.flags = uint8_t((in.filter ? kFilter : 0u) | (in.loopMode == 3u ? kReleaseKillsLoop : 0u));
+        v.flags = uint8_t((in.filter ? kFilter : 0u) | (in.loopMode == 3u ? kReleaseKillsLoop : 0u) |
+                          (in.unrolled ? kUnrolled : 0u));
         if (in.delay) { v.stage = kDelay; v.left = in.delay; } else EnterStage(v, kAttack);
-        if (v.end < 2u || v.start + end > fonts.frames) v.end = 0u;  // invalid: retires at once
+        if (v.end < 2u || v.start + end > (in.unrolled ? unroll.size() : size_t(fonts.frames)))
+            v.end = 0u;  // invalid: retires at once
         v.level = in.initialGain * (in.gainL + in.gainR);
 
         VoiceCold& c = cold[s];
@@ -630,6 +671,7 @@ struct Core::Impl {
             layers = scratchLayers.data();
             n = BuildNoteLaunch(fonts, selFont[c], preset, channels, k, cfg.sampleRate, vg, key,
                                 vel, scratchLayers.data(), kMaxLayers);
+            for (uint32_t i = 0u; i < n; ++i) Unroll(scratchLayers[i]);
         } else {
             const uint64_t id = uint64_t(selFont[c]) << 32 | uint64_t(preset) << 14 | uint64_t(key) << 7 | vel;
             Launched& e = launched[id];
@@ -640,6 +682,7 @@ struct Core::Impl {
                 e.n = BuildNoteLaunch(fonts, selFont[c], preset, channels, k, cfg.sampleRate, vg,
                                       key, vel, launchedLayers.data() + e.at, kMaxLayers);
                 launchedLayers.resize(e.at + e.n);
+                for (uint32_t i = 0u; i < e.n; ++i) Unroll(launchedLayers[e.at + i]);
             }
             layers = launchedLayers.data() + e.at;
             n = e.n;
@@ -937,7 +980,7 @@ struct Core::Impl {
             !(vibStep != 0.0f && vibCents > 0.0f && st.depth > 0.0f) &&
             v.stage == kRelease && (v.relLeft == UINT32_MAX || v.relLeft >= 4u)) {
             RunArgs h;
-            h.samples = storeData;
+            h.samples = Samples(v);
             h.floor = floorGain;
             h.outL = halfL;
             h.outR = halfR;
@@ -961,7 +1004,7 @@ struct Core::Impl {
             return true;
         }
         RunArgs a;
-        a.samples = storeData;
+        a.samples = Samples(v);
         a.hilbert = r ? fonts.hilbert : nullptr;
         a.rot = r;
         a.floor = floorGain;
@@ -1316,6 +1359,8 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
             m.storeData = m.fonts.floatSamples ? m.fonts.floatSamples : m.store.data();
             m.launched.clear();
             m.launchedLayers.clear();
+            m.unrolled.clear();
+            std::vector<float>().swap(m.unroll);
         }
         if (m.pendingVoices != 0u && m.pendingVoices != m.cfg.maxVoices) {
             const uint32_t start = (std::max)(1u, m.cfg.initialVoices);

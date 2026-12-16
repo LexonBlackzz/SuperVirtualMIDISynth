@@ -24,6 +24,7 @@ struct VoiceInit {
     uint32_t vibDelay = 0u;
     float fa0 = 0.0f, fb1 = 0.0f, fb2 = 0.0f;
     bool filter = false;
+    bool unrolled = false;                     // start/loop/end index the unrolled store
 };
 
 // Envelope stages, in the order a voice walks them.
@@ -47,6 +48,7 @@ static_assert(sizeof(Voice) <= 128, "the hot voice record stays within two cache
 enum VoiceFlags : uint8_t {
     kFilter = 1u, kHeldSustain = 2u, kHeldSostenuto = 4u, kSostenutoCaptured = 8u,
     kReleaseKillsLoop = 16u,      // SF2 sample mode 3: stop looping on release
+    kUnrolled = 32u,              // reads the unrolled-loop store
 };
 
 struct VoiceCold {

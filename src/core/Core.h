@@ -51,6 +51,7 @@ struct CoreConfig {
     bool dropZeroLifeVictims = false;          // voices.drop_zero_life_victims
     bool keyMerge = false;                     // voices.key_merge (performance mode only)
     bool halfRateTails = false;                // voices.half_rate_tails (performance mode only)
+    bool unrollLoops = true;                   // short loops copied out (same output; tests turn it off)
     RuntimeConfigSnapshot live{1.0f, 1.0f, 0.0f, 0u, false, false, false,
                                false, true, true, InterpolationMode::Linear,
                                FilterType::LowPass2Pole, PanLaw::ConstantPower,

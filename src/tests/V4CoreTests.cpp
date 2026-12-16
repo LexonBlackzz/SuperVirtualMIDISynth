@@ -497,6 +497,32 @@ static void HalfRateTailsStayClose() {
     }
 }
 
+// Short loops are copied out end to end; the output must not change beyond
+// rounding, across pitches, a bend and a stolen voice's ghost.
+static void UnrolledLoopsAreExact() {
+    TestFont font(16384, true, 0, 200u);         // 200 frames, loop 50..150
+    std::vector<RenderEvent> ev;
+    for (uint32_t i = 0u; i < 24u; ++i) ev.push_back(On(uint8_t(30u + i * 3u), i * 97u));
+    ev.push_back(Ev(RenderEventType::PitchBend, 0u, 0u, 90u, 1500u));
+    for (uint32_t i = 0u; i < 24u; ++i) ev.push_back(Off(uint8_t(30u + i * 3u), 3000u + i * 61u));
+    std::sort(ev.begin(), ev.end(), [](const RenderEvent& x, const RenderEvent& y) {
+        return x.frameOffset < y.frameOffset;
+    });
+    auto run = [&](bool unroll, RenderBackend b) {
+        CoreConfig c = Config(16u, b);           // 16 voices: steals and ghosts too
+        c.unrollLoops = unroll;
+        Core core;
+        CHECK(core.Init(c, font.fonts));
+        return Play(core, ev, 8192u, 256u);
+    };
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2}) {
+        const Out plain = run(false, b), unrolled = run(true, b);
+        // Scalar: bit for bit.  SIMD chunks now break at other frames, and a
+        // chunk's gain ladder rounds differently from single steps.
+        CHECK(b == RenderBackend::Scalar ? MaxDiff(plain, unrolled) == 0.0f : MaxDiff(plain, unrolled) <= 1e-6f);
+    }
+}
+
 static void PoolGrowsOnDemand() {
     TestFont font;
     auto notes = [](uint32_t from, uint32_t n) {
@@ -553,6 +579,7 @@ int main() {
         {"MergedNoteOnLaunchesEach", MergedNoteOnLaunchesEach},
         {"LaunchCacheFollowsChanges", LaunchCacheFollowsChanges},
         {"PoolGrowsOnDemand", PoolGrowsOnDemand},
+        {"UnrolledLoopsAreExact", UnrolledLoopsAreExact},
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
     };
