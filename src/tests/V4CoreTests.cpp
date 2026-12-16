@@ -279,9 +279,10 @@ static void BlockSizeInvariance() {
 static void BackendsAgree() {
     TestFont font(12000, true);
     Out ref;
-    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2}) {
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
         Core core;
         CHECK(core.Init(Config(64u, b), font.fonts));
+        if (b == RenderBackend::AVX512) std::printf("  auto backend: %s\n", core.BackendName());
         const Out o = Play(core, Song(), 4096, 512);
         if (b == RenderBackend::Scalar) ref = o; else CHECK(MaxDiff(ref, o) <= 2e-4f);
     }
@@ -515,7 +516,7 @@ static void UnrolledLoopsAreExact() {
         CHECK(core.Init(c, font.fonts));
         return Play(core, ev, 8192u, 256u);
     };
-    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2}) {
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
         const Out plain = run(false, b), unrolled = run(true, b);
         // Scalar: bit for bit.  SIMD chunks now break at other frames, and a
         // chunk's gain ladder rounds differently from single steps.
@@ -545,7 +546,7 @@ static void RepeatedControllersAreFree() {
         CHECK(core.Init(Config(16u, b), font.fonts));
         return Play(core, ev, 8192u, 256u);
     };
-    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2}) {
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
         const Out plain = run(false, b), repeated = run(true, b);
         // Scalar: bit for bit.  SIMD chunks break at other frames than before.
         CHECK(b == RenderBackend::Scalar ? MaxDiff(plain, repeated) == 0.0f : MaxDiff(plain, repeated) <= 1e-6f);

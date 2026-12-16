@@ -354,13 +354,15 @@ endif()
 if(NOT SVMS_XP_COMPAT)
     add_library(svms_core STATIC
         core/Core.cpp core/Launch.cpp core/KernelScalar.cpp
-        core/KernelSSE2.cpp core/KernelAVX2.cpp
+        core/KernelSSE2.cpp core/KernelAVX2.cpp core/KernelAVX512.cpp
         synth/Config.cpp synth/SoundFont.cpp synth/SfzLoader.cpp)
     target_include_directories(svms_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     if(MSVC)
         set_source_files_properties(core/KernelAVX2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        set_source_files_properties(core/KernelAVX512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     else()
         set_source_files_properties(core/KernelAVX2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+        set_source_files_properties(core/KernelAVX512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f")
         set_source_files_properties(core/KernelSSE2.cpp PROPERTIES COMPILE_OPTIONS "-msse2;-mno-avx")
         target_link_libraries(svms_core PUBLIC pthread)
     endif()
@@ -691,7 +693,7 @@ set(SOURCES
 if(NOT SVMS_XP_COMPAT)
     list(APPEND SOURCES render/RenderKernelsAVX2.cpp synth/LiveRecorder.cpp
          core/Core.cpp core/Launch.cpp core/KernelScalar.cpp
-         core/KernelSSE2.cpp core/KernelAVX2.cpp
+         core/KernelSSE2.cpp core/KernelAVX2.cpp core/KernelAVX512.cpp
          render/GpuSynth.cpp render/GpuDevice.cpp
          render/GpuStage.cpp render/GpuBackendGL.cpp render/StageTracerVulkan.cpp render/StageHrtfData.cpp)
 endif()

@@ -1,5 +1,5 @@
-// The v4 voice kernel interface.  Kernel.inl holds the one body; the three
-// Kernel*.cpp files compile it for scalar, SSE2 and AVX2 inside their own
+// The v4 voice kernel interface.  Kernel.inl holds the one body; the four
+// Kernel*.cpp files compile it for scalar, SSE2, AVX2 and AVX-512 inside their own
 // namespaces, so no inline function compiled for one instruction set can be
 // picked by the linker for another.
 #pragma once
@@ -44,6 +44,7 @@ static inline void Prefetch(const void* p) {
 RunFn ScalarRun();
 RunFn Sse2Run();
 RunFn Avx2Run();
+RunFn Avx512Run();
 
 // Moves `v` into its first stage with a non-zero length, from `from` on
 // (kAttack or later; a delay is set up by the launch).  Static: each kernel

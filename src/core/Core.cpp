@@ -29,6 +29,7 @@
 #include <mutex>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <unordered_map>
@@ -46,6 +47,22 @@ constexpr uint32_t kBuckets = 128u;     // steal-score buckets (quarter octaves)
 constexpr uint32_t kJobVoices = 256u;   // voices per worker job
 constexpr uint32_t kUnrollFrames = 2048u; // short loops are copied out to at least this
 constexpr uint32_t kMergeMs = 20u;      // performance mode: one note per key per this many ms
+
+bool CpuHasAvx2();
+
+// AVX512F with the OS saving the ZMM and mask registers.
+bool CpuHasAvx512() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    if (!CpuHasAvx2() || (_xgetbv(0) & 0xe6u) != 0xe6u) return false;
+    int r[4];
+    __cpuidex(r, 7, 0);
+    return (r[1] & (1 << 16)) != 0;
+#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    return __builtin_cpu_supports("avx512f");
+#else
+    return false;
+#endif
+}
 
 bool CpuHasAvx2() {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -1316,15 +1333,21 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     m.fastReleaseFrames = MakeReleaseSamples(kMinReleaseSeconds, m.cfg.sampleRate);
     m.fastReleaseDecay = MakeReleaseDecay(kMinReleaseSeconds, m.cfg.sampleRate);
     RenderBackend b = config.backend;
+    // Auto (AVX512 doubles as auto in the configs) takes the widest the CPU
+    // has; env SVMS_V4_AVX512=0 keeps AVX-512 off to compare against AVX2.
     const bool avx2 = CpuHasAvx2();
+    const char* no512 = std::getenv("SVMS_V4_AVX512");
+    const bool avx512 = CpuHasAvx512() && !(no512 && no512[0] == '0');
     if (b == RenderBackend::Auto || b == RenderBackend::AVX512 || b > RenderBackend::AVX2)
-        b = avx2 ? RenderBackend::AVX2 : RenderBackend::SSE2;
+        b = avx512 ? RenderBackend::AVX512 : avx2 ? RenderBackend::AVX2 : RenderBackend::SSE2;
     if (b == RenderBackend::AVX2 && !avx2) b = RenderBackend::SSE2;
 #if !(defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
     b = RenderBackend::Scalar;
 #endif
-    m.run = b == RenderBackend::AVX2 ? Avx2Run() : b == RenderBackend::SSE2 ? Sse2Run() : ScalarRun();
-    m.backendName = b == RenderBackend::AVX2 ? "avx2" : b == RenderBackend::SSE2 ? "sse2" : "scalar";
+    m.run = b == RenderBackend::AVX512 ? Avx512Run() : b == RenderBackend::AVX2 ? Avx2Run()
+          : b == RenderBackend::SSE2 ? Sse2Run() : ScalarRun();
+    m.backendName = b == RenderBackend::AVX512 ? "avx512" : b == RenderBackend::AVX2 ? "avx2"
+                  : b == RenderBackend::SSE2 ? "sse2" : "scalar";
     m.cfg.backend = b;
     if (!m.Allocate((std::min)(m.cfg.maxVoices, (std::max)(1u, config.initialVoices)))) return false;
     m.ResetChannels();
