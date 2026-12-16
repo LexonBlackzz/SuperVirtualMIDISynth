@@ -8,6 +8,7 @@
 #include "synth/Types.h"
 
 #include <cstdint>
+#include <utility>
 #if defined(_MSC_VER)
 #include <xmmintrin.h>
 #endif

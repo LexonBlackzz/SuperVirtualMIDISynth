@@ -26,12 +26,19 @@ struct VoiceInit {
     bool filter = false;
     bool unrolled = false;                     // start/loop/end index the unrolled store
     bool openFilter = false;                   // cutoff >= kOpenFilterCents, little resonance
+    bool sharpFilter = false;                  // too sharp for the chunked filter
 };
 
 // Performance mode drops a low-pass this open: its cutoff is at least about
 // 15.8 kHz (8.176 Hz x 2^(13100/1200)) and its resonance at most 3 dB.
 inline constexpr int kOpenFilterCents = 13100;
 inline constexpr int kOpenFilterQ = 30;
+
+// The SIMD kernels filter a chunk at a time (Kernel.inl).  Below this cutoff
+// (as a fraction of the rate) or above this resonance (cB) the chunk sums lose
+// precision against the frame-by-frame filter, so those voices keep it.
+inline constexpr float kChunkFilterMinCutoff = 0.008f;
+inline constexpr int kChunkFilterMaxQ = 200;
 
 // Envelope stages, in the order a voice walks them.
 enum Stage : uint8_t { kDelay, kAttack, kHold, kDecay, kSustain, kRelease, kDone };
@@ -55,6 +62,7 @@ enum VoiceFlags : uint8_t {
     kFilter = 1u, kHeldSustain = 2u, kHeldSostenuto = 4u, kSostenutoCaptured = 8u,
     kReleaseKillsLoop = 16u,      // SF2 sample mode 3: stop looping on release
     kUnrolled = 32u,              // reads the unrolled-loop store
+    kSharpFilter = 64u,           // filters frame by frame (VoiceInit::sharpFilter)
 };
 
 struct VoiceCold {

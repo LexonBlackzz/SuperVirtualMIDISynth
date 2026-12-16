@@ -292,6 +292,36 @@ static void BackendsAgree() {
     }
 }
 
+// Closed low-passes, at the 480 Hz tone: the SIMD kernels run the first two a
+// chunk at a time, the sharp ones (60 dB resonance, a 26 Hz cutoff) frame by
+// frame.  All must stay with the scalar recurrence.
+static void FilteredBackendsAgree() {
+    const int16_t cases[][2] = {{7000, 0}, {7000, 200}, {7000, 600}, {2000, 0}};
+    for (const auto& fq : cases) {
+        const int16_t q = fq[1];
+        TestFont font(12000, true);
+        font.data->regions[0].filterType = uint8_t(FilterType::LowPass2Pole);
+        font.data->regions[0].initialFilterFc = fq[0];
+        font.data->regions[0].initialFilterQ = q;
+        font.data->regions[0].releaseVolEnv = -2400;    // 250 ms
+        Out ref;
+        for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
+            Core core;
+            CHECK(core.Init(Config(64u, b), font.fonts));
+            const Out o = Play(core, Song(), 8192, 512);
+            if (b == RenderBackend::Scalar) ref = o;
+            else {
+                const float d = MaxDiff(ref, o);
+                if (d > 2e-4f) std::fprintf(stderr, "  fc %d q %d backend %d: %g at %zu\n", fq[0], q, int(b), d, g_diffAt);
+                CHECK(d <= 2e-4f);
+            }
+        }
+        float peak = 0.0f;
+        for (float v : ref.l) peak = std::max(peak, std::fabs(v));
+        CHECK(peak > 1e-4f);
+    }
+}
+
 static void ThreadsAgree() {
     TestFont font(4000, true);
     std::vector<RenderEvent> ev;
@@ -876,6 +906,7 @@ int main() {
         {"KillHasNoFade", KillHasNoFade},
         {"BlockSizeInvariance", BlockSizeInvariance},
         {"BackendsAgree", BackendsAgree},
+        {"FilteredBackendsAgree", FilteredBackendsAgree},
         {"ThreadsAgree", ThreadsAgree},
         {"VibratoModulates", VibratoModulates},
         {"RotationModesRun", RotationModesRun},

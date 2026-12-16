@@ -20,6 +20,7 @@ inline float Last(F a) {
     const __m128 hi = _mm256_extractf128_ps(a, 1);
     return _mm_cvtss_f32(_mm_shuffle_ps(hi, hi, _MM_SHUFFLE(3, 3, 3, 3)));
 }
+template <int K> inline F Lane(F a) { return _mm256_permutevar8x32_ps(a, _mm256_set1_epi32(K)); }
 
 // Eight 32.32 positions -> eight indices and weights.  When the eight frames
 // read at most 16 neighbouring samples (a step under about 2), plain loads and

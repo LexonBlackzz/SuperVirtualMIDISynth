@@ -20,6 +20,7 @@ inline float Last(F a) {
     const __m128 hi = _mm512_extractf32x4_ps(a, 3);
     return _mm_cvtss_f32(_mm_shuffle_ps(hi, hi, _MM_SHUFFLE(3, 3, 3, 3)));
 }
+template <int K> inline F Lane(F a) { return _mm512_permutexvar_ps(_mm512_set1_epi32(K), a); }
 
 // Sixteen 32.32 positions -> sixteen indices and weights, as on AVX2.  When
 // the chunk reads at most 32 neighbouring samples, two masked loads (which

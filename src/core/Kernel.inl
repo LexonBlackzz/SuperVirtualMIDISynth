@@ -1,7 +1,7 @@
 // The v4 voice kernel body.  Included by Kernel{Scalar,SSE2,AVX2}.cpp inside
 // a namespace of their own, after they define kW (frames per chunk), a float
-// vector F of kW lanes (Set1/Load/Store/Add/Mul/MulAdd/Min/Max/Last; Load/Store
-// unaligned) and Fetch(), which interpolates the samples at kW positions.
+// vector F of kW lanes (Set1/Load/Store/Add/Mul/MulAdd/Min/Max/Last, Lane<K>
+// = lane K in every lane; Load/Store unaligned) and Fetch(), which interpolates the samples at kW positions.
 // Every helper here is local to that namespace on purpose (see Kernel.h).
 
 inline uint32_t Index(uint64_t p) { return uint32_t(p >> 32); }
@@ -35,6 +35,58 @@ inline bool Envelope(Voice& v, float floor) {
         return false;
     }
 }
+
+// The low-pass a chunk at a time.  The filter is linear, so a chunk's outputs
+// and its end state are fixed sums of its inputs and its start state; summing
+// them is independent multiply-adds, where the recurrence waits on two
+// dependent ones every frame.  Rounds differently from the recurrence: the
+// one-lane (scalar) build keeps the recurrence, and so do sharp filters
+// (kSharpFilter), whose response the rounded sums would shift.
+struct ChunkFilter {
+    alignas(64) float h[2 * kW];        // kW zeros, then the impulse response
+    alignas(64) float n1[kW], n2[kW];   // the outputs of a unit start z1 / z2
+    alignas(64) float s[kW + 2][kW];    // lanes 0/1: end z1/z2 per input frame, then per z1, z2
+
+    void Build(float a0, float b1, float b2) {
+        // Runs the recurrence in double from one unit input or state.
+        auto run = [&](double x0, double z1, double z2, double* y, double* e1, double* e2) {
+            for (int n = 0; n < kW; ++n) {
+                const double x = n == 0 ? x0 : 0.0;
+                const double out = x * a0 + z1;
+                z1 = x * (2.0 * a0) + z2 - b1 * out;
+                z2 = x * a0 - b2 * out;
+                y[n] = out; e1[n] = z1; e2[n] = z2;
+            }
+        };
+        double y[kW], e1[kW], e2[kW];
+        for (auto& row : s) for (float& c : row) c = 0.0f;
+        run(1.0, 0.0, 0.0, y, e1, e2);
+        for (int n = 0; n < kW; ++n) {
+            h[n] = 0.0f;
+            h[kW + n] = float(y[n]);
+            s[n][0] = float(e1[kW - 1 - n]);    // input frame n has kW-1-n frames to go
+            s[n][1] = float(e2[kW - 1 - n]);
+        }
+        run(0.0, 1.0, 0.0, y, e1, e2);
+        for (int n = 0; n < kW; ++n) n1[n] = float(y[n]);
+        s[kW][0] = float(e1[kW - 1]); s[kW][1] = float(e2[kW - 1]);
+        run(0.0, 0.0, 1.0, y, e1, e2);
+        for (int n = 0; n < kW; ++n) n2[n] = float(y[n]);
+        s[kW + 1][0] = float(e1[kW - 1]); s[kW + 1][1] = float(e2[kW - 1]);
+    }
+
+    // Filters chunk `x`; z1/z2 hold the state in every lane.
+    template <int... K>
+    F Apply(F x, F& z1, F& z2, std::integer_sequence<int, K...>) const {
+        F y = Set1(0.0f), st = Set1(0.0f);
+        ((y = MulAdd(Lane<K>(x), Load(h + kW - K), y), st = MulAdd(Lane<K>(x), Load(s[K]), st)), ...);
+        y = MulAdd(z2, Load(n2), MulAdd(z1, Load(n1), y));
+        st = MulAdd(z2, Load(s[kW + 1]), MulAdd(z1, Load(s[kW]), st));
+        z1 = Lane<0>(st);
+        z2 = Lane<1>(st);
+        return y;
+    }
+};
 
 // The last index a chunk may read from without wrapping or running out.
 inline uint32_t Limit(const Voice& v) { return v.loop ? v.loopEnd : v.end; }
@@ -117,6 +169,8 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
         attackK[k] = v.attackStep * float(k + 1);
     }
     const F mixL = Set1(a.mixL), mixR = Set1(a.mixR);
+    ChunkFilter cf;
+    bool cfBuilt = false;
     float fade = a.fade;
     uint32_t n = 0u;
     while (n < frames) {
@@ -151,6 +205,9 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
         // A muted voice mixes nothing: unless a filter needs its input, it
         // skips the sample reads (its state advances exactly as before).
         const bool read = !mute || filter;
+        const bool chunked = kW > 1 && filter && !(v.flags & kSharpFilter);
+        if (chunked && !cfBuilt) { cf.Build(fa0, fb1, fb2); cfBuilt = true; }
+        F fz1 = Set1(z1), fz2 = Set1(z2);
         for (const uint32_t end = n + run; n < end;) {
             F x = Set1(0.0f);
             if (read) {
@@ -160,15 +217,19 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             }
             pos += step * kW;
             if (filter) {
-                alignas(32) float t[kW];
-                Store(t, x);
-                for (int k = 0; k < kW; ++k) {
-                    const float y = t[k] * fa0 + z1;
-                    z1 = t[k] * (2.0f * fa0) + z2 - fb1 * y;
-                    z2 = t[k] * fa0 - fb2 * y;
-                    t[k] = y;
+                if (chunked) {
+                    x = cf.Apply(x, fz1, fz2, std::make_integer_sequence<int, kW>{});
+                } else {
+                    alignas(64) float t[kW];
+                    Store(t, x);
+                    for (int k = 0; k < kW; ++k) {
+                        const float y = t[k] * fa0 + z1;
+                        z1 = t[k] * (2.0f * fa0) + z2 - fb1 * y;
+                        z2 = t[k] * fa0 - fb2 * y;
+                        t[k] = y;
+                    }
+                    x = Load(t);
                 }
-                x = Load(t);
             }
             F g;
             switch (stage) {
@@ -196,6 +257,13 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             }
             n += kW;
             if (stage == kRelease && relLeft == UINT32_MAX && gain < floorGain) { finished = true; break; }
+        }
+        if constexpr (kW > 1) {
+            if (chunked) {
+                alignas(64) float t[kW];
+                Store(t, fz1); z1 = t[0];
+                Store(t, fz2); z2 = t[0];
+            }
         }
         v.pos = pos;
         v.gain = gain;

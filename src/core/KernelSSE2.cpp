@@ -17,6 +17,7 @@ inline F MulAdd(F a, F b, F c) { return _mm_add_ps(_mm_mul_ps(a, b), c); }
 inline F Min(F a, F b) { return _mm_min_ps(a, b); }
 inline F Max(F a, F b) { return _mm_max_ps(a, b); }
 inline float Last(F a) { return _mm_cvtss_f32(_mm_shuffle_ps(a, a, _MM_SHUFFLE(3, 3, 3, 3))); }
+template <int K> inline F Lane(F a) { return _mm_shuffle_ps(a, a, _MM_SHUFFLE(K, K, K, K)); }
 
 // No gather on SSE2: each lane reads its sample and right neighbour as one
 // 32-bit word, built straight into registers.

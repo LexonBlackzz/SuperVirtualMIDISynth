@@ -108,6 +108,8 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
             edited ? uint8_t(FilterType::LowPass2Pole) : r.filterType, int16_t(fc), int16_t(q), sampleRate);
         v.fa0 = f.a0; v.fb1 = f.b1; v.fb2 = f.b2; v.filter = f.enabled != 0u;
         v.openFilter = int16_t(fc) >= kOpenFilterCents && int16_t(q) <= kOpenFilterQ;
+        const float cutoffHz = 8.176f * std::pow(2.0f, float((std::max)(-12000, (std::min)(13500, int(int16_t(fc))))) / 1200.0f);
+        v.sharpFilter = cutoffHz < kChunkFilterMinCutoff * float(sampleRate) || int16_t(q) > kChunkFilterMaxQ;
     }
     return count;
 }

@@ -681,7 +681,7 @@ struct Core::Impl {
         v.key = key;
         v.velocity = velocity;
         v.flags = uint8_t((in.filter && !(performance && in.openFilter) ? kFilter : 0u) | (in.loopMode == 3u ? kReleaseKillsLoop : 0u) |
-                          (in.unrolled ? kUnrolled : 0u));
+                          (in.unrolled ? kUnrolled : 0u) | (in.sharpFilter ? kSharpFilter : 0u));
         if (in.delay) { v.stage = kDelay; v.left = in.delay; } else EnterStage(v, kAttack);
         if (v.end < 2u || v.start + end > (in.unrolled ? unroll.size() : size_t(fonts.frames)))
             v.end = 0u;  // invalid: retires at once

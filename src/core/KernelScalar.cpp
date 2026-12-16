@@ -15,6 +15,7 @@ inline F MulAdd(F a, F b, F c) { return a * b + c; }
 inline F Min(F a, F b) { return a < b ? a : b; }
 inline F Max(F a, F b) { return a > b ? a : b; }
 inline float Last(F a) { return a; }
+template <int K> inline F Lane(F a) { return a; }
 
 inline F Fetch(const float* s, uint64_t pos, const uint64_t*) {
     const uint32_t i = uint32_t(pos >> 32);
