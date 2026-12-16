@@ -273,6 +273,20 @@ void Step(uint f, out float x) {
     if (done) { v.stage = GS_DONE; live = false; finished = true; }
 }
 
+// Step() for a tile with nothing in it but frames: no segment boundary, no
+// start, no fade (fade is exactly 1 then, so x = s).
+bool QuietTile(uint f0) {
+    return !live || (!fading && f0 >= cursor && f0 + G_TILE <= next && f0 + G_TILE <= frames);
+}
+void QuietStep(out float x) {
+    x = 0.0;
+    if (!live) return;
+    float s;
+    bool done;
+    if (Frame(stepFx, s, done) && (itemFlags & GI_MUTE) == 0u) x = s;
+    if (done) { v.stage = GS_DONE; live = false; finished = true; }
+}
+
 shared float sh[2u * G_CHANNELS * G_MAX_SUBGROUPS * G_TILE];
 
 void main() {
@@ -360,9 +374,11 @@ void main() {
         }
         const uint ch = have ? v.channel : G_NONE;
         for (uint f0 = 0u; f0 < frames; f0 += G_TILE) {
+            const bool quiet = subgroupAll(!have || QuietTile(f0));
             for (uint k = 0u; k < G_TILE; ++k) {
                 float x = 0.0;
-                if (have && f0 + k < frames) Step(f0 + k, x);
+                if (quiet) { if (have) QuietStep(x); }
+                else if (have && f0 + k < frames) Step(f0 + k, x);
                 const float xl = x * mixL, xr = x * mixR;
                 if (planes == 2u) {
                     const float l = subgroupAdd(xl), r = subgroupAdd(xr);
