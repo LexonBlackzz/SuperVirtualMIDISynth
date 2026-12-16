@@ -928,6 +928,38 @@ struct Core::Impl {
         ChanState st = chanStart[c];
         size_t op = 0u;
         while (op < list.size() && list[op].ordinal < startOrd) st = list[op++].state;
+        // Half-rate tails (performance mode): a fading voice no event touches
+        // this block renders every other frame, at twice the step and the
+        // squared release decay, into the job's half-rate planes; the job
+        // upsamples them once (linear).  Nothing above 12 kHz survives in it.
+        if (halfL && start == 0u && release == kNone && end >= stretchFrames && list.empty() &&
+            !r && !muted && !busL && (stretchFrames & 1u) == 0u && !(v.flags & kFilter) &&
+            !(vibStep != 0.0f && vibCents > 0.0f && st.depth > 0.0f) &&
+            v.stage == kRelease && (v.relLeft == UINT32_MAX || v.relLeft >= 4u)) {
+            RunArgs h;
+            h.samples = storeData;
+            h.floor = floorGain;
+            h.outL = halfL;
+            h.outR = halfR;
+            h.mixL = v.gainL * st.mixL;
+            h.mixR = v.gainR * st.mixR;
+            const float step = v.step, decay = v.releaseDecay;
+            const uint32_t rel = v.relLeft, relHalf = rel == UINT32_MAX ? rel : rel / 2u;
+            v.step = step * 2.0f;
+            v.releaseDecay = decay * decay;
+            v.relLeft = relHalf;
+            const uint32_t half = stretchFrames / 2u;
+            const uint32_t got = run(v, h, half);
+            v.step = step;
+            v.releaseDecay = decay;
+            if (rel != UINT32_MAX && v.stage != kDone) v.relLeft = rel - 2u * (relHalf - v.relLeft);
+            counted += got;
+            ++segs;
+            ++halfCount;
+            if (v.stage == kDone) return false;
+            v.level = v.gain * (v.gainL * st.mixL + v.gainR * st.mixR);
+            return true;
+        }
         RunArgs a;
         a.samples = storeData;
         a.hilbert = r ? fonts.hilbert : nullptr;
@@ -999,9 +1031,21 @@ struct Core::Impl {
     }
 
     std::atomic<uint64_t> voiceSamples{0u}, segments{0u};
-    static inline thread_local uint64_t counted = 0u, segs = 0u;
+    static inline thread_local uint64_t counted = 0u, segs = 0u, halfCount = 0u;
+    static inline thread_local float* halfL = nullptr;
+    static inline thread_local float* halfR = nullptr;
+    static inline thread_local std::vector<float> halfStore;
+    std::atomic<uint64_t> halfVoiceBlocks{0u};
     void RenderJob(uint32_t job, float* outL, float* outR, float* const* busL, float* const* busR) {
-        counted = segs = 0u;
+        counted = segs = halfCount = 0u;
+        const uint32_t half = stretchFrames / 2u;
+        halfL = halfR = nullptr;
+        if (performance && cfg.halfRateTails && !busL) {
+            if (halfStore.size() < size_t(half) * 2u + 16u) halfStore.resize(size_t(half) * 2u + 16u);
+            std::fill(halfStore.begin(), halfStore.begin() + size_t(half) * 2u + 16u, 0.0f);
+            halfL = halfStore.data();
+            halfR = halfStore.data() + half + 8u;
+        }
         const size_t first = size_t(job) * kJobVoices;
         const size_t last = (std::min)(items.size(), first + kJobVoices);
         std::vector<uint32_t>& gone = retired[job];
@@ -1031,6 +1075,18 @@ struct Core::Impl {
             if (!alive) gone.push_back(s);
             else rank[s] = Rank(hot[s]);
         }
+        // Linear upsampling: half-rate sample i sits at frame 2i; the odd
+        // frames take the midpoint (the block's last one holds).
+        if (halfL && halfCount) {
+            for (uint32_t i = 0u; i < half; ++i) {
+                const uint32_t j = i + 1u < half ? i + 1u : i;
+                outL[2u * i] += halfL[i];
+                outR[2u * i] += halfR[i];
+                outL[2u * i + 1u] += 0.5f * (halfL[i] + halfL[j]);
+                outR[2u * i + 1u] += 0.5f * (halfR[i] + halfR[j]);
+            }
+        }
+        halfVoiceBlocks += halfCount;
         voiceSamples += counted;
         segments += segs;
     }
@@ -1307,6 +1363,7 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
 CoreStats Core::Stats() const {
     CoreStats s = impl_->stats;
     s.voiceSamples = impl_->voiceSamples.load();
+    s.halfRateBlocks = impl_->halfVoiceBlocks.load();
     s.segments = impl_->segments.load();
     s.capacity = uint32_t(impl_->hot.size());
     return s;

@@ -169,6 +169,9 @@ struct EngineConfig {
     // v4 core, Performance mode only: a key starts at most one note per
     // 20 ms and repeats join it.  Applied at engine init.  Off by default.
     bool keyMerge;
+    // v4 core, Performance mode only: fading voices render at half rate
+    // (nothing above 12 kHz in them).  Applied at engine init.  Off by default.
+    bool halfRateTails;
     // Experimental: staged steal relaunches with deferred ghost copies (bit-
     // identical audio). Applied at engine init. Off by default.
     bool launchStaging;

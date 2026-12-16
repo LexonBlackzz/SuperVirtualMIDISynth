@@ -618,6 +618,15 @@ void DrawPerformancePageV4(ConfigDocument& doc) {
         if (ui::Toggle("##keymerge", &w.keyMerge, 0.04f)) doc.MarkDirty();
         ui::EndRow();
     }
+    {
+        const ChipDef c[] = {{"Saves a lot of CPU", ChipKind::Cpu}, {"Tails lose >12 kHz", ChipKind::Bad}};
+        ui::BeginRow("halfRate", "Half-rate tails",
+                     "Fading notes render every other sample. About a third less mixing on dense files. "
+                     "Applies on restart.",
+                     toggle, c, 2);
+        if (ui::Toggle("##halfrate", &w.halfRateTails, 0.08f)) doc.MarkDirty();
+        ui::EndRow();
+    }
     ImGui::EndDisabled();
     ui::EndCard();
 

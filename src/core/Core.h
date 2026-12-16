@@ -50,6 +50,7 @@ struct CoreConfig {
     uint32_t renderCapPercent = 0u;            // voices.render_cap_percent
     bool dropZeroLifeVictims = false;          // voices.drop_zero_life_victims
     bool keyMerge = false;                     // voices.key_merge (performance mode only)
+    bool halfRateTails = false;                // voices.half_rate_tails (performance mode only)
     RuntimeConfigSnapshot live{1.0f, 1.0f, 0.0f, 0u, false, false, false,
                                false, true, true, InterpolationMode::Linear,
                                FilterType::LowPass2Pole, PanLaw::ConstantPower,
@@ -62,6 +63,7 @@ struct CoreStats {
     double planSeconds = 0.0, renderSeconds = 0.0, postSeconds = 0.0;
     uint64_t voiceSamples = 0u, segments = 0u, ghostsLost = 0u;
     uint32_t capacity = 0u;                    // slots allocated now (<= the limit)
+    uint64_t halfRateBlocks = 0u;              // half-rate tails: voice-blocks rendered at half rate
     uint64_t merged = 0u;                      // key merging: note-ons joined to a recent one
 };
 

@@ -65,6 +65,7 @@ const SettingDef kSettings[] = {
     {"profile", "Performance profile", P, "Performance", "accurate balanced extreme preset", nullptr, nullptr, false, nullptr},
     {"voices", "Voice limit (max voices)", P, "Performance", "maximum voices voice presets polyphony limit pool ceiling", nullptr, nullptr, false, D(&V::maxVoices)},
     {"correct", "v4 rendering (Quality / Performance)", P, "Performance \xE2\x80\xBA Mode (v4)", "v4 mode quality performance correctness exact", nullptr, nullptr, false, D(&V::correctnessMode)},
+    {"halfRate", "Half-rate tails (v4)", P, "Performance \xE2\x80\xBA Mode (v4)", "v4 half rate tails release fade cpu performance", nullptr, nullptr, true, D(&V::halfRateTails)},
     {"keyMerge", "Key merging (v4)", P, "Performance \xE2\x80\xBA Mode (v4)", "v4 key merge repeat notes join performance fuller", nullptr, nullptr, true, D(&V::keyMerge)},
     {"decim", "Voice decimation", P, "Performance \xE2\x80\xBA Shortcuts that cost a little sound", "decimation mute quiet cpu", nullptr, nullptr, false, D(&V::decimation)},
     {"fastTail", "Fast tail math", P, "Performance \xE2\x80\xBA Shortcuts that cost exactness", "avx2 chunk accuracy", nullptr, nullptr, false, D(&V::fastChunkMath)},

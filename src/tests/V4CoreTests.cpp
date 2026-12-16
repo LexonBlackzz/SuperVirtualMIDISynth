@@ -460,6 +460,43 @@ static void NoteMergeBoundsVoices() {
     CHECK(end.active == 0u);                     // the last note-off ends it
 }
 
+// Half-rate tails: in performance mode a fading voice renders every other
+// frame.  A low tone's tail stays within 0.5 dB of the exact one and ends at
+// about the same time; quality mode and the switch off stay exact.
+static void HalfRateTailsStayClose() {
+    TestFont font(16384, true);                  // 480 Hz sine at key 60
+    font.data->regions[0].releaseVolEnv = 0;     // 1 s release
+    const std::vector<RenderEvent> ev = {On(60u, 0u), Off(60u, 512u)};
+    auto run = [&](bool performance, bool half, CoreStats& st) {
+        CoreConfig c = Config(16u);
+        c.performance = performance;
+        c.halfRateTails = half;
+        Core core;
+        CHECK(core.Init(c, font.fonts));
+        const Out o = Play(core, ev, 65536u, 1024u);
+        st = core.Stats();
+        return o;
+    };
+    CoreStats exact, off, quality, half;
+    const Out a = run(false, false, exact), b = run(true, false, off), q = run(false, true, quality),
+              h = run(true, true, half);
+    CHECK(MaxDiff(a, b) == 0.0f);
+    CHECK(MaxDiff(a, q) == 0.0f);
+    CHECK(quality.halfRateBlocks == 0u && off.halfRateBlocks == 0u);
+    CHECK(half.halfRateBlocks > 20u);
+    CHECK(half.active == exact.active);
+    for (uint32_t from = 2048u; from < 40960u; from += 4096u) {
+        double ea = 0.0, eh = 0.0;
+        for (uint32_t i = from; i < from + 4096u; ++i) {
+            ea += double(a.l[i]) * a.l[i];
+            eh += double(h.l[i]) * h.l[i];
+        }
+        const double db = 10.0 * std::log10(eh / ea);
+        if (std::fabs(db) > 0.5) std::fprintf(stderr, "  half-rate tail at %u: %.2f dB\n", from, db);
+        CHECK(std::fabs(db) <= 0.5);
+    }
+}
+
 static void PoolGrowsOnDemand() {
     TestFont font;
     auto notes = [](uint32_t from, uint32_t n) {
@@ -516,6 +553,7 @@ int main() {
         {"MergedNoteOnLaunchesEach", MergedNoteOnLaunchesEach},
         {"LaunchCacheFollowsChanges", LaunchCacheFollowsChanges},
         {"PoolGrowsOnDemand", PoolGrowsOnDemand},
+        {"HalfRateTailsStayClose", HalfRateTailsStayClose},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
     };
     for (auto& t : tests) {
