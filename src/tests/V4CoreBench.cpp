@@ -80,5 +80,8 @@ int main(int argc, char** argv) {
     std::printf("%s active %u: %.2f ns/voice-sample (%.2f cycles @4.5GHz, x%u threads), %.2f ms/block = %.0f%% of realtime\n",
                 core.BackendName(), core.Stats().active, s * 1e9 / vs, s * 4.5e9 / vs * threads, threads,
                 s * 1e3 / blocks, 100.0 * s / blocks / (frames / 48000.0));
+    const CoreStats st = core.Stats();
+    std::printf("  per block: plan %.2f ms, render %.2f ms, post %.2f ms\n", st.planSeconds * 1e3 / (blocks + 1 + release),
+                st.renderSeconds * 1e3 / (blocks + 1 + release), st.postSeconds * 1e3 / (blocks + 1 + release));
     return 0;
 }

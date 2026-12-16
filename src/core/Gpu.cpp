@@ -229,7 +229,12 @@ struct Gpu::Impl {
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
-    Buffer state, input, partial, output;
+    // The input is written on the host and copied to the device before the
+    // dispatches: the shader reads it per item, and over the bus that cost
+    // more than the whole render at short blocks.  The output goes the other
+    // way for the same reason.
+    Buffer state, input, inputDev, partial, output, outputDev;
+    VkDeviceSize inputBytes = 0u;
     const Device::Store* store = nullptr;
     Buffer empty;                        // stands in for a missing sample store
     uint32_t slotCap = 0u, ghostCap = 0u, bank = 0u;
@@ -298,7 +303,7 @@ struct Gpu::Impl {
         cai.commandPool = cmdPool;
         ok = ok && vk.AllocateCommandBuffers(d.device, &cai, &cmd) == VK_SUCCESS &&
              vk.CreateFence(d.device, &fci, nullptr, &fence) == VK_SUCCESS &&
-             Alloc(d, empty, 16u, false) && Alloc(d, output, 4096u, true, true);
+             Alloc(d, empty, 16u, false);
         if (!ok) error = "could not set up the Vulkan pipeline on " + d.name;
         return ok;
     }
@@ -319,7 +324,7 @@ struct Gpu::Impl {
         const Fns& vk = d.vk;
         vk.DeviceWaitIdle(d.device);
         ReleaseStore();
-        for (Buffer* b : {&state, &input, &partial, &output, &empty}) Free(d, *b);
+        for (Buffer* b : {&state, &input, &inputDev, &partial, &output, &outputDev, &empty}) Free(d, *b);
         for (Buffer& b : garbage) Free(d, b);
         if (fence) vk.DestroyFence(d.device, fence, nullptr);
         if (cmdPool) vk.DestroyCommandPool(d.device, cmdPool, nullptr);
@@ -404,6 +409,7 @@ uint32_t* Gpu::Input(size_t words) {
         Free(m.d, m.input);
         if (!Alloc(m.d, m.input, bytes + bytes / 2u, true)) return nullptr;
     }
+    m.inputBytes = bytes;
     return static_cast<uint32_t*>(m.input.map);
 }
 
@@ -451,9 +457,21 @@ bool Gpu::Run(GpuPush& p, uint32_t slots, uint32_t prevGhosts) {
     }
     if (m.output.size < outBytes) {
         Free(d, m.output);
-        if (!Alloc(d, m.output, outBytes + outBytes / 2u, true, true)) { m.lost = true; return false; }
+        m.garbage.push_back(m.outputDev);
+        if (!Alloc(d, m.output, outBytes + outBytes / 2u, true, true) ||
+            !Alloc(d, m.outputDev, outBytes + outBytes / 2u, false)) { m.lost = true; return false; }
     }
-    const Buffer* bufs[5] = {m.store ? &m.store->b : &m.empty, &m.state, &m.input, &m.partial, &m.output};
+    if (m.inputDev.size < m.inputBytes) {
+        m.garbage.push_back(m.inputDev);
+        if (!Alloc(d, m.inputDev, m.input.size, false)) { m.lost = true; return false; }
+    }
+    if (m.inputBytes) {
+        const VkBufferCopy c{0u, 0u, m.inputBytes};
+        vk.CmdCopyBuffer(m.cmd, m.input.buf, m.inputDev.buf, 1u, &c);
+        m.Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    const Buffer* bufs[5] = {m.store ? &m.store->b : &m.empty, &m.state, m.inputDev.buf ? &m.inputDev : &m.empty,
+                             &m.partial, &m.outputDev};
     VkDescriptorBufferInfo info[5];
     VkWriteDescriptorSet w[5];
     for (uint32_t i = 0u; i < 5u; ++i) {
@@ -471,9 +489,12 @@ bool Gpu::Run(GpuPush& p, uint32_t slots, uint32_t prevGhosts) {
         vk.CmdBindPipeline(m.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m.pipes[k]);
         vk.CmdDispatch(m.cmd, counts[k], 1u, 1u);
         m.Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                k == 3u ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                k == 3u ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                k == 3u ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                k == 3u ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     }
+    const VkBufferCopy back{0u, 0u, outBytes};
+    vk.CmdCopyBuffer(m.cmd, m.outputDev.buf, m.output.buf, 1u, &back);
+    m.Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     vk.EndCommandBuffer(m.cmd);
     if (!m.Submit()) { m.lost = true; return false; }
     for (Buffer& b : m.garbage) Free(d, b);
