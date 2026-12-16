@@ -491,6 +491,7 @@ void ConfiguratorApp::RenderFrame() {
     else StopStageListening();
     DrawSearchResults();
     DrawSaveBar(areaMin, areaMax);
+    DrawCloseConfirm();
     ShowMegaFuckerNotification(easterEggs_, &showMegaFuckerPopup_);
     DrawToastOverlay(areaMin, areaMax);
     if (!tourChecked_) {
@@ -1062,6 +1063,46 @@ void ConfiguratorApp::SaveConfig() {
         ShowToast("Saved. Restart the MIDI app for " + std::to_string(changes.restart) + " of them.");
     else
         ShowToast("Saved");
+}
+
+void ConfiguratorApp::DrawCloseConfirm() {
+    const float s = ui::Scale();
+    if (platform_->TakeCloseRequest()) {
+        if (config_.IsDirty()) ImGui::OpenPopup("##closeconfirm");
+        else platform_->Quit();
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(440.0f * s, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ui::Tok().rCard * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::Tok().rCard * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * s, 22.0f * s));
+    if (ImGui::BeginPopupModal("##closeconfirm", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                                              ImGuiWindowFlags_NoMove)) {
+        ui::PushText(2, 18.0f);
+        ImGui::TextUnformatted("Close with unsaved changes?");
+        ui::PopFont();
+        ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+        ui::PushText(0, 14.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::Tok().muted);
+        ImGui::TextWrapped("Your edits are not in the config file yet.");
+        ImGui::PopStyleColor();
+        ui::PopFont();
+        ImGui::Dummy(ImVec2(0.0f, 12.0f * s));
+        if (ui::Button("Save and close", ui::ButtonKind::Primary)) {
+            SaveConfig();
+            if (!config_.IsDirty()) platform_->Quit();   // a failed save keeps the window open
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(0.0f, 10.0f * s);
+        if (ui::Button("Close without saving")) {
+            platform_->Quit();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(0.0f, 10.0f * s);
+        if (ui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(3);
 }
 
 void ConfiguratorApp::DrawSaveBar(ImVec2 areaMin, ImVec2 areaMax) {

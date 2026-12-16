@@ -75,7 +75,7 @@ struct Options {
     uint32_t maxTailSeconds = 30;
     float masterVolume = 1.0f;
     bool limiterEnabled = true;
-    LimiterAlgorithm limiterAlgorithm = LimiterAlgorithm::Classic;
+    LimiterAlgorithm limiterAlgorithm = LimiterAlgorithm::Adaptive;
     float limiterThreshold = 0.95f;
     float limiterLookaheadMs = 3.0f;
     float limiterAttackMs = 0.5f;
@@ -1869,7 +1869,7 @@ int RendererMain(int argc, wchar_t** argv) {
     engineConfig.renderThreads = 1u;
     engineConfig.masterVolume = 1.0f;
     engineConfig.limiterEnabled = true;
-    engineConfig.limiterAlgorithm = LimiterAlgorithm::Classic;
+    engineConfig.limiterAlgorithm = LimiterAlgorithm::Adaptive;
     engineConfig.limiterThreshold = 0.95f;
     engineConfig.limiterLookaheadMs = 3.0f;
     engineConfig.limiterAttackMs = 0.5f;

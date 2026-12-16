@@ -7,8 +7,6 @@
 
 namespace {
 
-using svms::AdaptiveLimiterState;
-using svms::ClassicLimiterState;
 using svms::EngineConfig;
 using svms::LimiterAlgorithm;
 using svms::LimiterRouterState;
@@ -43,7 +41,7 @@ float MaximumAbs(const std::vector<float>& samples) {
 
 bool TestBypassHasNoLookaheadLatency() {
     constexpr uint32_t kRate = 44100u;
-    AdaptiveLimiterState limiter;
+    LimiterRouterState limiter;
     PostHighPass3Hz highPass;
     highPass.Initialize(kRate);
     limiter.Configure(kRate, LimiterConfig(false, 0.5f, 5.0f, 0.5f, 100.0f));
@@ -62,7 +60,7 @@ bool TestImpulseIsCaughtEvenWithSlowUserAttack() {
     const uint32_t lookaheadFrames = static_cast<uint32_t>(
         kLookaheadMs * kRate * 0.001f + 0.5f);
 
-    AdaptiveLimiterState limiter;
+    LimiterRouterState limiter;
     PostHighPass3Hz highPass;
     highPass.Initialize(kRate);
     limiter.Configure(kRate,
@@ -97,7 +95,7 @@ bool TestImpulseIsCaughtEvenWithSlowUserAttack() {
 bool TestDenseWallStaysBounded() {
     constexpr uint32_t kRate = 48000u;
     constexpr float kThreshold = 0.72f;
-    AdaptiveLimiterState limiter;
+    LimiterRouterState limiter;
     PostHighPass3Hz highPass;
     highPass.Initialize(kRate);
     limiter.Configure(kRate,
@@ -135,60 +133,6 @@ std::vector<float> MakeRoutingSignal(uint32_t frames, uint32_t rate) {
     return samples;
 }
 
-bool TestRouterClassicMatchesClassicCore() {
-    constexpr uint32_t kRate = 48000u;
-    constexpr uint32_t kFrames = 4096u;
-    const EngineConfig cfg = LimiterConfig(
-        true, 0.83f, 2.0f, 0.7f, 125.0f, LimiterAlgorithm::Classic);
-
-    std::vector<float> direct = MakeRoutingSignal(kFrames, kRate);
-    std::vector<float> routed = direct;
-
-    ClassicLimiterState classic;
-    PostHighPass3Hz classicHighPass;
-    classicHighPass.Initialize(kRate);
-    classic.Configure(kRate, cfg);
-    classic.Process(direct.data(), kFrames, 2u, classicHighPass);
-
-    LimiterRouterState router;
-    PostHighPass3Hz unused;
-    unused.Initialize(kRate);
-    router.Configure(kRate, cfg);
-    router.Process(routed.data(), kFrames, 2u, unused);
-
-    for (size_t i = 0u; i < direct.size(); ++i) {
-        if (std::fabs(direct[i] - routed[i]) > 1.0e-6f) return false;
-    }
-    return true;
-}
-
-bool TestRouterAdaptiveMatchesAdaptiveCore() {
-    constexpr uint32_t kRate = 48000u;
-    constexpr uint32_t kFrames = 4096u;
-    const EngineConfig cfg = LimiterConfig(
-        true, 0.83f, 2.0f, 0.7f, 125.0f, LimiterAlgorithm::Adaptive);
-
-    std::vector<float> direct = MakeRoutingSignal(kFrames, kRate);
-    std::vector<float> routed = direct;
-
-    AdaptiveLimiterState adaptive;
-    PostHighPass3Hz adaptiveHighPass;
-    adaptiveHighPass.Initialize(kRate);
-    adaptive.Configure(kRate, cfg);
-    adaptive.Process(direct.data(), kFrames, 2u, adaptiveHighPass);
-
-    LimiterRouterState router;
-    PostHighPass3Hz unused;
-    unused.Initialize(kRate);
-    router.Configure(kRate, cfg);
-    router.Process(routed.data(), kFrames, 2u, unused);
-
-    for (size_t i = 0u; i < direct.size(); ++i) {
-        if (std::fabs(direct[i] - routed[i]) > 1.0e-6f) return false;
-    }
-    return true;
-}
-
 bool TestRouterLiveSwitchStaysFinite() {
     constexpr uint32_t kRate = 48000u;
     constexpr uint32_t kFrames = 4096u;
@@ -218,6 +162,100 @@ bool TestRouterLiveSwitchStaysFinite() {
     return MaximumAbs(second) < 4.0f && MaximumAbs(third) < 4.0f;
 }
 
+// Fixed signals and live changes through the router, hashed bit for bit
+// (outputs and meters).  The hashes were recorded from the 0.13.0 limiter;
+// any change to them is an audible change.  libm results differ between
+// toolchains, so only MSVC x64 compares against the table.
+uint64_t HashBits(uint64_t h, const float* p, size_t n) {
+    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(p);
+    for (size_t i = 0u; i < n * sizeof(float); ++i)
+        h = (h ^ bytes[i]) * 1099511628211ull;
+    return h;
+}
+
+// layout: 0 planar, else interleaved with that many channels.
+uint64_t RunGolden(uint32_t rate, LimiterAlgorithm start, uint32_t layout) {
+    LimiterRouterState lim;
+    PostHighPass3Hz unused;
+    unused.Initialize(rate);
+    lim.Configure(rate, LimiterConfig(true, 0.8f, 2.0f, 0.5f, 120.0f, start));
+    static const uint32_t kSizes[] = {512u, 37u, 1u, 2048u, 9000u, 256u, 700u};
+    uint64_t h = 1469598103934665603ull;
+    uint32_t seed = 12345u, n = 0u;
+    std::vector<float> buf, left, right;
+    for (int b = 0; b < 42; ++b) {
+        switch (b) {
+        case 6: case 16: case 17: case 32: lim.algorithmTarget ^= 1u; break;
+        case 9: lim.thresholdTarget = 0.5f; break;
+        case 12: lim.delayFramesTarget = 400u; break;
+        case 14: lim.attackCoeff = 0.02f; lim.releaseCoeff = 0.0005f; break;
+        case 19: lim.delayFramesTarget = 0u; break;
+        case 21: lim.enabled = false; break;
+        case 23: lim.enabled = true; lim.thresholdTarget = 0.95f; break;
+        case 26: lim.Reset(); break;
+        case 28: lim.delayFramesTarget = 8192u; lim.thresholdTarget = 0.3f; break;
+        default: break;
+        }
+        const uint32_t frames = kSizes[b % 7];
+        const int kind = (b / 3) % 4;
+        const uint32_t channels = layout == 0u ? 2u : layout;
+        buf.assign(static_cast<size_t>(frames) * channels, 0.0f);
+        for (float& s : buf) {
+            seed = seed * 1664525u + 1013904223u;
+            const float noise = static_cast<float>(static_cast<int32_t>(seed)) *
+                                (1.0f / 2147483648.0f);
+            const uint32_t t = n++ / channels;
+            switch (kind) {
+            case 0: s = ((t / 300u) % 3u == 0u ? 2.5f : 0.2f) * noise; break;
+            case 1: s = 1.6f * std::sin(0.0571f * static_cast<float>(t)); break;
+            case 2: s = 0.0f; break;
+            default:
+                s = (t % 97u == 0u ? 3.0f : 0.7f) *
+                    std::sin(0.013f * static_cast<float>(t)) + 0.05f * noise;
+            }
+        }
+        if (layout == 0u) {
+            left.resize(frames);
+            right.resize(frames);
+            for (uint32_t f = 0u; f < frames; ++f) {
+                left[f] = buf[f * 2u];
+                right[f] = buf[f * 2u + 1u];
+            }
+            lim.ProcessPlanar(left.data(), right.data(), frames, unused);
+            h = HashBits(h, left.data(), frames);
+            h = HashBits(h, right.data(), frames);
+        } else {
+            lim.Process(buf.data(), frames, channels, unused);
+            h = HashBits(h, buf.data(), buf.size());
+        }
+        const float meters[5] = {lim.inputPeakL, lim.inputPeakR, lim.outputPeakL,
+                                 lim.outputPeakR, lim.gainReductionDb};
+        h = HashBits(h, meters, 5u);
+    }
+    return h;
+}
+
+bool TestGoldenOutput() {
+    static const uint64_t kExpected[16] = {
+        0x51581b4a21b6a4c3ull, 0xcd0da1deda3b05a0ull, 0x9327d7c039bdaf0full, 0x8a53630e7a16c1f8ull,
+        0xd235db5cca2736d8ull, 0x7dfaa460c77a5bb8ull, 0xdf7be3da064e53ccull, 0x3320a05dfaf03b59ull,
+        0xa7a725d2ac633d81ull, 0x628aa014bdb7642aull, 0x67c990b50347110dull, 0xaa00a140f60cac10ull,
+        0xd13eee582275e647ull, 0xf606efcf7e30ea30ull, 0xabba30467ca86397ull, 0x6244671828e6ec1eull};
+    bool ok = true;
+    int i = 0;
+    for (uint32_t rate : {44100u, 48000u})
+        for (LimiterAlgorithm algo : {LimiterAlgorithm::Classic, LimiterAlgorithm::Adaptive})
+            for (uint32_t layout = 0u; layout < 4u; ++layout, ++i) {
+                const uint64_t got = RunGolden(rate, algo, layout);
+                std::printf("  golden[%d] = 0x%016llxull\n", i,
+                            static_cast<unsigned long long>(got));
+#if defined(_MSC_VER) && defined(_M_X64)
+                ok = ok && got == kExpected[i];
+#endif
+            }
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -226,9 +264,8 @@ int main() {
         {"bypass-no-lookahead-latency", TestBypassHasNoLookaheadLatency},
         {"slow-attack-impulse", TestImpulseIsCaughtEvenWithSlowUserAttack},
         {"dense-wall-bounded", TestDenseWallStaysBounded},
-        {"router-classic-matches-core", TestRouterClassicMatchesClassicCore},
-        {"router-adaptive-matches-core", TestRouterAdaptiveMatchesAdaptiveCore},
         {"router-live-switch-finite", TestRouterLiveSwitchStaysFinite},
+        {"golden-output", TestGoldenOutput},
     };
 
     bool ok = true;

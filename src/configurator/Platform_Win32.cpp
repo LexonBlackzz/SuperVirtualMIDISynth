@@ -123,6 +123,16 @@ public:
         return true;
     }
 
+    bool TakeCloseRequest() override {
+        const bool asked = closeAsked_;
+        closeAsked_ = false;
+        return asked;
+    }
+    void Quit() override {
+        forceClose_ = true;
+        if (hwnd_) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    }
+
     bool IsMinimized() const override {
         return hwnd_ != nullptr && IsIconic(hwnd_) != FALSE;
     }
@@ -278,13 +288,9 @@ private:
         }
         case WM_CLOSE: {
             Win32Platform* p = self(hWnd);
-            if (p && p->hooks_.hasUnsavedChanges && p->hooks_.hasUnsavedChanges()) {
-                const int choice = MessageBoxW(
-                    hWnd,
-                    L"Configuration has unsaved changes.\nClose anyway?",
-                    L"SuperVirtualMIDISynth V3",
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-                if (choice != IDYES) return 0;
+            if (p && !p->forceClose_ && p->hooks_.hasUnsavedChanges && p->hooks_.hasUnsavedChanges()) {
+                p->closeAsked_ = true;   // the app shows its own confirmation
+                return 0;
             }
             DestroyWindow(hWnd);
             return 0;
@@ -446,6 +452,8 @@ private:
 
     Hooks hooks_;
     HWND hwnd_ = nullptr;
+    bool closeAsked_ = false;
+    bool forceClose_ = false;
     ID3D11Device* d3dDevice_ = nullptr;
     ID3D11DeviceContext* d3dContext_ = nullptr;
     IDXGISwapChain* swapChain_ = nullptr;

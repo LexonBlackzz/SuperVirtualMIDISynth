@@ -73,6 +73,7 @@ private:
     void HandleKeyboardShortcuts();
     void JumpTo(const SettingDef& def);
     void SaveConfig();
+    void DrawCloseConfirm();
 
     std::unique_ptr<Platform> platform_;
     bool running_ = false;

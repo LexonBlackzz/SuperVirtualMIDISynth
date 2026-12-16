@@ -135,10 +135,19 @@ public:
                 (event.type == SDL_WINDOWEVENT &&
                  event.window.event == SDL_WINDOWEVENT_CLOSE &&
                  event.window.windowID == SDL_GetWindowID(window_));
-            if (closeRequested && ConfirmClose()) return false;
+            if (closeRequested) {
+                if (hooks_.hasUnsavedChanges && hooks_.hasUnsavedChanges()) closeAsked_ = true;
+                else quit_ = true;
+            }
         }
-        return true;
+        return !quit_;
     }
+    bool TakeCloseRequest() override {
+        const bool asked = closeAsked_;
+        closeAsked_ = false;
+        return asked;
+    }
+    void Quit() override { quit_ = true; }
 
     bool IsMinimized() const override {
         return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0;
@@ -230,21 +239,9 @@ public:
     }
 
 private:
-    // True if the window may close (no unsaved edits, or the user said so).
-    bool ConfirmClose() {
-        if (!hooks_.hasUnsavedChanges || !hooks_.hasUnsavedChanges()) return true;
-        const SDL_MessageBoxButtonData buttons[] = {
-            {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Keep open"},
-            {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Close anyway"}};
-        SDL_MessageBoxData box{SDL_MESSAGEBOX_WARNING, window_,
-                               "SuperVirtualMIDISynth V3",
-                               "Configuration has unsaved changes.\nClose anyway?",
-                               2, buttons, nullptr};
-        int choice = 0;
-        return SDL_ShowMessageBox(&box, &choice) == 0 && choice == 1;
-    }
-
     Hooks hooks_;
+    bool closeAsked_ = false;
+    bool quit_ = false;
     SDL_Window* window_ = nullptr;
     SDL_GLContext glContext_ = nullptr;
     mutable int width_ = kDefaultWidth;
