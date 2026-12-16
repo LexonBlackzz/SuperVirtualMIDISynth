@@ -691,6 +691,8 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
     } else if (core::Core* v4 = self->v4Core_.get()) {
         // Live settings changed (mailbox, or the master's copy on a shard).
         if (std::memcmp(snap, &self->v4Live_, sizeof(RuntimeConfigSnapshot)) != 0) {
+            if (snap->correctnessMode != self->v4Live_.correctnessMode)
+                v4->SetPerformance(!snap->correctnessMode);
             self->v4Live_ = *snap;
             v4->ApplyLive(*snap);
         }

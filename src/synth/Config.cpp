@@ -467,6 +467,7 @@ json MakeDefaultJson(const EngineConfig& cfg) {
             {"steal_reject", cfg.stealReject},
             {"ghost_budget", cfg.ghostBudget},
             {"drop_zero_life_victims", cfg.dropZeroLifeVictims},
+            {"key_merge", cfg.keyMerge},
             {"launch_staging", cfg.launchStaging},
             {"launch_staging_auto", cfg.launchStagingAuto},
             {"bulk_admission_percent", cfg.bulkAdmissionPercent},
@@ -1123,6 +1124,8 @@ void ApplyJson(const json& root, EngineConfig& cfg) {
             AppendWarning(cfg.configWarning, "voices.ghost_budget");
         if (!ReadBool(*it, "drop_zero_life_victims", cfg.dropZeroLifeVictims))
             AppendWarning(cfg.configWarning, "voices.drop_zero_life_victims");
+        if (!ReadBool(*it, "key_merge", cfg.keyMerge))
+            AppendWarning(cfg.configWarning, "voices.key_merge");
         if (!ReadBool(*it, "launch_staging", cfg.launchStaging))
             AppendWarning(cfg.configWarning, "voices.launch_staging");
         if (!ReadBool(*it, "launch_staging_auto", cfg.launchStagingAuto))
@@ -1337,6 +1340,7 @@ EngineConfig EngineConfig::Default() {
     cfg.largePages = false;       // opt-in: standard aligned allocation by default
     cfg.keepLoaded = false;       // opt-in: the engine shuts down with its last client
     cfg.dropZeroLifeVictims = false;  // opt-in: exact steal-fade tails by default
+    cfg.keyMerge = false;
     cfg.launchStaging = false;    // forced staging is opt-in
     cfg.launchStagingAuto = true; // large pools stage on their own
     cfg.bulkAdmissionPercent = 0; // opt-in: every note-on launches

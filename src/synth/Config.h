@@ -166,6 +166,9 @@ struct EngineConfig {
     // the whole-voice plan launch chains of such steals lazily. Applied at
     // engine init. Off by default (audio unchanged).
     bool dropZeroLifeVictims;
+    // v4 core, Performance mode only: a key starts at most one note per
+    // 20 ms and repeats join it.  Applied at engine init.  Off by default.
+    bool keyMerge;
     // Experimental: staged steal relaunches with deferred ghost copies (bit-
     // identical audio). Applied at engine init. Off by default.
     bool launchStaging;

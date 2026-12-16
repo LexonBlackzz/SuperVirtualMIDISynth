@@ -64,6 +64,7 @@ private:
     void RecreateFonts(float scale, bool rendererBackendInitialized);
 
     void DrawTopBar();
+    void DrawCoreSwitch();   // Home header: v3 / v4, with a confirmation
     void DrawSidebar();
     void DrawSearchResults();
     void DrawSaveBar(ImVec2 areaMin, ImVec2 areaMax);

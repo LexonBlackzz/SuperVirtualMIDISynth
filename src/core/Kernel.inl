@@ -148,10 +148,16 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
         float gain = v.gain, z1 = v.z1, z2 = v.z2;
         uint32_t left = v.left, relLeft = v.relLeft;
         bool finished = false;
+        // A muted voice mixes nothing: unless a filter needs its input, it
+        // skips the sample reads (its state advances exactly as before).
+        const bool read = !mute || filter;
         for (const uint32_t end = n + run; n < end;) {
-            // Sample data streams from memory: ask for it a few chunks ahead.
-            Prefetch(src + Index(pos + (step << 6)));
-            F x = Fetch(src, pos, stepK);
+            F x = Set1(0.0f);
+            if (read) {
+                // Sample data streams from memory: ask for it a few chunks ahead.
+                Prefetch(src + Index(pos + (step << 6)));
+                x = Fetch(src, pos, stepK);
+            }
             pos += step * kW;
             if (filter) {
                 alignas(32) float t[kW];

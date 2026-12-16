@@ -1338,6 +1338,9 @@ public:
         c.backend = o.backend;
         c.rotationMode = o.phaseRotationMode;
         c.live.masterVolume = 1.0f;   // the host applies master volume after
+        // Performance mode offline: SVMS_CORRECTNESS_MODE=0, as for the driver.
+        if (const char* mode = std::getenv("SVMS_CORRECTNESS_MODE")) c.performance = mode[0] == '0';
+        if (const char* merge = std::getenv("SVMS_KEY_MERGE")) c.keyMerge = merge[0] == '1';
         if (const char* cap = std::getenv("SVMS_RENDER_CAP")) c.renderCapPercent = uint32_t(std::strtoul(cap, nullptr, 10));
         if (!core_.Init(c, fonts)) { error = "v4 core: out of memory"; return false; }
         maxFrames_ = c.maxFrames;
@@ -1439,9 +1442,9 @@ private:
 public:
     ~V4OfflineSession() override {
         const core::CoreStats st = core_.Stats();
-        std::fprintf(stderr, "v4 core: plan %.2f s, render %.2f s, post %.2f s, launches %llu, steals %llu, dropped %llu, voice-samples %.3g, segments %.3g, ghosts lost %llu\n",
+        std::fprintf(stderr, "v4 core: plan %.2f s, render %.2f s, post %.2f s, launches %llu, steals %llu, dropped %llu, voice-samples %.3g, segments %.3g, ghosts lost %llu, merged %llu\n",
                      st.planSeconds, st.renderSeconds, st.postSeconds, (unsigned long long)st.launches,
-                     (unsigned long long)st.steals, (unsigned long long)st.dropped, double(st.voiceSamples), double(st.segments), (unsigned long long)st.ghostsLost);
+                     (unsigned long long)st.steals, (unsigned long long)st.dropped, double(st.voiceSamples), double(st.segments), (unsigned long long)st.ghostsLost, (unsigned long long)st.merged);
     }
 };
 

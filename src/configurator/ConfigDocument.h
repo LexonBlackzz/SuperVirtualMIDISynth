@@ -149,6 +149,7 @@ struct ConfigValues {
     // Experimental: skip the steal-fade tail of voices stolen on their birth
     // frame and launch chains of such steals lazily (needs restart).
     bool dropZeroLifeVictims = false;
+    bool keyMerge = false;
     // Experimental: pick steal victims from a bounded sample of voices instead
     // of the quietest one (needs restart).
     bool sampledSteal = false;

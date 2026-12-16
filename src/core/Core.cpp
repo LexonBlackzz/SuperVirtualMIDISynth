@@ -43,6 +43,7 @@ namespace {
 constexpr uint32_t kClasses = 128u;     // exclusive classes tracked per channel
 constexpr uint32_t kBuckets = 128u;     // steal-score buckets (quarter octaves)
 constexpr uint32_t kJobVoices = 256u;   // voices per worker job
+constexpr uint32_t kMergeMs = 20u;      // performance mode: one note per key per this many ms
 
 bool CpuHasAvx2() {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -261,9 +262,9 @@ struct Core::Impl {
 
     // Load management.
     RenderCapGovernor cap;
-    bool decimation = false;
+    bool decimation = false, performance = false;
     uint32_t pendingCap = UINT32_MAX;
-    int pendingDecimation = -1;
+    int pendingDecimation = -1, pendingPerformance = -1;
     std::vector<RenderEvent> filtered;
     CoreStats stats;
 
@@ -613,6 +614,7 @@ struct Core::Impl {
         const float vg = velGain[vel];
         if (vg <= 0.0f) return;
         channels.NoteOn(c, key, vel);
+        if (performance && cfg.keyMerge && MergeHit(c, key, vg, frame)) return;
         uint32_t preset = channels.GetSelectedPreset(c);
         if (selFont[c] >= fonts.count || !fonts.data[selFont[c]] ||
             preset >= fonts.data[selFont[c]]->presetCount) {
@@ -667,7 +669,45 @@ struct Core::Impl {
                 InitVoice(s, layers[i], c, key, vel, frame, ordinal, gen);
                 ++stats.launches;
             }
+            if (performance && cfg.keyMerge) {
+                KeyMerge& km = merges[size_t(c) * kNoteCount + key];
+                km.at = framesDone + frame;
+                km.gen = gen;
+                km.energy = double(vg) * vg;
+            }
         }
+    }
+
+    // Key merging (performance mode): a key launches at most one note per kMergeMs.  A
+    // note-on inside that window joins the key's newest note instead: its
+    // voices grow by sqrt((E + vg^2) / E), so the key is as loud as the
+    // separate notes would be on average, and the note's own note-off is
+    // owed (absorbed later), so the joined note lasts until the last one
+    // it stands for is released.
+    struct KeyMerge { uint64_t at = 0u; uint32_t gen = 0u, owed = 0u; double energy = 0.0; };
+    std::vector<KeyMerge> merges;   // per (channel, key)
+    bool MergeHit(uint8_t c, uint8_t key, float vg, uint32_t frame) {
+        if (merges.empty()) {
+            try { merges.resize(size_t(kChannelCount) * kNoteCount); } catch (...) { return false; }
+        }
+        KeyMerge& km = merges[size_t(c) * kNoteCount + key];
+        const uint64_t now = framesDone + frame;
+        if (km.gen == 0u || now - km.at >= uint64_t(cfg.sampleRate) * kMergeMs / 1000u) return false;
+        const float boost = float(std::sqrt((km.energy + double(vg) * vg) / km.energy));
+        bool any = false;
+        for (uint32_t s = keyHead[c * kNoteCount + key]; s != kNone; s = cold[s].keyNext) {
+            if (cold[s].playIndex != km.gen) continue;
+            Voice& v = hot[s];
+            v.gainL *= boost;
+            v.gainR *= boost;
+            v.level *= boost;
+            any = true;
+        }
+        if (!any) return false;   // the note was released or stolen: launch anew
+        km.energy += double(vg) * vg;
+        ++km.owed;
+        ++stats.merged;
+        return true;
     }
 
     // Releases the oldest generation sounding on (channel, key), or holds it
@@ -676,6 +716,10 @@ struct Core::Impl {
         if (c >= kChannelCount || key >= kNoteCount) return;
         const bool sustain = channels.IsSustainActive(c);
         channels.NoteOff(c, key);
+        if (!merges.empty() && merges[size_t(c) * kNoteCount + key].owed) {
+            --merges[size_t(c) * kNoteCount + key].owed;
+            return;
+        }
         const uint32_t at = c * kNoteCount + key;
         const uint32_t first = keyHead[at];
         if (first == kNone) return;
@@ -765,6 +809,8 @@ struct Core::Impl {
             else if (sostenutoWas && !on)
                 PedalUp(c, kHeldSostenuto, frame);
         }
+        if ((cc == 120u || cc == 123u) && !merges.empty())   // owed note-offs die with the notes
+            for (uint32_t k = 0u; k < kNoteCount; ++k) merges[size_t(c) * kNoteCount + k] = KeyMerge{};
         if (cc == 120u) ForChannel(c, [&](uint32_t s) { Kill(s, frame); });
         if (cc == 120u) KillGhosts(c, frame);
         if (cc == 123u) ForChannel(c, [&](uint32_t s) { if (!Released(s)) Release(s, frame); });
@@ -1103,6 +1149,7 @@ struct Core::Impl {
         for (size_t i = active.size(); i-- > 0u;) if (Live(i)) Free(active[i]);
         Compact();
         ghosts.clear();
+        merges.clear();
         masterVolume = 1.0f;
         ResetChannels();
         playIndex = 1u;
@@ -1150,6 +1197,7 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     BuildVelocityTable(m.channels, m.live, m.velGain);
     m.cap.SetPercent(config.renderCapPercent);
     m.decimation = config.decimation;
+    m.performance = config.performance;
     m.retired.resize(1u);
     uint32_t threads = config.renderThreads;
     if (threads == 0u) threads = (std::min)(16u, (std::max)(1u, std::thread::hardware_concurrency()));
@@ -1162,6 +1210,7 @@ void Core::SetAdmit(NoteOnAdmit admit, void* user) { impl_->admit = admit; impl_
 void Core::ApplyLive(const RuntimeConfigSnapshot& live) { impl_->pendingLive = live; impl_->livePending = true; }
 void Core::SetRenderCap(uint32_t percent) { impl_->pendingCap = percent; }
 void Core::SetDecimation(bool on) { impl_->pendingDecimation = on ? 1 : 0; }
+void Core::SetPerformance(bool on) { impl_->pendingPerformance = on ? 1 : 0; }
 void Core::SetFonts(const CoreFonts& fonts) {
     // Converted here, on the caller's thread, so the swap at the next block
     // only moves the result.  Out of memory: the swap does not happen.
@@ -1193,6 +1242,11 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
     }
     if (m.pendingCap != UINT32_MAX) { m.cap.SetPercent(m.pendingCap); m.pendingCap = UINT32_MAX; }
     if (m.pendingDecimation >= 0) { m.decimation = m.pendingDecimation != 0; m.pendingDecimation = -1; }
+    if (m.pendingPerformance >= 0) {
+        m.performance = m.pendingPerformance != 0;
+        m.pendingPerformance = -1;
+        if (!m.performance) m.merges.clear();   // owed note-offs go back to their notes
+    }
     if (m.fontsPending || (m.pendingVoices != 0u && m.pendingVoices != m.cfg.maxVoices)) {
         // Sounding voices fade out over this block on the old store and pool;
         // the block's events then play on the new ones.

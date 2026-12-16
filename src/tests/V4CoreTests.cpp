@@ -427,6 +427,39 @@ static void MergedNoteOnLaunchesEach() {
 // The pool starts small and grows to fit each block's notes, up to the
 // user's limit: a limit of two billion costs nothing until notes need it,
 // and growing while voices sound changes nothing in the output.
+// Performance mode launches one note per key per 20 ms: repeats join the
+// newest note (louder by their energy) and the joined note ends with the last
+// of their note-offs.  Quality mode launches every note.
+static void NoteMergeBoundsVoices() {
+    TestFont font;
+    std::vector<RenderEvent> ev;
+    for (uint32_t i = 0u; i < 40u; ++i) ev.push_back(On(60u, i * 10u));       // 40 hits in 8 ms
+    for (uint32_t i = 0u; i < 39u; ++i) ev.push_back(Off(60u, 1000u + i));
+    ev.push_back(Off(60u, 3000u));
+    auto run = [&](bool performance, uint32_t frames, CoreStats& st) {
+        CoreConfig c = Config(256u);
+        c.performance = performance;
+        c.keyMerge = true;
+        Core core;
+        CHECK(core.Init(c, font.fonts));
+        const Out o = Play(core, ev, frames, 256);
+        st = core.Stats();
+        double e = 0.0;
+        for (uint32_t i = 512u; i < 1000u; ++i) e += double(o.l[i]) * o.l[i];
+        return e;
+    };
+    CoreStats q, p;
+    const double eq = run(false, 2048u, q), ep = run(true, 2048u, p);
+    CHECK(q.launches == 40u && q.merged == 0u);
+    CHECK(p.launches == 1u && p.merged == 39u);
+    CHECK(p.active == 1u);                       // 39 note-offs absorbed, still held
+    const double db = 10.0 * std::log10(ep / eq);   // sqrt(40) vs 40 same-phase voices: -16 dB
+    CHECK(db > -17.0 && db < -15.0);
+    CoreStats end;
+    run(true, 4096u, end);
+    CHECK(end.active == 0u);                     // the last note-off ends it
+}
+
 static void PoolGrowsOnDemand() {
     TestFont font;
     auto notes = [](uint32_t from, uint32_t n) {
@@ -483,6 +516,7 @@ int main() {
         {"MergedNoteOnLaunchesEach", MergedNoteOnLaunchesEach},
         {"LaunchCacheFollowsChanges", LaunchCacheFollowsChanges},
         {"PoolGrowsOnDemand", PoolGrowsOnDemand},
+        {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
     };
     for (auto& t : tests) {
         const int before = g_failures;

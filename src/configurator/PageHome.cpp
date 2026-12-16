@@ -475,6 +475,26 @@ void ProfileCard(ConfigDocument& doc) {
         if (ConfiguratorApp* app = GetLiveLinkContext().app) app->Navigate(NavPage::Performance);
     }
     ui::CardHeaderEnd();
+    if (doc.Working().v4Core) {   // v4: one switch, Quality or Performance
+        ConfigValues& w = doc.Working();
+        static const char* modes[2] = {"Quality", "Performance"};
+        int idx = w.correctnessMode ? 0 : 1;
+        if (ui::Segmented("##v4prof", &idx, modes, 2, -1.0f)) {
+            w.correctnessMode = idx == 0;
+            doc.MarkDirty();
+        }
+        ImGui::Dummy(ImVec2(0.0f, 10.0f * s - ImGui::GetStyle().ItemSpacing.y));
+        ui::PushText(0, 13.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, k.muted);
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(w.correctnessMode ? "Every voice rendered exactly."
+                                                 : "Allows the shortcuts you turn on under Details.");
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+        ui::PopFont();
+        ui::EndCard();
+        return;
+    }
     static const char* labels[3] = {"Accurate", "Balanced", "Extreme"};
     static const char* descs[3] = {
         "Every note exactly as written. For normal MIDI and for recording.",

@@ -192,6 +192,7 @@ ConfigValues ConfigDocument::Defaults() {
     d.keepLoaded = false;
     d.v4Core = false;
     d.dropZeroLifeVictims = false;
+    d.keyMerge = false;
     d.sampledSteal = false;
     d.launchStaging = false;
     d.launchStagingAuto = true;
@@ -501,6 +502,7 @@ void ConfigDocument::FromJson(const json& root) {
         ReadBool(*it, "steal_reject", working_.stealReject);
         ReadNum(*it, "ghost_budget", working_.ghostBudget, 0u, 65536u);
         ReadBool(*it, "drop_zero_life_victims", working_.dropZeroLifeVictims);
+        ReadBool(*it, "key_merge", working_.keyMerge);
         ReadBool(*it, "sampled_steal", working_.sampledSteal);
         ReadBool(*it, "launch_staging", working_.launchStaging);
         ReadBool(*it, "launch_staging_auto", working_.launchStagingAuto);
@@ -654,6 +656,7 @@ nlohmann::json ConfigDocument::ToJson() const {
     root["voices"]["steal_reject"] = working_.stealReject;
     root["voices"]["ghost_budget"] = working_.ghostBudget;
     root["voices"]["drop_zero_life_victims"] = working_.dropZeroLifeVictims;
+    root["voices"]["key_merge"] = working_.keyMerge;
     root["voices"]["sampled_steal"] = working_.sampledSteal;
     root["voices"]["launch_staging"] = working_.launchStaging;
     root["voices"]["launch_staging_auto"] = working_.launchStagingAuto;
@@ -883,6 +886,7 @@ bool ConfigValuesEqual(const ConfigValues& a, const ConfigValues& b) {
         && a.stealReject == b.stealReject
         && a.ghostBudget == b.ghostBudget
         && a.dropZeroLifeVictims == b.dropZeroLifeVictims
+        && a.keyMerge == b.keyMerge
         && a.sampledSteal == b.sampledSteal
         && a.launchStaging == b.launchStaging
         && a.launchStagingAuto == b.launchStagingAuto

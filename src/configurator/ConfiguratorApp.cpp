@@ -449,6 +449,7 @@ void ConfiguratorApp::RenderFrame() {
     ui::SetScrollHost();
     for (const PageHeader& h : kPageHeaders) {
         if (h.page != page_) continue;
+        if (page_ == NavPage::Home) DrawCoreSwitch();
         ui::PushText(2, k.rack ? 22.0f : 26.0f);
         ImGui::TextUnformatted(ui::Caps(h.title));
         ui::PopFont();
@@ -518,6 +519,60 @@ static float MasterVolumeFromDb(float db) {
     return std::pow(10.0f, db / 20.0f);
 }
 
+// The synth core switch, top right of the Home header.  Switching asks
+// first; the pages follow the chosen core (the Performance page has a v4
+// layout of its own).
+void ConfiguratorApp::DrawCoreSwitch() {
+    ConfigValues& w = config_.Working();
+    const float s = ui::Scale();
+    static const char* labels[2] = {"v3", "v4"};
+    static int wanted = -1;
+    const ImVec2 size = ui::SegmentedSize(labels, 2);
+    const ImVec2 back = ImGui::GetCursorPos();
+    ImGui::SetCursorPos(ImVec2(back.x + ImGui::GetContentRegionAvail().x - size.x, back.y));
+    int idx = w.v4Core ? 1 : 0;
+    if (ui::Segmented("##corehome", &idx, labels, 2) && idx != (w.v4Core ? 1 : 0)) {
+        wanted = idx;
+        ImGui::OpenPopup("##coreconfirm");
+    }
+    ImGui::SetCursorPos(back);
+
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(440.0f * s, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ui::Tok().rCard * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::Tok().rCard * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * s, 22.0f * s));
+    if (ImGui::BeginPopupModal("##coreconfirm", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                                             ImGuiWindowFlags_NoMove)) {
+        const bool toV4 = wanted == 1;
+        ui::PushText(2, 18.0f);
+        ImGui::TextUnformatted(toV4 ? "Switch to the v4 core?" : "Switch back to the v3 core?");
+        ui::PopFont();
+        ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+        ui::PushText(0, 14.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::Tok().muted);
+        ImGui::TextWrapped("%s", toV4
+            ? "v4 is a newer, shorter synth core with no voice ceiling. It is experimental: no GPU rendering, "
+              "per-key cap or ghost budget yet. Its settings pages look different. "
+              "You can switch back at any time here on Home."
+            : "v3 is the established core, with every feature and setting. "
+              "You can switch to v4 again at any time here on Home.");
+        ImGui::TextWrapped("Applies when the playing app reopens MIDI.");
+        ImGui::PopStyleColor();
+        ui::PopFont();
+        ImGui::Dummy(ImVec2(0.0f, 12.0f * s));
+        if (ui::Button(toV4 ? "Switch to v4" : "Switch to v3", ui::ButtonKind::Primary)) {
+            w.v4Core = toV4;
+            config_.MarkDirty();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(0.0f, 10.0f * s);
+        if (ui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(3);
+}
+
 void ConfiguratorApp::DrawTopBar() {
     const ui::Tokens& k = ui::Tok();
     const float s = dpiScale_;
@@ -552,7 +607,8 @@ void ConfiguratorApp::DrawTopBar() {
     tx += ts.x + 10.0f * s;
     ui::PopFont();
     char version[64];
-    std::snprintf(version, sizeof(version), "V3 \xC2\xB7 %s", svms::build::kProductVersion);
+    std::snprintf(version, sizeof(version), "%s \xC2\xB7 %s", config_.Working().v4Core ? "V4" : "V3",
+                  svms::build::kProductVersion);
     ui::PushNum(12.0f);
     ts = ImGui::CalcTextSize(version);
     dl->AddText(ImVec2(tx, cy - ts.y * 0.5f), k.muted, version);

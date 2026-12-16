@@ -402,7 +402,7 @@ void CpuCard(ConfigDocument& doc) {
         }
         ui::EndRow();
     }
-    {
+    if (!w.v4Core) {
         ui::BeginRow("largePages", "Large memory pages",
                      "Faster at huge voice limits. Needs the \xE2\x80\x9CLock pages in memory\xE2\x80\x9D privilege.",
                      ImVec2(46.0f * s, 28.0f * s));
@@ -494,9 +494,16 @@ void Internals(ConfigDocument& doc) {
 
 } // namespace
 
+void VoiceLimitCard(ConfigDocument& doc);
+void DrawPerformancePageV4(ConfigDocument& doc);
+
 void DrawPerformancePage(ConfigDocument& doc) {
     ConfigValues& w = doc.Working();
     const float s = ui::Scale();
+    if (w.v4Core) {   // the v4 core has its own, shorter page
+        DrawPerformancePageV4(doc);
+        return;
+    }
 
     ui::BeginCard("##profile", "Profile", "Sets the switches below.", 0.0f, "profile");
     ProfileCards(doc);
@@ -514,7 +521,17 @@ void DrawPerformancePage(ConfigDocument& doc) {
     }
     ui::EndCard();
 
-    // Voice limit
+    VoiceLimitCard(doc);
+    Shortcuts(doc);
+    CpuCard(doc);
+
+    if (ui::Disclosure("perf", "Engine internals", "Retire floor, per-key cap, ghosts, memory cap"))
+        Internals(doc);
+}
+
+void VoiceLimitCard(ConfigDocument& doc) {
+    ConfigValues& w = doc.Working();
+    const float s = ui::Scale();
     ui::BeginCard("##voicelimit", "Voice limit",
                   "How many notes can sound at once.", 0.0f, "voices");
     {
@@ -569,12 +586,54 @@ void DrawPerformancePage(ConfigDocument& doc) {
                 ui::Tok().acc, 13.0f);
     }
     ui::EndCard();
+}
 
-    Shortcuts(doc);
+// The v4 core's page: only what v4 reads.  Quality renders exactly; the
+// shortcuts that change the sound work only in Performance mode.
+void DrawPerformancePageV4(ConfigDocument& doc) {
+    ConfigValues& w = doc.Working();
+    const float s = ui::Scale();
+    const ImVec2 toggle(46.0f * s, 28.0f * s);
+
+    VoiceLimitCard(doc);
+
+    ui::BeginCard("##v4mode", "Mode", "Quality renders every voice exactly.");
+    {
+        static const char* labels[2] = {"Quality", "Performance"};
+        ui::BeginRow("correct", "Rendering", "Performance allows the shortcuts below. Applies live.",
+                     ui::SegmentedSize(labels, 2));
+        int idx = w.correctnessMode ? 0 : 1;
+        if (ui::Segmented("##v4mode", &idx, labels, 2)) {
+            w.correctnessMode = idx == 0;
+            doc.MarkDirty();
+        }
+        ui::EndRow();
+    }
+    ImGui::BeginDisabled(w.correctnessMode);
+    {
+        const ChipDef c[] = {{"Saves voices", ChipKind::Cpu}, {"Changes the sound", ChipKind::Bad}};
+        ui::BeginRow("keyMerge", "Key merging",
+                     "A key starts at most one note per 20 ms; repeats join it. Sounds fuller. Applies on restart.",
+                     toggle, c, 2);
+        if (ui::Toggle("##keymerge", &w.keyMerge, 0.04f)) doc.MarkDirty();
+        ui::EndRow();
+    }
+    ImGui::EndDisabled();
+    ui::EndCard();
+
+    ui::BeginCard("##v4load", "Under heavy load", nullptr);
+    {
+        const ChipDef c[] = {{"Saves a lot of CPU", ChipKind::Cpu}, {"Thins quiet layers", ChipKind::Bad}};
+        ui::BeginRow("decim", "Voice decimation", "Under heavy load, only the loudest voices are mixed.", toggle, c, 2);
+        if (ui::Toggle("##decim", &w.decimation, 0.08f)) {
+            doc.MarkDirty();
+            SendLiveCommand(SVMS_COMMAND_SET_DECIMATION, DecimationParam(w));
+        }
+        ui::EndRow();
+    }
+    ui::EndCard();
+
     CpuCard(doc);
-
-    if (ui::Disclosure("perf", "Engine internals", "Retire floor, per-key cap, ghosts, memory cap"))
-        Internals(doc);
 }
 
 } // namespace svms::cfg

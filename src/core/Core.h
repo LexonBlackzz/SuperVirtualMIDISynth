@@ -44,8 +44,12 @@ struct CoreConfig {
     RenderBackend backend = RenderBackend::Auto;
     uint32_t rotationMode = 0u;                // phase_rotation.mode, 0..4
     bool decimation = false;                   // quality.decimation
+    // Performance mode (quality.correctness_mode off): shortcuts that change
+    // the output a little for speed.  Off = every block is exact.
+    bool performance = false;
     uint32_t renderCapPercent = 0u;            // voices.render_cap_percent
     bool dropZeroLifeVictims = false;          // voices.drop_zero_life_victims
+    bool keyMerge = false;                     // voices.key_merge (performance mode only)
     RuntimeConfigSnapshot live{1.0f, 1.0f, 0.0f, 0u, false, false, false,
                                false, true, true, InterpolationMode::Linear,
                                FilterType::LowPass2Pole, PanLaw::ConstantPower,
@@ -58,6 +62,7 @@ struct CoreStats {
     double planSeconds = 0.0, renderSeconds = 0.0, postSeconds = 0.0;
     uint64_t voiceSamples = 0u, segments = 0u, ghostsLost = 0u;
     uint32_t capacity = 0u;                    // slots allocated now (<= the limit)
+    uint64_t merged = 0u;                      // key merging: note-ons joined to a recent one
 };
 
 // A note-on the host still wants (termination fences); null = all.
@@ -75,6 +80,7 @@ public:
     void ApplyLive(const RuntimeConfigSnapshot& live);  // next block
     void SetRenderCap(uint32_t percent);                 // next block
     void SetDecimation(bool on);                         // next block
+    void SetPerformance(bool on);                        // next block
     void SetFonts(const CoreFonts& fonts);               // next block, voices fade
     void Resize(uint32_t maxVoices);                     // next block, voices fade
     // Renders `frames` (≤ maxFrames) frames.  Output is overwritten.  With
