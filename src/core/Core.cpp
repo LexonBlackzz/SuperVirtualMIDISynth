@@ -159,7 +159,8 @@ public:
     }
     void Run(uint32_t jobs, uint32_t frames, Job job, void* user, float* L, float* R,
              float* const* busL, float* const* busR) {
-        bus_ = busL && busR;
+        mix_ = L != nullptr;   // without L the jobs mix nothing
+        bus_ = mix_ && busL && busR;
         if (bus_ && busPlanes_.empty()) {
             try { busPlanes_.assign(size_t(kGroups) * 2u * kChannelCount * frames_, 0.0f); }
             catch (...) { bus_ = false; }   // out of memory: the buses stay silent
@@ -171,7 +172,7 @@ public:
         wake_.notify_all();
         Work();
         { std::unique_lock<std::mutex> lock(mutex_); done_.wait(lock, [this] { return pending_ == 0u; }); }
-        for (uint32_t g = 0u; g < groups_; ++g) {
+        for (uint32_t g = 0u; mix_ && g < groups_; ++g) {
             const float* p = Plane(g);
             for (uint32_t i = 0u; i < frames; ++i) { L[i] += p[i]; R[i] += p[frames_ + i]; }
             if (bus_)
@@ -190,7 +191,7 @@ private:
             float* l = Plane(g);
             float* bl[kChannelCount];
             float* br[kChannelCount];
-            std::memset(l, 0, sizeof(float) * frames_ * 2u);
+            if (mix_) std::memset(l, 0, sizeof(float) * frames_ * 2u);
             if (bus_) {
                 std::memset(BusPlane(g, 0u), 0, sizeof(float) * frames_ * 2u * kChannelCount);
                 for (uint32_t c = 0u; c < kChannelCount; ++c) { bl[c] = BusPlane(g, c); br[c] = bl[c] + frames_; }
@@ -219,7 +220,7 @@ private:
     std::condition_variable wake_, done_;
     uint64_t generation_ = 0u;
     uint32_t pending_ = 0u, threads_ = 0u, frames_ = 0u, jobs_ = 0u, count_ = 0u, groups_ = 0u;
-    bool quit_ = false, bus_ = false;
+    bool quit_ = false, bus_ = false, mix_ = true;
     std::atomic<uint32_t> next_{0u};
     Job job_ = nullptr;
     void* user_ = nullptr;
@@ -1298,8 +1299,7 @@ struct Core::Impl {
         releasing = 0u;
         held = 0u;
         if (gpu) {
-            jobs = 1u;
-            GpuRender(L, R, busL, busR);
+            jobs = GpuRender(L, R, busL, busR);
         } else if (jobs) {
             workers.Run(jobs, frames, &JobThunk, this, L, R, busL, busR);
         }
@@ -1342,11 +1342,14 @@ struct Core::Impl {
 
     // Renders the stretch's voices and ghosts on the GPU: one input buffer
     // (GpuLayout.h), one submit, then the mix and each item's stage and level.
-    std::vector<uint32_t> gpuExt;   // item behind each extended record
-    void GpuRender(float* L, float* R, float* const* busL, float* const* busR) {
+    // Returns how many retire lists the read-back filled.
+    std::vector<uint32_t> gpuExt;     // the GPU's items in order: extended records, then plain slots
+    std::vector<uint32_t> gpuCounts;  // releasing, held per read-back job
+    const uint32_t* gpuBack = nullptr;
+    static constexpr uint32_t kBackItems = 8192u;   // items per read-back job
+    uint32_t GpuRender(float* L, float* R, float* const* busL, float* const* busR) {
         const uint32_t frames = stretchFrames;
-        std::vector<uint32_t>& gone = retired[0];
-        gone.clear();
+        retired[0].clear();
         // Items: those with events this block (and every ghost) get a record.
         gpuExt.clear();
         uint32_t nPlain = 0u, nUploads = uint32_t(gpuPatches.size());
@@ -1381,7 +1384,7 @@ struct Core::Impl {
         p.fastDecay = fastReleaseDecay;
         p.fastFrames = fastReleaseFrames;
         uint32_t* in = gpu->Input(size_t(p.oOps) + nOps * GI_OP_WORDS);
-        if (!in) { GpuLost(); return; }
+        if (!in) { GpuLost(); return 1u; }
         auto record = [&](uint32_t* to, const Voice& v, float vibCents, float vibStep, float vibPhase, uint32_t vibDelay) {
             std::memcpy(to, &v, sizeof(Voice));
             std::memcpy(to + GV_VIBCENTS, &vibCents, 4u);
@@ -1418,7 +1421,7 @@ struct Core::Impl {
         gpuPatches.clear();
         uint32_t* plain = in + p.oPlain;
         for (uint32_t s : active)
-            if (stamp[s] != block) *plain++ = s;
+            if (stamp[s] != block) { *plain++ = s; gpuExt.push_back(s); }
         for (uint32_t g = 0u; g < p.nGhosts; ++g) {
             const Ghost& gh = ghosts[g];
             if (gh.gpuSrc != kNone) { in[p.oGhost + g] = gh.gpuSrc; continue; }
@@ -1438,7 +1441,7 @@ struct Core::Impl {
         }
         opStart[kChannelCount] = at;
         const auto t0 = std::chrono::steady_clock::now();
-        if (!gpu->Run(p, uint32_t(hot.size()), gpuPrevGhosts)) { GpuLost(); return; }
+        if (!gpu->Run(p, uint32_t(hot.size()), gpuPrevGhosts)) { GpuLost(); return 1u; }
         if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * cfg.sampleRate > frames)
             ++stats.gpuLate;
 
@@ -1453,30 +1456,48 @@ struct Core::Impl {
         } else {
             for (uint32_t i = 0u; i < frames; ++i) { L[i] += mix[i]; R[i] += mix[frames + i]; }
         }
-        const uint32_t* back = out + p.oRead;
-        uint32_t nReleasing = 0u, nHeld = 0u;
-        auto voice = [&](uint32_t s, const uint32_t* r) {
-            if (!(r[1] & 256u)) { gone.push_back(s); return; }
-            Voice& v = hot[s];
-            std::memcpy(&v.level, r, 4u);
-            v.stage = uint8_t(r[1] & 255u);
-            rank[s] = Rank(v);
-            nReleasing += v.stage == kRelease;
-            nHeld += (v.flags & (kHeldSustain | kHeldSostenuto)) != 0u;
-        };
-        for (uint32_t i = 0u; i < p.nExt; ++i) {
-            const uint32_t item = gpuExt[i];
-            const uint32_t* r = back + size_t(i) * GO_WORDS;
-            if (!(item & GI_GHOST)) { voice(item, r); continue; }
-            if (!(r[1] & 256u)) { Ghost& g = ghosts[item & ~GI_GHOST]; g.fadeLeft = 0u; g.kill = true; }
+        // Read-back: each voice's level and stage, the steal ranks, retirements
+        // (one list per job, freed in job order: the same order as one pass).
+        gpuBack = out + p.oRead;
+        const uint32_t jobs = (std::max)(1u, (p.nItems + kBackItems - 1u) / kBackItems);
+        if (retired.size() < jobs) retired.resize(jobs);
+        gpuCounts.assign(2u * size_t(jobs), 0u);
+        if (jobs > 1u && threads > 1u) {
+            workers.Run(jobs, frames, &GpuBackThunk, this, nullptr, nullptr, nullptr, nullptr);
+        } else {
+            for (uint32_t j = 0u; j < jobs; ++j) GpuBack(j);
         }
-        uint32_t i = p.nExt;
-        for (uint32_t s : active)
-            if (stamp[s] != block) voice(s, back + size_t(i++) * GO_WORDS);
-        releasing += nReleasing;
-        held += nHeld;
+        for (uint32_t j = 0u; j < jobs; ++j) { releasing += gpuCounts[2u * j]; held += gpuCounts[2u * j + 1u]; }
         voiceSamples += uint64_t(p.nItems) * frames;   // what the GPU had to walk
         segments += p.nItems;
+        return jobs;
+    }
+    void GpuBack(uint32_t job) {
+        std::vector<uint32_t>& gone = retired[job];
+        gone.clear();
+        const uint32_t end = (std::min)(uint32_t(gpuExt.size()), (job + 1u) * kBackItems);
+        uint32_t nReleasing = 0u, nHeld = 0u;
+        for (uint32_t i = job * kBackItems; i < end; ++i) {
+            const uint32_t item = gpuExt[i];
+            const uint32_t* r = gpuBack + size_t(i) * GO_WORDS;
+            const bool alive = (r[1] & 256u) != 0u;
+            if (item & GI_GHOST) {
+                if (!alive) { Ghost& g = ghosts[item & ~GI_GHOST]; g.fadeLeft = 0u; g.kill = true; }
+                continue;
+            }
+            if (!alive) { gone.push_back(item); continue; }
+            Voice& v = hot[item];
+            std::memcpy(&v.level, r, 4u);
+            v.stage = uint8_t(r[1] & 255u);
+            rank[item] = Rank(v);
+            nReleasing += v.stage == kRelease;
+            nHeld += (v.flags & (kHeldSustain | kHeldSostenuto)) != 0u;
+        }
+        gpuCounts[2u * job] = nReleasing;
+        gpuCounts[2u * job + 1u] = nHeld;
+    }
+    static void GpuBackThunk(uint32_t job, float*, float*, float* const*, float* const*, void* user) {
+        static_cast<Impl*>(user)->GpuBack(job);
     }
 
     // The device is gone: its voices go with it, and the core goes on on the
