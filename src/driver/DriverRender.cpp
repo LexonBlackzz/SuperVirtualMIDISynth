@@ -2309,13 +2309,15 @@ uint64_t Driver::HandleNoteOn(uint8_t channel, uint8_t note, uint8_t velocity,
             setup.filterEnabled = filter.enabled;
         }
         const ChannelSoundCtl& ctl = channelSoundCtl_[channel];
-        if (ctl.cutoff != 0 || ctl.resonance != 0) {
+        // Note-on modulators (velocity, key) move the region's cutoff.
+        const int32_t fcMod = SF2FilterFcModCents(*matchedRegion, note, velocity);
+        if (ctl.cutoff != 0 || ctl.resonance != 0 || fcMod != 0) {
             const bool lowPass = matchedRegion->filterType ==
                 static_cast<uint8_t>(FilterType::LowPass2Pole);
             const PreparedVoiceFilter filter = PrepareVoiceLowPass(
                 static_cast<uint8_t>(FilterType::LowPass2Pole),
-                static_cast<int16_t>((lowPass ? matchedRegion->initialFilterFc : 13500) +
-                                     ctl.cutoff),
+                static_cast<int16_t>((std::max)(-32768, (std::min)(32767,
+                    (lowPass ? matchedRegion->initialFilterFc : 13500) + ctl.cutoff + fcMod))),
                 static_cast<int16_t>((lowPass ? matchedRegion->initialFilterQ : 0) +
                                      ctl.resonance),
                 static_cast<uint32_t>(sr));

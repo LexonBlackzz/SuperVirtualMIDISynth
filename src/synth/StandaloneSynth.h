@@ -1941,10 +1941,16 @@ private:
             voice.releaseDecay = prepared.releaseDecay;
             voice.gainLeft = prepared.panL;
             voice.gainRight = prepared.panR;
-            voice.filterA0 = prepared.filter.a0;
-            voice.filterB1 = prepared.filter.b1;
-            voice.filterB2 = prepared.filter.b2;
-            voice.filterEnabled = prepared.filter.enabled;
+            // Note-on modulators (velocity, key) move the region's cutoff.
+            const int32_t fcMod = SF2FilterFcModCents(region, note, velocity);
+            const PreparedVoiceFilter filter = fcMod == 0 ? prepared.filter : PrepareVoiceLowPass(
+                region.filterType,
+                int16_t((std::max)(-32768, (std::min)(32767, region.initialFilterFc + fcMod))),
+                region.initialFilterQ, engineRate_);
+            voice.filterA0 = filter.a0;
+            voice.filterB1 = filter.b1;
+            voice.filterB2 = filter.b2;
+            voice.filterEnabled = filter.enabled;
             voice.presetIndex = uint16_t(preset);
             voice.regionIndex = uint16_t(localRegion);
             voice.halfBand = prepared.halfBand;

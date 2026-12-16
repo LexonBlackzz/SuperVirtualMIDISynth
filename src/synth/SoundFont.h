@@ -48,6 +48,15 @@ struct SF2Sample {
     uint32_t sampleDataOffset;
 };
 
+// A note-on modulator onto the filter cutoff: amount (cents) x the source x
+// the amount source, each an SF2 source enum on note-on velocity, key number
+// or none.  amount 0 = unused.
+struct SFFilterMod {
+    uint16_t src;
+    uint16_t amtSrc;
+    int16_t amount;
+};
+
 struct SFSampleRegion {
     uint16_t sampleIndex;
     uint16_t presetIndex;
@@ -90,7 +99,36 @@ struct SFSampleRegion {
     // both fields with the same value. SFZ uses -1 for a group with no
     // off_by so membership alone does not acquire SF2 self-choke semantics.
     int16_t offByClass;
+    SFFilterMod filterFcMods[2];
 };
+
+// An SF2 modulator source (velocity, key number or none) at note-on, through
+// its curve, direction and polarity.
+inline float SF2NoteOnSource(uint16_t src, uint8_t key, uint8_t velocity) {
+    const uint16_t index = src & 0x7Fu;
+    if (index == 0u) return 1.0f;   // no controller counts as 1
+    float x = float(index == 2u ? velocity : key) / 127.0f;
+    if (src & 0x100u) x = 1.0f - x;
+    float y = x;
+    switch (src >> 10) {
+    case 1: y = x >= 1.0f ? 1.0f : -(40.0f / 96.0f) * std::log10(1.0f - x); break;   // concave
+    case 2: y = x <= 0.0f ? 0.0f : 1.0f + (40.0f / 96.0f) * std::log10(x); break;    // convex
+    case 3: y = x >= 0.5f ? 1.0f : 0.0f; break;                                      // switch
+    default: break;
+    }
+    y = y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y);
+    return (src & 0x200u) ? 2.0f * y - 1.0f : y;
+}
+
+// Cents the region's note-on modulators add to its filter cutoff.
+inline int32_t SF2FilterFcModCents(const SFSampleRegion& r, uint8_t key, uint8_t velocity) {
+    float cents = 0.0f;
+    for (const SFFilterMod& m : r.filterFcMods)
+        if (m.amount != 0)
+            cents += float(m.amount) * SF2NoteOnSource(m.src, key, velocity) *
+                     SF2NoteOnSource(m.amtSrc, key, velocity);
+    return int32_t(std::lround(cents));
+}
 
 enum SF2GeneratorType : uint16_t {
     Gen_StartAddrsOffset = 0,
@@ -202,6 +240,11 @@ struct SF2Data {
     SF2Generator generators[kMaxGenerators];
     uint32_t generatorCount;
     uint32_t pgenCount;
+
+    // pmod then imod, like the generators (ibag indices are offset by pmodCount).
+    SF2Modulator modulators[kMaxGenerators];
+    uint32_t modulatorCount;
+    uint32_t pmodCount;
 
     static constexpr uint32_t kMaxCompiledRegions = 65536;
     SFSampleRegion regions[kMaxCompiledRegions];
