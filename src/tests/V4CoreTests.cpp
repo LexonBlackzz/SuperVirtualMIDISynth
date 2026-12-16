@@ -555,6 +555,25 @@ static void OpenFiltersSkipInPerformance() {
     CHECK(MaxDiff(run(lp, 8000, true), run(lp, 8000, false)) == 0.0f);
 }
 
+// A note-on modulator (velocity -> cutoff, +12400 cents) moves the cutoff at
+// launch: velocity 50 from 4335 cents sounds as a fixed 9217-cent cutoff does
+// (4335 + 12400 x 50 / 127, rounded), and velocity 127 opens it further.
+static void VelocityMovesCutoff() {
+    auto run = [&](int16_t fc, int16_t mod, uint8_t vel) {
+        TestFont font(12000, true);
+        SFSampleRegion& r = font.data->regions[0];
+        r.filterType = uint8_t(FilterType::LowPass2Pole);
+        r.initialFilterFc = fc;
+        r.filterFcMods[0] = SFFilterMod{0x0002u, 0u, mod};
+        Core core;
+        CHECK(core.Init(Config(16u), font.fonts));
+        return Play(core, {On(60u, 0u, 0, vel), Off(60u, 3000u)}, 4096u, 512u);
+    };
+    const Out modded = run(4335, 12400, 50), fixed = run(9217, 0, 50);
+    CHECK(MaxDiff(modded, fixed) == 0.0f);
+    CHECK(MaxDiff(modded, run(4335, 0, 50)) > 0.0f);
+}
+
 // Short loops are copied out end to end; the output must not change beyond
 // rounding, across pitches, a bend and a stolen voice's ghost.
 static void UnrolledLoopsAreExact() {
@@ -923,6 +942,7 @@ int main() {
         {"RepeatedControllersAreFree", RepeatedControllersAreFree},
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},
         {"OpenFiltersSkipInPerformance", OpenFiltersSkipInPerformance},
+        {"VelocityMovesCutoff", VelocityMovesCutoff},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
     };
     for (auto& t : tests) {

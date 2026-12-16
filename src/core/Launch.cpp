@@ -101,8 +101,11 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
         v.vibDelay = Frames(TimecentsToSeconds(r.delayVibLfo), rate);
 
         const bool lowPass = r.filterType == uint8_t(FilterType::LowPass2Pole);
-        const bool edited = ctl.cutoff != 0 || ctl.resonance != 0;
-        const int fc = edited ? (lowPass ? r.initialFilterFc : 13500) + ctl.cutoff : r.initialFilterFc;
+        // Note-on modulators (velocity, key) move the region's cutoff.
+        const int32_t fcMod = SF2FilterFcModCents(r, key, velocity);
+        const bool edited = ctl.cutoff != 0 || ctl.resonance != 0 || fcMod != 0;
+        const int fc = (std::max)(-32768, (std::min)(32767, edited
+            ? (lowPass ? r.initialFilterFc : 13500) + ctl.cutoff + fcMod : int(r.initialFilterFc)));
         const int q = edited ? (lowPass ? r.initialFilterQ : 0) + ctl.resonance : r.initialFilterQ;
         const PreparedVoiceFilter f = PrepareVoiceLowPass(
             edited ? uint8_t(FilterType::LowPass2Pole) : r.filterType, int16_t(fc), int16_t(q), sampleRate);
