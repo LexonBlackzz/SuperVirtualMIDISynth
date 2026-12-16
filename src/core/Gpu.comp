@@ -15,6 +15,8 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
 #include "GpuLayout.h"
 
@@ -375,7 +377,31 @@ void main() {
         const uint ch = have ? v.channel : G_NONE;
         for (uint f0 = 0u; f0 < frames; f0 += G_TILE) {
             const bool quiet = subgroupAll(!have || QuietTile(f0));
-            for (uint k = 0u; k < G_TILE; ++k) {
+            if (quiet && planes == 2u) {
+                // The tile's 16 frames of L and R, summed over the subgroup by
+                // a transposed butterfly: each step trades half of what a lane
+                // holds with its partner, so after five steps lane i holds the
+                // sum of value i (31 shuffles where one sum per value takes
+                // 160).  The order is fixed, so the sum is deterministic.
+                float a[2u * G_TILE];
+                [[unroll]] for (uint k = 0u; k < G_TILE; ++k) {
+                    float x = 0.0;
+                    if (have) QuietStep(x);
+                    a[k] = x * mixL;
+                    a[G_TILE + k] = x * mixR;
+                }
+                const uint lane = gl_SubgroupInvocationID;
+                [[unroll]] for (uint w = G_TILE; w != 0u; w >>= 1u) {
+                    const bool hi = (lane & w) != 0u;
+                    [[unroll]] for (uint i = 0u; i < w; ++i) {
+                        const float give = hi ? a[i] : a[i + w];
+                        a[i] = (hi ? a[i + w] : a[i]) + subgroupShuffleXor(give, w);
+                    }
+                }
+                float sum = a[0];
+                for (uint w = 2u * G_TILE; w < gl_SubgroupSize; w <<= 1u) sum += subgroupShuffleXor(sum, w);
+                if (lane < 2u * G_TILE) sh[((lane / G_TILE) * G_MAX_SUBGROUPS + sg) * G_TILE + lane % G_TILE] = sum;
+            } else for (uint k = 0u; k < G_TILE; ++k) {
                 float x = 0.0;
                 if (quiet) { if (have) QuietStep(x); }
                 else if (have && f0 + k < frames) Step(f0 + k, x);

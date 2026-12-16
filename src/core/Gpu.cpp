@@ -132,7 +132,7 @@ bool Open(Device& d, uint32_t index, std::string& error) {
     vk.GetPhysicalDeviceFeatures(d.phys, &have);
     d.name = props.properties.deviceName;
     const VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
-                                        VK_SUBGROUP_FEATURE_VOTE_BIT;
+                                        VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
     if (!have.shaderInt64 || sub.subgroupSize < 32u || (sub.supportedOperations & need) != need ||
         !(sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
         error = d.name + " lacks 64-bit integers or 32-wide subgroup arithmetic";
