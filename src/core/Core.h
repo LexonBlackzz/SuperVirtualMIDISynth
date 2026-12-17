@@ -57,6 +57,7 @@ struct CoreConfig {
     float lowRateMaxHz = 4000.0f;               // voices.low_rate_max_hz
     uint32_t tuningEdo = 12u;                  // tuning.edo: 12 or 31 (melodic channels)
     bool unrollLoops = true;                   // short loops copied out (same output; tests turn it off)
+    void (*workerStart)() = nullptr;           // called first on each worker thread (the host sets its priority)
     // Voices live and render on the GPU (Vulkan device `gpuDevice` in the
     // configurator's order).  No CPU fallback: a late GPU block is a late
     // block, so this suits large buffers.  Phase rotation keeps the core on

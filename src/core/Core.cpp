@@ -136,12 +136,12 @@ public:
     static constexpr uint32_t kGroups = 64u;
     using Job = void (*)(uint32_t job, float* l, float* r, float* const* bl, float* const* br, void* user);
     ~Pool() { Stop(); }
-    bool Start(uint32_t threads, uint32_t maxFrames) {
+    bool Start(uint32_t threads, uint32_t maxFrames, void (*onStart)() = nullptr) {
         Stop();
         frames_ = maxFrames;
         try {
             planes_.assign(size_t(kGroups) * 2u * maxFrames, 0.0f);
-            for (uint32_t t = 1u; t < threads; ++t) workers_.emplace_back([this] { Loop(); });
+            for (uint32_t t = 1u; t < threads; ++t) workers_.emplace_back([this, onStart] { if (onStart) onStart(); Loop(); });
         } catch (...) {
             Stop();
             return false;
@@ -1653,7 +1653,7 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     uint32_t threads = config.renderThreads;
     if (threads == 0u) threads = (std::min)(16u, (std::max)(1u, std::thread::hardware_concurrency()));
     m.threads = threads;
-    if (!m.workers.Start(threads, m.cfg.maxFrames) && !m.workers.Start(1u, m.cfg.maxFrames)) return false;
+    if (!m.workers.Start(threads, m.cfg.maxFrames, m.cfg.workerStart) && !m.workers.Start(1u, m.cfg.maxFrames)) return false;
     return true;
 }
 

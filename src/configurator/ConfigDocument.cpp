@@ -175,6 +175,7 @@ ConfigValues ConfigDocument::Defaults() {
     d.perKeyVoiceCap = 0u;
     d.stealReject = false;
     d.threadAffinityMode = 0u;
+    d.yieldToPlayer = true;
     d.gpuApi = 0u;
     d.gpuDevice = 0u;
     d.ccCollapse = false;
@@ -260,6 +261,7 @@ void ConfigDocument::FromJson(const json& root) {
         if (working_.tuningEdo != 31u) working_.tuningEdo = 12u;
         ReadNum(*it, "thread_affinity_mode", working_.threadAffinityMode,
                 0u, 2u);
+        ReadBool(*it, "yield_to_player", working_.yieldToPlayer);
         ReadNum(*it, "gpu_api", working_.gpuApi, 0u, 5u);
         ReadNum(*it, "gpu_device", working_.gpuDevice, 0u, 15u);
         if (auto bt = it->find("block_timing"); bt != it->end()) {
@@ -672,6 +674,7 @@ nlohmann::json ConfigDocument::ToJson() const {
     root["voices"]["bulk_admission_percent"] = working_.bulkAdmissionPercent;
     root["voices"]["render_cap_percent"] = working_.renderCapPercent;
     root["synth"]["thread_affinity_mode"] = working_.threadAffinityMode;
+    root["synth"]["yield_to_player"] = working_.yieldToPlayer;
     root["synth"]["gpu_api"] = working_.gpuApi;
     root["synth"]["gpu_device"] = working_.gpuDevice;
     root["events"]["cc_collapse"] = working_.ccCollapse;
@@ -905,6 +908,7 @@ bool ConfigValuesEqual(const ConfigValues& a, const ConfigValues& b) {
         && a.bulkAdmissionPercent == b.bulkAdmissionPercent
         && a.renderCapPercent == b.renderCapPercent
         && a.threadAffinityMode == b.threadAffinityMode
+        && a.yieldToPlayer == b.yieldToPlayer
         && a.gpuApi == b.gpuApi
         && a.gpuDevice == b.gpuDevice
         && a.ccCollapse == b.ccCollapse

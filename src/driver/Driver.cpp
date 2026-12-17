@@ -425,6 +425,7 @@ bool Driver::Initialize() {
         cfg.voiceRetireThreshold, std::memory_order_relaxed);
     svms::g_threadAffinityMode.store(cfg.threadAffinityMode,
                                      std::memory_order_relaxed);
+    svms::g_yieldToPlayer.store(cfg.yieldToPlayer, std::memory_order_relaxed);
     ccCollapseEnabled_.store(cfg.ccCollapse, std::memory_order_relaxed);
     bendCollapseEnabled_.store(cfg.bendCollapse, std::memory_order_relaxed);
     minNoteMs_.store(cfg.minNoteMs, std::memory_order_relaxed);
@@ -591,6 +592,7 @@ bool Driver::Initialize() {
         cfg.voiceRetireThreshold, std::memory_order_relaxed);
     svms::g_threadAffinityMode.store(cfg.threadAffinityMode,
                                      std::memory_order_relaxed);
+    svms::g_yieldToPlayer.store(cfg.yieldToPlayer, std::memory_order_relaxed);
     ccCollapseEnabled_.store(cfg.ccCollapse, std::memory_order_relaxed);
     bendCollapseEnabled_.store(cfg.bendCollapse, std::memory_order_relaxed);
     minNoteMs_.store(cfg.minNoteMs, std::memory_order_relaxed);
@@ -738,6 +740,11 @@ bool Driver::Initialize() {
         c.maxFrames = (std::max)(bufferCapacity, kV4MaxFrames);
         c.sampleRate = sampleRate;
         c.renderThreads = renderThreads;
+        // The v4 pool's workers run at normal priority unless they yield.
+        c.workerStart = [] {
+            if (svms::g_yieldToPlayer.load(std::memory_order_relaxed))
+                svms::ApplyRenderThreadPriority(svms::RenderThreadRole::Worker);
+        };
         c.backend = cfg.renderBackend;
         c.rotationMode = cfg.phaseRotationMode;
         c.decimation = cfg.decimation;

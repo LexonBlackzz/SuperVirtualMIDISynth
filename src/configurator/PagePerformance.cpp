@@ -402,6 +402,14 @@ void CpuCard(ConfigDocument& doc) {
         }
         ui::EndRow();
     }
+    {
+        ui::BeginRow("yieldPlayer", "Yield to the player",
+                     "Render threads run just below the player's own, so a busy synth cannot starve the player "
+                     "that feeds it. Off: they run at the highest priority. Applies on restart.",
+                     ImVec2(46.0f * s, 28.0f * s));
+        if (ui::Toggle("##yieldplayer", &w.yieldToPlayer)) doc.MarkDirty();
+        ui::EndRow();
+    }
     if (!w.v4Core) {
         ui::BeginRow("largePages", "Large memory pages",
                      "Faster at huge voice limits. Needs the \xE2\x80\x9CLock pages in memory\xE2\x80\x9D privilege.",

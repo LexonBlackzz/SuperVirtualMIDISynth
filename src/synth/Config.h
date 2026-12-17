@@ -233,6 +233,8 @@ struct EngineConfig {
     // Thread affinity policy: 0 off, 1 RT threads -> P-cores,
     // 2 + workers -> E-cores. No-op on single-class CPUs and XP.
     uint32_t threadAffinityMode;
+    // Render threads sit just below the player's own threads (ThreadAffinity.h).
+    bool yieldToPlayer;
     bool correctnessMode;
     // Voice decimation (opt-in, restart-applied): above the tier voice
     // counts the quietest voices stop mixing (state still advances).

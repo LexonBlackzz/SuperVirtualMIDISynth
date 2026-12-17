@@ -34,6 +34,34 @@ inline std::atomic<uint32_t> g_threadAffinityMode{0u};
 
 enum class AffinityRole : uint32_t { Realtime, Compiler, Worker };
 
+// Yield to the player (synth.yield_to_player, applies on restart).  The synth
+// runs inside the player's process, so a player that raises its own priority
+// class (BPFA runs at High) raises every render thread with it, and an
+// overloaded synth then starves the player that feeds it: notes arrive late
+// and bunched and both fall over.  On: render threads sit just below the
+// host's normal threads in whatever class the host picked (workers below
+// normal, shard threads normal) and skip MMCSS.  Off: workers and shard
+// threads run at highest, v3 workers in MMCSS "Pro Audio".
+inline std::atomic<bool> g_yieldToPlayer{false};
+
+enum class RenderThreadRole : uint32_t { Worker, Shard };
+
+// Sets the calling thread's priority for its role.  Returns true when the
+// thread should also join MMCSS (only off, and only where it did before).
+inline bool ApplyRenderThreadPriority(RenderThreadRole role) {
+#if defined(_WIN32)
+    const bool yield = g_yieldToPlayer.load(std::memory_order_relaxed);
+    SetThreadPriority(GetCurrentThread(),
+                      yield ? (role == RenderThreadRole::Worker ? THREAD_PRIORITY_BELOW_NORMAL
+                                                                : THREAD_PRIORITY_NORMAL)
+                            : THREAD_PRIORITY_HIGHEST);
+    return !yield;
+#else
+    (void)role;
+    return false;
+#endif
+}
+
 #if defined(_WIN32)
 struct CoreClassMasks {
     ULONG_PTR performance = 0;

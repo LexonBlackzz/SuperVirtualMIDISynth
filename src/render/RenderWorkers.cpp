@@ -127,7 +127,7 @@ struct RenderWorkerPool::Impl {
     static DWORD WINAPI ThreadEntry(void* parameter) noexcept {
         Worker* worker = static_cast<Worker*>(parameter);
         Impl* self = worker->owner;
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        const bool joinMmcss = svms::ApplyRenderThreadPriority(svms::RenderThreadRole::Worker);
         _mm_setcsr(_mm_getcsr() | 0x8040u); // FTZ + DAZ
         HMODULE avrt = LoadLibraryW(L"avrt.dll");
         using SetMmcss = HANDLE (WINAPI*)(LPCWSTR, LPDWORD);
@@ -137,7 +137,7 @@ struct RenderWorkerPool::Impl {
         RevertMmcss revertMmcss = avrt ? reinterpret_cast<RevertMmcss>(
             GetProcAddress(avrt, "AvRevertMmThreadCharacteristics")) : nullptr;
         DWORD taskIndex = 0u;
-        HANDLE mmcss = setMmcss ? setMmcss(L"Pro Audio", &taskIndex) : nullptr;
+        HANDLE mmcss = setMmcss && joinMmcss ? setMmcss(L"Pro Audio", &taskIndex) : nullptr;
         SetEvent(worker->readyEvent);
         uint32_t observedGeneration =
             self->workGeneration.load(std::memory_order_acquire);

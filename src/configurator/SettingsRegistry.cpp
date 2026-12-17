@@ -85,6 +85,7 @@ const SettingDef kSettings[] = {
     {"gpuStage", "GPU rendering (experimental)", X, "Experimental", "gpu opengl cuda nvidia vulkan d3d11 compute offload black midi voices", nullptr, nullptr, true, D(&V::gpuApi)},
     {"gpuDevice", "GPU device", X, "Experimental", "gpu device adapter graphics card nvidia intel amd igpu integrated discrete laptop", nullptr, nullptr, true, D(&V::gpuDevice)},
     {"affinity", "Core placement (thread affinity)", P, "Performance \xE2\x80\xBA CPU and threads", "hybrid thread affinity p-cores e-cores intel", nullptr, nullptr, false, D(&V::threadAffinityMode)},
+    {"yieldPlayer", "Yield to the player (thread priority)", P, "Performance \xE2\x80\xBA CPU and threads", "priority player bpfa kimrashi lag starve threads high mmcss", nullptr, nullptr, true, D(&V::yieldToPlayer)},
     {"largePages", "Large memory pages", P, "Performance \xE2\x80\xBA CPU and threads", "large pages tlb memory", nullptr, nullptr, true, D(&V::largePages)},
     {"keepLoaded", "Keep the engine loaded", P, "Performance \xE2\x80\xBA CPU and threads", "keep loaded preload soundfont reload reset close reopen gpu shards", nullptr, nullptr, true, D(&V::keepLoaded)},
     {"synthCore", "Synth core (v3 / v4)", H, "Home", "core v4 v3 engine new experimental voices unlimited ceiling", nullptr, nullptr, true, D(&V::v4Core)},

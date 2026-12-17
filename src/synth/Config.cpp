@@ -382,6 +382,7 @@ json MakeDefaultJson(const EngineConfig& cfg) {
             {"render_threads", cfg.renderThreads},
             {"shards", cfg.shards},
             {"thread_affinity_mode", cfg.threadAffinityMode},
+            {"yield_to_player", cfg.yieldToPlayer},
             {"gpu_api", cfg.gpuApi},
             {"gpu_device", cfg.gpuDeviceIndex},
             {"block_timing", cfg.blockTimingMode},
@@ -825,6 +826,8 @@ void ApplyJson(const json& root, EngineConfig& cfg) {
         if (!ReadValue(*it, "thread_affinity_mode", cfg.threadAffinityMode,
                        0u, 2u))
             AppendWarning(cfg.configWarning, "synth.thread_affinity_mode");
+        if (!ReadBool(*it, "yield_to_player", cfg.yieldToPlayer))
+            AppendWarning(cfg.configWarning, "synth.yield_to_player");
         if (!ReadValue(*it, "gpu_api", cfg.gpuApi, 0u, 5u))
             AppendWarning(cfg.configWarning, "synth.gpu_api");
         if (!ReadValue(*it, "gpu_device", cfg.gpuDeviceIndex, 0u, 15u))
@@ -1335,6 +1338,7 @@ EngineConfig EngineConfig::Default() {
     cfg.v4Core = false;
     cfg.decimationCullBlocks = 5u;  // only matters once decimation is on
     cfg.threadAffinityMode = 0;  // opt-in: default scheduler placement
+    cfg.yieldToPlayer = true;
     cfg.bendCollapse = false;    // opt-in: every pitch bend dispatches by default
     cfg.minNoteMs = 0u;          // opt-in: note ends at their exact time by default
     cfg.ccCollapse = false;      // opt-in: every CC dispatches by default
