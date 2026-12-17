@@ -1,0 +1,44 @@
+#ifndef SVMS_FRONTENDS_FRONTAPI_H
+#define SVMS_FRONTENDS_FRONTAPI_H
+
+// Session state shared by the SVMS API front end (FrontApi.cpp) and the
+// driver code that serves settings, metrics and actions.
+
+#include "include/svmsapi.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace svms::api {
+
+struct ApiSession {
+    uint32_t kind = 0;          // SVMS_OPEN_*
+    SVMS_Interface table{};     // the legacy table this session runs on
+    SVMS_Session inner = 0;     // its session in that table
+    // Offline sessions: their own settings (nested config.json layout),
+    // timed events waiting for SVMS_Render, and the render clock.
+    nlohmann::json settings = nlohmann::json::object();
+    struct Pending {
+        uint64_t frame;
+        uint32_t message;
+    };
+    std::vector<Pending> pending;
+    uint64_t renderedFrames = 0;
+    uint32_t sampleRate = 0;
+    uint32_t maxBlockFrames = 0;
+    std::mutex mutex;
+};
+
+std::shared_ptr<ApiSession> FindApiSession(SVMS_Session handle);
+
+// Copies text into a caller buffer with the API's size convention.
+SVMS_Result CopyText(const std::string& text, char* out, uint32_t* inoutBytes);
+
+} // namespace svms::api
+
+#endif

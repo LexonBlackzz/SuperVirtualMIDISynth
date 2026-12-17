@@ -34,6 +34,8 @@
 //  it returns the documented failure value instead of crashing.
 // ═══════════════════════════════════════════════════════════════════════
 
+#include <stdint.h>
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -42,16 +44,23 @@
 #endif
 #include <windows.h>
 #include <mmsystem.h>  /* MIDIHDR, MMSYSERR_*; windows.h omits it under LEAN_AND_MEAN */
+#elif !defined(SVMSAPI_NO_CLIENT_BINDERS)
+#include <dlfcn.h>
+#endif
 
 #ifndef SVMSAPI_MODULE_NAME
+#ifdef _WIN32
 #define SVMSAPI_MODULE_NAME L"SVMSAPI.dll"
+#else
+#define SVMSAPI_MODULE_NAME "libsvmsapi.so"
+#endif
 #endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#ifndef SVMSAPI_NO_CLIENT_BINDERS
+#if !defined(SVMSAPI_NO_CLIENT_BINDERS) && defined(_WIN32)
 /* ── Binding plumbing ──────────────────────────────────────────────── */
 
 typedef BOOL   (WINAPI *SVMSAPI_ReturnKDMAPIVerFn)(LPDWORD, LPDWORD, LPDWORD, LPDWORD);
@@ -224,6 +233,190 @@ static DWORD64 timeGetTime64(void) {
     return SVMSAPI_Load() && SVMSAPI_TimeGetTime64Proc ? SVMSAPI_TimeGetTime64Proc() : 0u;
 }
 
+#endif /* !SVMSAPI_NO_CLIENT_BINDERS && _WIN32 */
+
+/* ═══════════════════════════════════════════════════════════════════════
+ *  SVMS API
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ *  Plain named exports of SVMSAPI.dll / winmm.dll / libsvmsapi.so. The
+ *  wrappers below bind them on first use; a call whose export is missing
+ *  (an older SVMS) returns SVMS_RESULT_UNSUPPORTED, and every call returns
+ *  SVMS_RESULT_NOT_INITIALIZED when no SVMS module could be loaded.
+ *
+ *  Sessions: SVMS_Open(kind, options, &session). SHARED is the process
+ *  engine (the one KDMAPI and winmm drive), ISOLATED a private realtime
+ *  engine, OFFLINE a private engine you pull audio from with SVMS_Render,
+ *  REMOTE the engine inside another process (options {"pid": N}). Options
+ *  are config keys, e.g. {"audio.sample_rate": 48000}; unknown keys are
+ *  ignored.
+ *
+ *  Events: packed short messages 0x00vvkkss (status in the low byte), SysEx,
+ *  raw MIDI byte streams, and timed batches on the session clock
+ *  (SVMS_GetClock, nanoseconds). On an offline session the clock starts at
+ *  the first rendered frame and advances only by SVMS_Render.
+ *
+ *  Settings: SVMS_Get / SVMS_Set take the config.json key ("reverb.mix",
+ *  "synth.core") and a JSON value as text ("0.5", "true", "\"v4\"").
+ *  SVMS_Set applies live (OK) or stores the value until a restart
+ *  (SVMS_RESULT_RESTART_REQUIRED). SVMS_Save writes the config file.
+ *  SVMS_GetMetrics returns every number SVMS reports as one JSON object,
+ *  SVMS_GetMetric one of them. SVMS_Run runs a named action with JSON
+ *  arguments and result ("restart", {"mode":"hard"}). SVMS_GetSchema
+ *  describes every setting, metric and action with labels, so a client can
+ *  show controls it was never written for.
+ *
+ *  Text output: pass the buffer and its size in *inout_bytes; NULL asks for
+ *  the size. A short buffer returns SVMS_RESULT_BUFFER_TOO_SMALL with the
+ *  needed size (including the terminating NUL).
+ *
+ *  Compatibility: an unknown key, metric or action returns
+ *  SVMS_RESULT_UNSUPPORTED. Keys never change meaning and exports are never
+ *  removed.
+ */
+
+#ifndef SVMS_CALL
+#ifdef _WIN32
+#define SVMS_CALL __cdecl
+#else
+#define SVMS_CALL
+#endif
+#endif
+
+#ifndef SVMS_CORE_TYPES_DEFINED
+#define SVMS_CORE_TYPES_DEFINED
+typedef uint64_t SVMS_Session;
+
+typedef enum SVMS_Result {
+    SVMS_RESULT_OK = 0,
+    SVMS_RESULT_INVALID_ARGUMENT = 1,
+    SVMS_RESULT_UNSUPPORTED_ABI = 2,
+    SVMS_RESULT_UNSUPPORTED = 3,
+    SVMS_RESULT_NOT_INITIALIZED = 4,
+    SVMS_RESULT_NO_RESOURCES = 5,
+    SVMS_RESULT_INTERNAL_ERROR = 6,
+    SVMS_RESULT_BUFFER_TOO_SMALL = 7,
+    SVMS_RESULT_CANCELLED = 8,
+    SVMS_RESULT_RESTART_REQUIRED = 9,  /* valid request; applies after a restart */
+    SVMS_RESULT_LOAD_FAILED = 10,
+    SVMS_RESULT_BUSY = 11              /* try again shortly */
+} SVMS_Result;
+#endif /* SVMS_CORE_TYPES_DEFINED */
+
+enum {
+    SVMS_OPEN_SHARED = 0,
+    SVMS_OPEN_ISOLATED = 1,
+    SVMS_OPEN_OFFLINE = 2,
+    SVMS_OPEN_REMOTE = 3
+};
+
+typedef struct SVMS_TimedEvent {
+    uint64_t time_ns;   /* session clock (SVMS_GetClock) */
+    uint32_t message;   /* packed short message */
+    uint32_t reserved;  /* 0 */
+} SVMS_TimedEvent;
+
+/* X(name, parameters, arguments) for every export of the SVMS API. */
+#define SVMSAPI_CALLS(X)                                                                   \
+    X(Open, (uint32_t kind, const char* options_json, SVMS_Session* out_session),          \
+      (kind, options_json, out_session))                                                    \
+    X(Close, (SVMS_Session session), (session))                                             \
+    X(ListHosts, (char* out_json, uint32_t* inout_bytes), (out_json, inout_bytes))          \
+    X(Render, (SVMS_Session session, float* left, float* right, uint32_t frames),          \
+      (session, left, right, frames))                                                       \
+    X(SendShort, (SVMS_Session session, uint32_t message), (session, message))              \
+    X(SendShortBatch, (SVMS_Session session, const uint32_t* messages, uint32_t count),    \
+      (session, messages, count))                                                           \
+    X(SendTimedBatch, (SVMS_Session session, const SVMS_TimedEvent* events, uint32_t count),\
+      (session, events, count))                                                             \
+    X(SendSysEx, (SVMS_Session session, const uint8_t* data, uint32_t size),               \
+      (session, data, size))                                                                \
+    X(SendMidiStream, (SVMS_Session session, const uint8_t* data, uint32_t size),          \
+      (session, data, size))                                                                \
+    X(Reset, (SVMS_Session session), (session))                                             \
+    X(Panic, (SVMS_Session session), (session))                                             \
+    X(GetClock, (SVMS_Session session, uint64_t* now_ns), (session, now_ns))                \
+    X(Get, (SVMS_Session session, const char* key, char* out_json, uint32_t* inout_bytes), \
+      (session, key, out_json, inout_bytes))                                                \
+    X(Set, (SVMS_Session session, const char* key, const char* json_value),                \
+      (session, key, json_value))                                                           \
+    X(Save, (SVMS_Session session), (session))                                              \
+    X(GetMetrics, (SVMS_Session session, const char* filter, char* out_json,               \
+                   uint32_t* inout_bytes), (session, filter, out_json, inout_bytes))        \
+    X(GetMetric, (SVMS_Session session, const char* id, double* out_value),                \
+      (session, id, out_value))                                                             \
+    X(Run, (SVMS_Session session, const char* name, const char* args_json, char* out_json, \
+            uint32_t* inout_bytes), (session, name, args_json, out_json, inout_bytes))      \
+    X(GetSchema, (SVMS_Session session, const char* max_version, char* out_json,           \
+                  uint32_t* inout_bytes), (session, max_version, out_json, inout_bytes))
+
+#define SVMSAPI_DECLARE_FN(name, params, args) \
+    typedef SVMS_Result (SVMS_CALL *SVMSAPI_##name##Fn) params;
+SVMSAPI_CALLS(SVMSAPI_DECLARE_FN)
+#undef SVMSAPI_DECLARE_FN
+
+#ifdef SVMSAPI_NO_CLIENT_BINDERS
+/* The implementing module: plain prototypes. */
+#if defined(_WIN32)
+#define SVMSAPI_EXPORT
+#else
+#define SVMSAPI_EXPORT __attribute__((visibility("default")))
+#endif
+#define SVMSAPI_DECLARE_EXPORT(name, params, args) \
+    SVMSAPI_EXPORT SVMS_Result SVMS_CALL SVMS_##name params;
+SVMSAPI_CALLS(SVMSAPI_DECLARE_EXPORT)
+#undef SVMSAPI_DECLARE_EXPORT
+#else
+/* Clients: bound on first use. */
+#ifdef _WIN32
+static HMODULE SVMSAPI_api_module = NULL;
+#define SVMSAPI_API_SYM(name) ((void*)GetProcAddress(SVMSAPI_api_module, name))
+#else
+static void* SVMSAPI_api_module = NULL;
+#define SVMSAPI_API_SYM(name) dlsym(SVMSAPI_api_module, name)
+#endif
+#define SVMSAPI_DECLARE_PTR(name, params, args) static SVMSAPI_##name##Fn SVMSAPI_p_##name = NULL;
+SVMSAPI_CALLS(SVMSAPI_DECLARE_PTR)
+#undef SVMSAPI_DECLARE_PTR
+
+/* Loads the module for the SVMS API. Returns nonzero when it loaded; the
+ * individual calls may still be missing on an older SVMS. */
+static int SVMSAPI_LoadApi(void) {
+    if (SVMSAPI_api_module) return 1;
+#ifdef _WIN32
+    SVMSAPI_api_module = LoadLibraryW(SVMSAPI_MODULE_NAME);
+#else
+    SVMSAPI_api_module = dlopen(SVMSAPI_MODULE_NAME, RTLD_NOW | RTLD_LOCAL);
+#endif
+    if (!SVMSAPI_api_module) return 0;
+#define SVMSAPI_BIND(name, params, args) \
+    SVMSAPI_p_##name = (SVMSAPI_##name##Fn)SVMSAPI_API_SYM("SVMS_" #name);
+    SVMSAPI_CALLS(SVMSAPI_BIND)
+#undef SVMSAPI_BIND
+    return 1;
+}
+
+static void SVMSAPI_UnloadApi(void) {
+    if (!SVMSAPI_api_module) return;
+#ifdef _WIN32
+    FreeLibrary(SVMSAPI_api_module);
+#else
+    dlclose(SVMSAPI_api_module);
+#endif
+    SVMSAPI_api_module = NULL;
+#define SVMSAPI_CLEAR(name, params, args) SVMSAPI_p_##name = NULL;
+    SVMSAPI_CALLS(SVMSAPI_CLEAR)
+#undef SVMSAPI_CLEAR
+}
+
+#define SVMSAPI_WRAP(name, params, args)                                  \
+    static SVMS_Result SVMS_##name params {                               \
+        if (!SVMSAPI_LoadApi()) return SVMS_RESULT_NOT_INITIALIZED;       \
+        return SVMSAPI_p_##name ? SVMSAPI_p_##name args                   \
+                                : SVMS_RESULT_UNSUPPORTED;                \
+    }
+SVMSAPI_CALLS(SVMSAPI_WRAP)
+#undef SVMSAPI_WRAP
 #endif /* SVMSAPI_NO_CLIENT_BINDERS */
 
 /* ═══════════════════════════════════════════════════════════════════════

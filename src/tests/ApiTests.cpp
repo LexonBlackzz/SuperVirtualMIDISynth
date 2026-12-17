@@ -1,0 +1,244 @@
+// Tests for the SVMS API (frontends/SVMSAPI.h), driven through the real DLL
+// with the device-free test output and an isolated configuration.
+//   svms_api_tests <path to SVMSAPI.dll> <mode>
+// Each mode runs in its own process because the shared engine is one per
+// process and some modes change its configuration.
+#include <windows.h>
+
+#include "frontends/SVMSAPI.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+#define CHECK(cond)                                                                  \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__,    \
+                         #cond);                                                     \
+            ++g_failures;                                                            \
+        }                                                                            \
+    } while (0)
+
+// ---- a one-sample looping SoundFont --------------------------------------
+
+
+void Put16(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>(v));
+    b.push_back(static_cast<uint8_t>(v >> 8));
+}
+void Put32(std::vector<uint8_t>& b, uint32_t v) {
+    Put16(b, v & 0xFFFFu);
+    Put16(b, v >> 16);
+}
+void PutName(std::vector<uint8_t>& b, const char* name) {
+    char n[20] = {};
+    std::strncpy(n, name, 19);
+    b.insert(b.end(), n, n + 20);
+}
+std::vector<uint8_t> Chunk(const char* id, const std::vector<uint8_t>& body) {
+    std::vector<uint8_t> c(id, id + 4);
+    Put32(c, static_cast<uint32_t>(body.size()));
+    c.insert(c.end(), body.begin(), body.end());
+    if (body.size() & 1u) c.push_back(0);
+    return c;
+}
+std::vector<uint8_t> List(const char* type, const std::vector<std::vector<uint8_t>>& chunks) {
+    std::vector<uint8_t> body(type, type + 4);
+    for (const auto& c : chunks) body.insert(body.end(), c.begin(), c.end());
+    return Chunk("LIST", body);
+}
+
+bool WriteTestSoundFont(const std::string& path) {
+    const uint32_t frames = 2000;
+    std::vector<uint8_t> smpl;
+    for (uint32_t i = 0; i < frames + 46; ++i) {
+        const double s = i < frames ? std::sin(i * 2.0 * 3.14159265358979 / 100.0) : 0.0;
+        Put16(smpl, static_cast<uint16_t>(static_cast<int16_t>(s * 12000.0)));
+    }
+    std::vector<uint8_t> ifil, inam, phdr, pbag, pmod, pgen, inst, ibag, imod, igen, shdr;
+    Put16(ifil, 2); Put16(ifil, 1);
+    inam = {'t', 0};
+    PutName(phdr, "p"); Put16(phdr, 0); Put16(phdr, 0); Put16(phdr, 0);
+    Put32(phdr, 0); Put32(phdr, 0); Put32(phdr, 0);
+    PutName(phdr, "EOP"); Put16(phdr, 0); Put16(phdr, 0); Put16(phdr, 1);
+    Put32(phdr, 0); Put32(phdr, 0); Put32(phdr, 0);
+    Put16(pbag, 0); Put16(pbag, 0); Put16(pbag, 1); Put16(pbag, 0);
+    pmod.assign(10, 0);
+    Put16(pgen, 41); Put16(pgen, 0);   // instrument 0
+    Put16(pgen, 0); Put16(pgen, 0);
+    PutName(inst, "i"); Put16(inst, 0);
+    PutName(inst, "EOI"); Put16(inst, 1);
+    Put16(ibag, 0); Put16(ibag, 0); Put16(ibag, 2); Put16(ibag, 0);
+    imod.assign(10, 0);
+    Put16(igen, 54); Put16(igen, 1);   // loop continuously
+    Put16(igen, 53); Put16(igen, 0);   // sample 0
+    Put16(igen, 0); Put16(igen, 0);
+    PutName(shdr, "s"); Put32(shdr, 0); Put32(shdr, frames); Put32(shdr, 100);
+    Put32(shdr, 1900); Put32(shdr, 44100); shdr.push_back(60); shdr.push_back(0);
+    Put16(shdr, 0); Put16(shdr, 1);
+    PutName(shdr, "EOS"); Put32(shdr, 0); Put32(shdr, 0); Put32(shdr, 0); Put32(shdr, 0);
+    Put32(shdr, 0); shdr.push_back(0); shdr.push_back(0); Put16(shdr, 0); Put16(shdr, 0);
+
+    std::vector<uint8_t> body{'s', 'f', 'b', 'k'};
+    for (const auto& part :
+         {List("INFO", {Chunk("ifil", ifil), Chunk("INAM", inam)}),
+          List("sdta", {Chunk("smpl", smpl)}),
+          List("pdta", {Chunk("phdr", phdr), Chunk("pbag", pbag), Chunk("pmod", pmod),
+                        Chunk("pgen", pgen), Chunk("inst", inst), Chunk("ibag", ibag),
+                        Chunk("imod", imod), Chunk("igen", igen), Chunk("shdr", shdr)})})
+        body.insert(body.end(), part.begin(), part.end());
+    const std::vector<uint8_t> riff = Chunk("RIFF", body);
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(riff.data(), 1, riff.size(), f) == riff.size();
+    std::fclose(f);
+    return ok;
+}
+
+// ---- environment ---------------------------------------------------------
+
+std::string g_dir;
+std::string g_sf2;
+std::string g_config;
+
+void WriteFile(const std::string& path, const std::string& text) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    std::fwrite(text.data(), 1, text.size(), f);
+    std::fclose(f);
+}
+
+std::string JsonPath(const std::string& path) {
+    std::string out;
+    for (char c : path) {
+        if (c == '\\') out += "\\\\";
+        else out += c;
+    }
+    return out;
+}
+
+bool Prepare(const char* mode) {
+    char temp[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, temp);
+    g_dir = std::string(temp) + "svms_api_" + mode + "_" +
+            std::to_string(GetCurrentProcessId()) + "\\";
+    CreateDirectoryA(g_dir.c_str(), nullptr);
+    g_sf2 = g_dir + "api_test.sf2";
+    g_config = g_dir + "config.json";
+    if (!WriteTestSoundFont(g_sf2)) return false;
+    WriteFile(g_config, "{\"schema_version\": 1, \"synth\": {\"soundfont\": \"" +
+                            JsonPath(g_sf2) + "\"}}\n");
+    SetEnvironmentVariableA("SVMS_TEST_LOCAL_CONFIG_PATH", g_config.c_str());
+    SetEnvironmentVariableA("SVMS_TEST_CONFIG_PATH", g_config.c_str());
+    SetEnvironmentVariableA("SVMS_TEST_FAKE_AUDIO", "1");
+    return true;
+}
+
+float Peak(const std::vector<float>& v) {
+    float peak = 0.0f;
+    for (float x : v) peak = (std::max)(peak, std::fabs(x));
+    return peak;
+}
+
+// ---- Task 1: sessions and events -------------------------------------------
+
+void OpenCloseShared() {
+    SVMS_Session s = 0;
+    CHECK(SVMS_Open(SVMS_OPEN_SHARED, nullptr, &s) == SVMS_RESULT_OK);
+    CHECK(s != 0);
+    CHECK(SVMS_SendShort(s, 0x7F3C90u) == SVMS_RESULT_OK);
+    uint64_t now = 0;
+    CHECK(SVMS_GetClock(s, &now) == SVMS_RESULT_OK && now > 0u);
+    const uint32_t batch[2] = {0x7F4090u, 0x004090u};
+    CHECK(SVMS_SendShortBatch(s, batch, 2u) == SVMS_RESULT_OK);
+    const SVMS_TimedEvent timed{now + 1000000u, 0x003C90u, 0u};
+    CHECK(SVMS_SendTimedBatch(s, &timed, 1u) == SVMS_RESULT_OK);
+    const SVMS_TimedEvent bad{now, 0x003C90u, 1u};
+    CHECK(SVMS_SendTimedBatch(s, &bad, 1u) == SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(SVMS_Reset(s) == SVMS_RESULT_OK);
+    CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+    CHECK(SVMS_Close(s) == SVMS_RESULT_NOT_INITIALIZED);
+    CHECK(SVMS_SendShort(s, 0x7F3C90u) == SVMS_RESULT_NOT_INITIALIZED);
+    CHECK(SVMS_SendShort(0xDEADBEEFull, 0x7F3C90u) == SVMS_RESULT_NOT_INITIALIZED);
+    CHECK(SVMS_Render(s, nullptr, nullptr, 0u) == SVMS_RESULT_NOT_INITIALIZED);
+}
+
+SVMS_Session OpenOffline(const std::string& extra) {
+    const std::string options = "{\"audio.sample_rate\": 48000, \"synth.soundfont\": \"" +
+                                JsonPath(g_sf2) + "\"" + extra + "}";
+    SVMS_Session s = 0;
+    CHECK(SVMS_Open(SVMS_OPEN_OFFLINE, options.c_str(), &s) == SVMS_RESULT_OK);
+    return s;
+}
+
+void OfflineRenderMakesSound() {
+    const SVMS_Session s = OpenOffline("");
+    if (!s) return;
+    const SVMS_TimedEvent events[2] = {{0u, 0x7F3C90u, 0u}, {500000000u, 0x003C80u, 0u}};
+    CHECK(SVMS_SendTimedBatch(s, events, 2u) == SVMS_RESULT_OK);
+    std::vector<float> left(48000), right(48000);
+    CHECK(SVMS_Render(s, left.data(), right.data(), 48000u) == SVMS_RESULT_OK);
+    CHECK(Peak(left) > 1e-3f);
+    uint64_t now = 0;
+    CHECK(SVMS_GetClock(s, &now) == SVMS_RESULT_OK);
+    CHECK(now == 1000000000u);
+    // Released and silent a second later.
+    std::vector<float> l2(48000), r2(48000);
+    CHECK(SVMS_Render(s, l2.data(), r2.data(), 48000u) == SVMS_RESULT_OK);
+    CHECK(Peak(std::vector<float>(l2.end() - 4800, l2.end())) < 1e-4f);
+    CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+}
+
+void UnknownOpenKeyIgnored() {
+    const SVMS_Session s = OpenOffline(", \"future.key\": 1");
+    if (s) CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+    SVMS_Session bad = 0;
+    CHECK(SVMS_Open(SVMS_OPEN_OFFLINE, "{\"audio.sample_rate\": \"fast\"}", &bad) ==
+          SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(SVMS_Open(SVMS_OPEN_OFFLINE, "not json", &bad) == SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(SVMS_Open(99u, nullptr, &bad) == SVMS_RESULT_INVALID_ARGUMENT);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::puts("usage: svms_api_tests <SVMSAPI.dll> <mode>");
+        return 1;
+    }
+    const std::string mode = argv[2];
+    if (!Prepare(mode.c_str())) {
+        std::puts("FAIL: could not prepare the test files");
+        return 1;
+    }
+    // Loaded by path first; the header's binders then find it by name.
+    HMODULE dll = LoadLibraryA(argv[1]);
+    if (!dll) {
+        std::puts("FAIL: could not load the DLL");
+        return 1;
+    }
+    if (mode == "basic") {
+        OpenCloseShared();
+        OfflineRenderMakesSound();
+        UnknownOpenKeyIgnored();
+    } else {
+        std::printf("FAIL: unknown mode %s\n", mode.c_str());
+        return 1;
+    }
+    SVMSAPI_UnloadApi();
+    FreeLibrary(dll);
+    if (g_failures) {
+        std::fprintf(stderr, "%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("api tests (%s) passed\n", mode.c_str());
+    return 0;
+}

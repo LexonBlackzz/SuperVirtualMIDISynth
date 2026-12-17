@@ -308,6 +308,14 @@ bool ReadV3ConfigJson(std::string& document,
 bool PatchV3ConfigJson(const char* mergePatch, size_t mergePatchBytes,
                        std::string* warning = nullptr);
 
+// The whole configuration as a JSON document (config.json layout), and the
+// reverse: apply a (possibly partial) document onto cfg. Returns false and
+// names the rejected keys in *warning when a value has the wrong type or range.
+std::string MakeConfigJsonText(const EngineConfig& cfg);
+std::string WideToUtf8Path(const std::wstring& path);
+bool ApplyConfigJsonText(const std::string& document, EngineConfig& cfg,
+                         std::string* warning = nullptr);
+
 struct RuntimeConfigSnapshot {
     float masterVolume;
     float velocityCurve;

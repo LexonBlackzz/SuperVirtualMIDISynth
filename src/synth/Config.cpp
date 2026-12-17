@@ -1791,4 +1791,24 @@ std::vector<std::wstring> ResolveV3SoundFontPaths(
     return resolved;
 }
 
+std::string WideToUtf8Path(const std::wstring& path) { return WideToUtf8(path); }
+
+// Config documents as text, for callers that do not include nlohmann::json.
+std::string MakeConfigJsonText(const EngineConfig& cfg) {
+    return MakeDefaultJson(cfg).dump();
+}
+
+bool ApplyConfigJsonText(const std::string& document, EngineConfig& cfg,
+                         std::string* warning) {
+    const json root = json::parse(document, nullptr, false);
+    if (root.is_discarded() || !root.is_object()) {
+        if (warning) *warning = "invalid JSON";
+        return false;
+    }
+    cfg.configWarning.clear();
+    ApplyJson(root, cfg);
+    if (warning) *warning = cfg.configWarning;
+    return cfg.configWarning.empty();
+}
+
 } // namespace svms

@@ -23,6 +23,10 @@ extern "C" {
 #define SVMS_ABI_VERSION_1 1u
 #define SVMS_STRUCT_VERSION_1 1u
 
+/* SVMS_Session and SVMS_Result are shared with frontends/SVMSAPI.h, so both
+ * headers can be included in one file. */
+#ifndef SVMS_CORE_TYPES_DEFINED
+#define SVMS_CORE_TYPES_DEFINED
 typedef uint64_t SVMS_Session;
 
 typedef enum SVMS_Result {
@@ -40,6 +44,7 @@ typedef enum SVMS_Result {
     SVMS_RESULT_LOAD_FAILED = 10,
     SVMS_RESULT_BUSY = 11              /* try again shortly */
 } SVMS_Result;
+#endif /* SVMS_CORE_TYPES_DEFINED */
 
 enum {
     SVMS_CAP_EXACT_QPC_TIMESTAMPS = UINT64_C(1) << 0,

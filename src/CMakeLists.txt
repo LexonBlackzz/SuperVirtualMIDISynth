@@ -677,6 +677,14 @@ if(MINGW)
     endif()
 endif()
 
+# The SVMS API (frontends/SVMSAPI.h): named exports of SVMSAPI.dll and the
+# winmm.dll family.
+set(SVMS_API_CALL_EXPORTS
+        SVMS_Open SVMS_Close SVMS_ListHosts SVMS_Render
+        SVMS_SendShort SVMS_SendShortBatch SVMS_SendTimedBatch SVMS_SendSysEx
+        SVMS_SendMidiStream SVMS_Reset SVMS_Panic SVMS_GetClock
+)
+
 # Driver translation units; each starts with driver/DriverInternal.h.
 # frontends/FrontWinMM.cpp is deliberately absent: it is the one file compiled per
 # DLL (see svms_engine below).
@@ -798,6 +806,7 @@ if(SVMS_DRIVER_PCH)
 endif()
 
 add_library(svmsynth SHARED frontends/FrontWinMM.cpp
+    frontends/FrontApi.cpp frontends/RemoteClient.cpp
     "${SVMS_GENERATED_DIR}/SVMSDriverVersion.rc")
 
 # Standalone native-API runtime. Built from the same engine sources as
@@ -806,6 +815,7 @@ add_library(svmsynth SHARED frontends/FrontWinMM.cpp
 # Deliberately no WinMM shim exports - SVMSAPI.dll is not a midiOutOpen
 # drop-in. Players integrate via LoadLibrary + GetProcAddress only.
 add_library(svmsapi SHARED frontends/FrontWinMM.cpp frontends/RemoteClient.cpp
+    frontends/FrontApi.cpp
     "${SVMS_GENERATED_DIR}/SVMSApiVersion.rc")
 
 set(SVMS_DLL_TARGETS svms_engine svmsynth svmsapi)
@@ -969,6 +979,7 @@ set(EXPORTS
         GetVoiceStatistics
         SVMSGetDriverDebugInfoV1
         SVMS_GetInterface
+        ${SVMS_API_CALL_EXPORTS}
         LoadCustomSoundFontsList
         timeGetTime64
         midiInGetNumDevs
@@ -1159,6 +1170,7 @@ set(SVMSAPI_EXPORTS
         SVMS_Remote_Attach
         SVMS_Remote_IsAlive
         SVMS_Remote_SetTimeout
+        ${SVMS_API_CALL_EXPORTS}
         IsKDMAPIAvailable
         InitializeKDMAPIStream
         TerminateKDMAPIStream
@@ -1496,6 +1508,15 @@ if(SVMS_BUILD_TESTS)
              COMMAND svms_v3_native_api_smoke
                      "$<TARGET_FILE:svmsapi>")
     set_tests_properties(svms_v3_native_api PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(svms_api_tests tests/ApiTests.cpp)
+    target_include_directories(svms_api_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_dependencies(svms_api_tests svmsapi)
+    foreach(mode basic)
+        add_test(NAME svms_api_${mode}
+                 COMMAND svms_api_tests "$<TARGET_FILE:svmsapi>" ${mode})
+        set_tests_properties(svms_api_${mode} PROPERTIES TIMEOUT 120)
+    endforeach()
 
     if(NOT SVMS_XP_COMPAT)
         add_executable(svms_v3_audio_restart_tests tests/AudioRestartTests.cpp)
