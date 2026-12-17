@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace svms {
 
@@ -14,6 +15,12 @@ uint32_t EngineGetSetting(const std::string& key, std::string& valueJson);
 uint32_t EngineSetSetting(const std::string& key, const std::string& valueJson);
 // Writes the keys set since the last save into config.json; others stay as they are.
 uint32_t EngineSaveSettings();
+// Rebuilds the engine with the keys waiting for a restart. Soft refuses
+// (RESTART_REQUIRED, nothing touched) when one of them needs a hard restart,
+// naming it in needHard; hard applies them all. Front-end sessions, KDMAPI
+// streams and open WinMM handles stay; sounding notes stop.
+uint32_t EngineRestart(bool hard, std::vector<std::string>& applied,
+                       std::vector<std::string>& needHard);
 // "v3" or "v4": the core the process engine runs; "" when it is not running.
 std::string EngineRunningCore();
 // The engine shut down: the next call reads its settings afresh.

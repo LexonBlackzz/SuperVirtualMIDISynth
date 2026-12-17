@@ -83,6 +83,7 @@ constexpr uint32_t kNoteOnCollapseDefaultThreshold = 32u;
 #include "driver/StageEngine.h"
 #include "synth/StageWire.h"
 #include "driver/RuntimeLink.h"
+#include "driver/EngineGate.h"
 #include "BuildInfo.h"
 #include "include/svmsapi.h"
 #if !defined(SVMS_XP_COMPAT)
@@ -604,6 +605,8 @@ public:
 #endif
     // The configuration the engine started with, plus what live commands changed.
     const EngineConfig& RunningConfig() const { return engineConfig_; }
+    // The next Initialize starts from this configuration instead of the file.
+    void SetRestartConfig(const EngineConfig& cfg) { restartConfig_.reset(new EngineConfig(cfg)); }
     // Fills SVMS_TelemetryV2 from the live engine census (SVMS_CAP_TELEMETRY_V2).
     void CopyTelemetryCensus(SVMS_TelemetryV2* out) const;
     // Per-callback trace (SVMS_CAP_CALLBACK_TRACE). The ring is allocated on
@@ -1216,6 +1219,7 @@ private:
     bool clockInitialized;
     uint32_t nextPlayIndex_;
     EngineConfig engineConfig_;
+    std::unique_ptr<EngineConfig> restartConfig_;
 
     #if !defined(SVMS_XP_COMPAT)
     svms::RLResult HandleRuntimeLinkCommand(const svms::RuntimeLinkCommandV2& cmd,

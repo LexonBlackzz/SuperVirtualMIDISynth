@@ -13,6 +13,7 @@ BOOL WINAPI IsKDMAPIAvailable(void) {
 }
 
 LPVOID WINAPI InitializeKDMAPIStream(void) {
+    SVMS_ENGINE_ENTER_WAIT();
     const bool wasInitialized = g_kdmapiInitialized.exchange(
         true, std::memory_order_acq_rel);
     if (!EnsureDriverInitialized()) {
@@ -24,12 +25,14 @@ LPVOID WINAPI InitializeKDMAPIStream(void) {
 }
 
 BOOL WINAPI TerminateKDMAPIStream(void) {
+    SVMS_ENGINE_ENTER_WAIT();
     g_kdmapiInitialized.store(false, std::memory_order_release);
     MaybeShutdownDriver();
     return TRUE;
 }
 
 void WINAPI ResetKDMAPIStream(void) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (g_driver) g_driver->ResetAllVoices();
 }
 
@@ -42,11 +45,13 @@ UINT WINAPI ReturnKDMAPIVer(LPDWORD pdwMajor, LPDWORD pdwMinor, LPDWORD pdwBuild
 }
 
 void WINAPI SendDirectData(DWORD dwMsg) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (!g_kdmapiInitialized.load(std::memory_order_acquire)) return;
     if (g_driver) g_driver->SubmitShortMsg(dwMsg);
 }
 
 void WINAPI SendDirectDataNoBuf(DWORD dwMsg) {
+    SVMS_ENGINE_ENTER_WAIT();
     SendDirectData(dwMsg);
 }
 
@@ -62,6 +67,7 @@ void WINAPI SendDirectDataNoBuf(DWORD dwMsg) {
 // _BANK/_SYSTEM/_DRUMS/...) once bassmidi.h is vendored for constant
 // verification. Until then every event type is reported unsupported.
 BOOL WINAPI SendCustomEvent(DWORD eventtype, DWORD chan, DWORD param) {
+    SVMS_ENGINE_ENTER_WAIT();
     (void)eventtype;
     (void)param;
     if (!g_kdmapiInitialized.load(std::memory_order_acquire)) return FALSE;
@@ -71,6 +77,7 @@ BOOL WINAPI SendCustomEvent(DWORD eventtype, DWORD chan, DWORD param) {
 }
 
 UINT WINAPI SendDirectLongData(LPMIDIHDR lpMidiHdr, UINT cbMidiHdr) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (!g_kdmapiInitialized.load(std::memory_order_acquire) || !g_driver ||
         !HasMidiOutHeaderFields(lpMidiHdr, cbMidiHdr) ||
         (!lpMidiHdr->lpData && lpMidiHdr->dwBufferLength != 0u))
@@ -84,6 +91,7 @@ UINT WINAPI SendDirectLongData(LPMIDIHDR lpMidiHdr, UINT cbMidiHdr) {
 }
 
 UINT WINAPI SendDirectLongDataNoBuf(LPSTR data, DWORD size) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (!g_kdmapiInitialized.load(std::memory_order_acquire) || !g_driver ||
         (!data && size != 0u))
         return MMSYSERR_INVALPARAM;
@@ -131,6 +139,7 @@ constexpr DWORD kOmEngineWasapi = 3u;
 
 BOOL WINAPI DriverSettings(DWORD setting, DWORD mode, LPVOID value,
                            UINT cbValue) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (mode == kOmManageMode || mode == kOmLeaveMode) return TRUE;
     if (mode != kOmGetMode || !value) return FALSE;
     if (!g_driver || !g_driver->initialized) return FALSE;
@@ -166,16 +175,19 @@ BOOL WINAPI DriverSettings(DWORD setting, DWORD mode, LPVOID value,
 }
 
 svms::LegacyDriverDebugInfo* WINAPI GetDriverDebugInfo(void) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (!g_driver) return nullptr;
     return const_cast<svms::LegacyDriverDebugInfo*>(
         g_driver->GetLegacyDebugInfo());
 }
 
 FLOAT WINAPI GetRenderingTime(void) {
+    SVMS_ENGINE_ENTER_WAIT();
     return g_driver ? g_driver->GetLegacyDebugInfo()->renderingTime : 0.0f;  // percent
 }
 
 DWORD WINAPI GetVoiceCount(void) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (!g_driver) return 0u;
     svms::SnappyVoiceStatistics statistics;
     g_driver->CopyVoiceStatistics(statistics);
@@ -184,6 +196,7 @@ DWORD WINAPI GetVoiceCount(void) {
 
 svms::SnappyVoiceStatistics* WINAPI GetVoiceStatistics(
         svms::SnappyVoiceStatistics* statistics) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (!statistics) return nullptr;
     if (g_driver) {
         g_driver->CopyVoiceStatistics(*statistics);
@@ -194,6 +207,7 @@ svms::SnappyVoiceStatistics* WINAPI GetVoiceStatistics(
 }
 
 DWORD WINAPI SVMSGetDriverDebugInfoV1(LPVOID pMem, DWORD cbMem) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (!pMem || cbMem < sizeof(svms::DriverDebugInfo) || !g_driver) return 0;
     svms::DriverDebugInfo info;
     g_driver->CopyDebugInfo(info);
@@ -206,6 +220,7 @@ DWORD WINAPI SVMSGetDriverDebugInfoV1(LPVOID pMem, DWORD cbMem) {
 // acceptable for the facade; sflist layering is not modelled (the engine's
 // own soundfont picker covers multi-font setups).
 VOID WINAPI LoadCustomSoundFontsList(LPWSTR directory) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (!g_kdmapiInitialized.load(std::memory_order_acquire)) return;
     if (!directory || !*directory) return;
     if (g_driver) (void)g_driver->LoadSoundFont(directory);

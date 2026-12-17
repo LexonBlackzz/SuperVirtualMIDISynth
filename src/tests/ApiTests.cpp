@@ -11,11 +11,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -476,7 +478,7 @@ nlohmann::json RunAction(SVMS_Session s, const char* name, const char* args,
     char buffer[16384] = {};
     uint32_t bytes = sizeof(buffer);
     *result = SVMS_Run(s, name, args, buffer, &bytes);
-    if (*result != SVMS_RESULT_OK) return nullptr;
+    if (*result != SVMS_RESULT_OK && *result != SVMS_RESULT_RESTART_REQUIRED) return nullptr;
     return nlohmann::json::parse(buffer, nullptr, false);
 }
 
@@ -548,6 +550,112 @@ void ActionsOnSharedEngine() {
     CHECK(SVMS_Close(offline) == SVMS_RESULT_OK);
 }
 
+// ---- restart ---------------------------------------------------------------
+
+bool Contains(const nlohmann::json& list, const char* key) {
+    if (!list.is_array()) return false;
+    for (const auto& item : list)
+        if (item == key) return true;
+    return false;
+}
+
+double ActiveVoicesSoon(SVMS_Session s) {
+    double active = 0.0;
+    for (int i = 0; i < 50 && active == 0.0; ++i) {
+        Sleep(20);
+        SVMS_GetMetric(s, "voices.active", &active);
+    }
+    return active;
+}
+
+void RestartOnSharedEngine(HMODULE dll) {
+    using InitFn = LPVOID(WINAPI*)();
+    using SendFn = void(WINAPI*)(DWORD);
+    using TermFn = BOOL(WINAPI*)();
+    const auto init = reinterpret_cast<InitFn>(GetProcAddress(dll, "InitializeKDMAPIStream"));
+    const auto send = reinterpret_cast<SendFn>(GetProcAddress(dll, "SendDirectData"));
+    const auto term = reinterpret_cast<TermFn>(GetProcAddress(dll, "TerminateKDMAPIStream"));
+    CHECK(init && send && term);
+    if (!init || !send || !term) return;
+    CHECK(init() != nullptr);
+    SVMS_Session s = 0;
+    CHECK(SVMS_Open(SVMS_OPEN_SHARED, nullptr, &s) == SVMS_RESULT_OK);
+    if (!s) return;
+    SVMS_Result r = SVMS_RESULT_INTERNAL_ERROR;
+
+    // SoftRestartSwitchesCore
+    CHECK(Metrics(s, "cpu.load")["core"] == "v3");
+    CHECK(SVMS_Set(s, "synth.core", "\"v4\"") == SVMS_RESULT_RESTART_REQUIRED);
+    nlohmann::json out = RunAction(s, "restart", nullptr, &r);
+    CHECK(r == SVMS_RESULT_OK);
+    CHECK(out.is_object() && Contains(out["applied"], "synth.core"));
+    CHECK(Metrics(s, "cpu.load")["core"] == "v4");
+    CHECK(GetText(s, "synth.core") == "\"v4\"");
+
+    // KdmapiSurvivesRestart
+    send(0x7F3C90u);
+    CHECK(ActiveVoicesSoon(s) > 0.0);
+    send(0x003C80u);
+    CHECK(SVMS_Panic(s) == SVMS_RESULT_OK);
+
+    // SoftRefusesHardOnlyKey: nothing changes until a hard restart.
+    CHECK(SVMS_Set(s, "synth.large_pages", "true") == SVMS_RESULT_RESTART_REQUIRED);
+    CHECK(SVMS_Set(s, "synth.render_threads", "2") == SVMS_RESULT_RESTART_REQUIRED);
+    out = RunAction(s, "restart", "{\"mode\": \"soft\"}", &r);
+    CHECK(r == SVMS_RESULT_RESTART_REQUIRED);
+    CHECK(out.is_object() && Contains(out["need_hard"], "synth.large_pages") &&
+          !Contains(out["need_hard"], "synth.render_threads") && out["applied"].empty());
+    CHECK(Metrics(s, "cpu.load")["core"] == "v4");
+
+    // EventsDuringHardRestartAreBusy: every send is OK or BUSY, nothing crashes.
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad{0}, busy{0}, ok{0};
+    std::thread sender([&] {
+        for (uint32_t i = 0; !stop.load(); ++i) {
+            const SVMS_Result one = SVMS_SendShort(s, (i & 1u) ? 0x003C80u : 0x7F3C90u);
+            if (one == SVMS_RESULT_OK) ++ok;
+            else if (one == SVMS_RESULT_BUSY) ++busy;
+            else ++bad;
+            send((i & 1u) ? 0x004080u : 0x7F4090u);
+        }
+    });
+    Sleep(50);
+    out = RunAction(s, "restart", "{\"mode\": \"hard\"}", &r);
+    CHECK(r == SVMS_RESULT_OK);
+    CHECK(out.is_object() && Contains(out["applied"], "synth.large_pages") &&
+          Contains(out["applied"], "synth.render_threads"));
+    Sleep(50);
+    stop = true;
+    sender.join();
+    CHECK(bad == 0);
+    CHECK(ok > 0);
+    std::printf("sends during the hard restart: %d ok, %d busy\n", ok.load(), busy.load());
+    CHECK(SVMS_Panic(s) == SVMS_RESULT_OK);
+    CHECK(GetText(s, "synth.large_pages") == "true");
+    send(0x7F3C90u);
+    CHECK(ActiveVoicesSoon(s) > 0.0);
+
+    // Restart arguments
+    RunAction(s, "restart", "{\"mode\": 2}", &r);
+    CHECK(r == SVMS_RESULT_INVALID_ARGUMENT);
+    RunAction(s, "restart", "{\"mode\": \"harder\"}", &r);
+    CHECK(r == SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(term() != FALSE);
+    CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+}
+
+void RestartOfflineSession() {
+    const SVMS_Session s = OpenOffline("");
+    if (!s) return;
+    CHECK(SVMS_Set(s, "synth.max_voices", "64") == SVMS_RESULT_RESTART_REQUIRED);
+    SVMS_Result r = SVMS_RESULT_INTERNAL_ERROR;
+    const nlohmann::json out = RunAction(s, "restart", nullptr, &r);
+    CHECK(r == SVMS_RESULT_OK && out.is_object() && Contains(out["applied"], "synth.max_voices"));
+    CHECK(SVMS_Set(s, "synth.max_voices", "64") == SVMS_RESULT_OK);
+    CHECK(RendersANote(s));
+    CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -578,6 +686,9 @@ int main(int argc, char** argv) {
         MetricsOnSharedEngine(dll);
     } else if (mode == "actions") {
         ActionsOnSharedEngine();
+    } else if (mode == "restart") {
+        RestartOnSharedEngine(dll);
+        RestartOfflineSession();
     } else if (mode == "schema") {
         GetSchemaThroughDll();
     } else {

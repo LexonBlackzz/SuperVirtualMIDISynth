@@ -36,6 +36,7 @@ static std::atomic<uint64_t>* NativeSessionCancellation(
 
 static SVMS_Result SVMS_CALL NativeCreateSession(
     const SVMS_SessionConfig* config, SVMS_Session* outSession) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (!outSession) return SVMS_RESULT_INVALID_ARGUMENT;
     *outSession = 0u;
     if (config) {
@@ -75,6 +76,7 @@ static SVMS_Result SVMS_CALL NativeCreateSession(
 }
 
 SVMS_Result SVMS_CALL NativeDestroySession(SVMS_Session session) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (g_nativeOfflineSessions.IsToken(session))
         return g_nativeOfflineSessions.Destroy(session);
     const uint32_t encodedIndex = static_cast<uint32_t>(session);
@@ -101,6 +103,7 @@ static SVMS_Result SVMS_CALL NativeSendShort(SVMS_Session session,
     std::atomic<uint64_t>* cancellation =
         NativeSessionCancellation(session);
     if (!cancellation) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     LARGE_INTEGER timestamp{};
     QueryPerformanceCounter(&timestamp);
@@ -115,6 +118,7 @@ static SVMS_Result SVMS_CALL NativeSendShortAtQpc(
     std::atomic<uint64_t>* cancellation =
         NativeSessionCancellation(session);
     if (!cancellation) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (timestampQpc == 0u) {
         LARGE_INTEGER timestamp{};
@@ -132,6 +136,7 @@ static SVMS_Result SVMS_CALL NativeSendShortBatch(
     std::atomic<uint64_t>* cancellation =
         NativeSessionCancellation(session);
     if (!cancellation) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!events && eventCount != 0u) return SVMS_RESULT_INVALID_ARGUMENT;
     // OR-accumulated without an early exit, so the check vectorizes.
@@ -157,6 +162,7 @@ static SVMS_Result SVMS_CALL NativeSendShortBatchDirect(
     std::atomic<uint64_t>* cancellation =
         NativeSessionCancellation(session);
     if (!cancellation) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!events && eventCount != 0u) return SVMS_RESULT_INVALID_ARGUMENT;
     for (uint32_t i = 0u; i < eventCount; ++i) {
@@ -179,6 +185,7 @@ static SVMS_Result SVMS_CALL NativeSendSystemExclusive(
     std::atomic<uint64_t>* cancellation =
         NativeSessionCancellation(session);
     if (!cancellation) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!data || size < 2u || data[0] != 0xf0u || data[size - 1u] != 0xf7u)
         return SVMS_RESULT_INVALID_ARGUMENT;
@@ -192,6 +199,7 @@ static SVMS_Result SVMS_CALL NativeSendMidiStream(
     std::atomic<uint64_t>* cancellation =
         NativeSessionCancellation(session);
     if (!cancellation) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!data && size != 0u) return SVMS_RESULT_INVALID_ARGUMENT;
     return g_driver->SubmitMidiStreamCancellable(
@@ -203,6 +211,7 @@ static SVMS_Result SVMS_CALL NativeReset(SVMS_Session session) {
     if (g_nativeOfflineSessions.IsToken(session))
         return g_nativeOfflineSessions.Reset(session);
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     g_driver->ResetAllVoices();
     return SVMS_RESULT_OK;
@@ -211,6 +220,7 @@ static SVMS_Result SVMS_CALL NativeReset(SVMS_Session session) {
 static SVMS_Result SVMS_CALL NativeGetTelemetry(
     SVMS_Session session, SVMS_TelemetryV1* telemetry) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!telemetry || telemetry->struct_size < sizeof(SVMS_TelemetryV1) ||
         telemetry->struct_version != SVMS_STRUCT_VERSION_1)
@@ -251,6 +261,7 @@ static SVMS_Result SVMS_CALL NativeSendRuntimeCommand(
     return SVMS_RESULT_NOT_INITIALIZED;
 #else
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (inout_text_bytes != 0u && !result_text_utf8)
         return SVMS_RESULT_INVALID_ARGUMENT;
@@ -276,6 +287,7 @@ static SVMS_Result SVMS_CALL NativeSendRuntimeCommand(
 static SVMS_Result SVMS_CALL NativeGetTelemetryV2(
     SVMS_Session session, SVMS_TelemetryV2* telemetry) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!telemetry || telemetry->struct_size < sizeof(SVMS_TelemetryV2) ||
         telemetry->struct_version != SVMS_STRUCT_VERSION_1)
@@ -288,6 +300,7 @@ static SVMS_Result SVMS_CALL NativeGetTelemetryV2(
 static SVMS_Result SVMS_CALL NativeGetTelemetryV3(
     SVMS_Session session, SVMS_TelemetryV3* telemetry) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!telemetry || telemetry->struct_size < sizeof(SVMS_TelemetryV3) ||
         telemetry->struct_version != SVMS_STRUCT_VERSION_1)
@@ -299,6 +312,7 @@ static SVMS_Result SVMS_CALL NativeGetTelemetryV3(
 static SVMS_Result SVMS_CALL NativeSetLiveParams(
     SVMS_Session session, uint32_t group_mask, const SVMS_LiveParams* params) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!params || params->struct_size < sizeof(SVMS_LiveParams) ||
         params->struct_version != SVMS_STRUCT_VERSION_1 ||
@@ -311,6 +325,7 @@ static SVMS_Result SVMS_CALL NativeSetLiveParams(
 static SVMS_Result SVMS_CALL NativeGetLiveParams(
     SVMS_Session session, SVMS_LiveParams* params) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!params || params->struct_size < sizeof(SVMS_LiveParams) ||
         params->struct_version != SVMS_STRUCT_VERSION_1)
@@ -323,6 +338,7 @@ static SVMS_Result SVMS_CALL NativeGetLiveParams(
 static SVMS_Result SVMS_CALL NativeEnableCallbackTrace(
     SVMS_Session session, uint32_t enable) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     return g_driver->EnableCallbackTrace(enable != 0u)
         ? SVMS_RESULT_OK : SVMS_RESULT_NO_RESOURCES;
@@ -332,6 +348,7 @@ static SVMS_Result SVMS_CALL NativeReadCallbackTrace(
     SVMS_Session session, uint64_t* inoutNextIndex,
     SVMS_CallbackTrace* records, uint32_t capacity, uint32_t* outCount) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!inoutNextIndex || !outCount || (!records && capacity != 0u))
         return SVMS_RESULT_INVALID_ARGUMENT;
@@ -384,6 +401,7 @@ static SVMS_Result SVMS_CALL NativeSendTimedShortBatch(
     std::atomic<uint64_t>* cancellation =
         NativeSessionCancellation(session);
     if (!cancellation) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!events && eventCount != 0u) return SVMS_RESULT_INVALID_ARGUMENT;
     for (uint32_t i = 0u; i < eventCount; ++i) {
@@ -437,6 +455,7 @@ static SVMS_Result SVMS_CALL NativeSendTimedShortBatch(
 static SVMS_Result SVMS_CALL NativeGetOutputClock(
     SVMS_Session session, uint64_t* nextOutputFrame, uint32_t* sampleRate) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!nextOutputFrame || !sampleRate) return SVMS_RESULT_INVALID_ARGUMENT;
     *nextOutputFrame = g_driver->GetNextOutputFrame();
@@ -447,6 +466,7 @@ static SVMS_Result SVMS_CALL NativeGetOutputClock(
 static SVMS_Result SVMS_CALL NativeSetIngressMode(
     SVMS_Session session, uint32_t ingressMode) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (ingressMode > SVMS_INGRESS_LOSSLESS)
         return SVMS_RESULT_INVALID_ARGUMENT;
@@ -459,6 +479,7 @@ static SVMS_Result SVMS_CALL NativeSetIngressMode(
 static SVMS_Result SVMS_CALL NativeGetQueueInfo(
     SVMS_Session session, SVMS_QueueInfo* queueInfo) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!queueInfo || queueInfo->struct_size < 16u ||
         queueInfo->struct_version != SVMS_STRUCT_VERSION_1)
@@ -475,6 +496,7 @@ static SVMS_Result SVMS_CALL NativeGetQueueInfo(
 static SVMS_Result SVMS_CALL NativeLoadSoundFontUtf8(
     SVMS_Session session, const char* pathUtf8) {
     if (!NativeSessionIsValid(session)) return SVMS_RESULT_NOT_INITIALIZED;
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     if (!g_driver) return SVMS_RESULT_NOT_INITIALIZED;
     if (!pathUtf8 || !*pathUtf8) return SVMS_RESULT_INVALID_ARGUMENT;
     const int required = MultiByteToWideChar(CP_UTF8, 0, pathUtf8, -1,
@@ -490,6 +512,7 @@ static SVMS_Result SVMS_CALL NativeLoadSoundFontUtf8(
 }
 
 static SVMS_Result SVMS_CALL NativePanic(SVMS_Session session) {
+    SVMS_ENGINE_ENTER_WAIT();
     return NativeReset(session);
 }
 
@@ -628,6 +651,7 @@ static SVMS_Result SVMS_CALL NativeGetConfigPathUtf8(
 
 static SVMS_Result SVMS_CALL NativeCancelSessionSubmissions(
     SVMS_Session session) {
+    SVMS_ENGINE_ENTER_WAIT();
     std::atomic<uint64_t>* cancellation =
         NativeSessionCancellation(session);
     if (!cancellation) return SVMS_RESULT_NOT_INITIALIZED;

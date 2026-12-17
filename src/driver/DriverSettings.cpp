@@ -46,9 +46,101 @@ RLResult RunCommand(Driver& driver, const RuntimeLinkCommandV2& cmd) {
     return driver.ExecuteRuntimeCommand(cmd, text);
 }
 
+// Keys whose rebuild reaches past the render engine: memory and queue sizes
+// fixed at allocation, and what the process around the engine is wired to.
+bool NeedsHardRestart(const std::string& key) {
+    static const char* const kKeys[] = {
+        "synth.large_pages", "synth.voice_memory_budget_mb", "synth.keep_loaded",
+        "events.ring_capacity", "events.max_events_per_block",
+    };
+    for (const char* hardKey : kKeys)
+        if (key == hardKey) return true;
+    return key.rfind("api.", 0) == 0 || key.rfind("midi.", 0) == 0 ||
+           key.rfind("diagnostics.", 0) == 0;
+}
+
+bool StartEngine(Driver& driver, const EngineConfig& cfg) {
+    driver.SetRestartConfig(cfg);
+    if (!driver.Initialize()) return false;
+    driver.LoadConfiguredSoundFont();
+    return driver.StartAudio();
+}
+
 } // namespace
 
+uint32_t EngineRestart(bool hard, std::vector<std::string>& applied,
+                       std::vector<std::string>& needHard) {
+    applied.clear();
+    needHard.clear();
+    std::vector<std::string> pending, unsaved;
+    json changes = json::object();
+    json unsavedValues = json::object();
+    {
+        std::lock_guard<std::mutex> guard(g_settingsMutex);
+        Driver* driver = g_driver;
+        if (!driver) return SVMS_RESULT_NOT_INITIALIZED;
+        Seed(*driver);
+        for (const std::string& key : g_pendingRestart) {
+            pending.push_back(key);
+            SetValueAtKey(changes, key, ValueAtKey(g_settings, key));
+            if (NeedsHardRestart(key)) needHard.push_back(key);
+        }
+        for (const std::string& key : g_unsaved) {
+            unsaved.push_back(key);
+            SetValueAtKey(unsavedValues, key, ValueAtKey(g_settings, key));
+        }
+    }
+    if (!hard && !needHard.empty()) return SVMS_RESULT_RESTART_REQUIRED;
+    if (!hard && pending.empty()) return SVMS_RESULT_OK;
+
+    if (!CloseEngineGate()) return SVMS_RESULT_BUSY;
+    uint32_t result = SVMS_RESULT_OK;
+    EnterCriticalSection(&g_frontendLock);
+    Driver* driver = g_driver;
+    if (!driver || !driver->initialized) {
+        result = SVMS_RESULT_NOT_INITIALIZED;
+    } else {
+        const EngineConfig before = driver->RunningConfig();
+        EngineConfig next = before;
+        if (!ApplyConfigJsonText(changes.dump(), next)) {
+            result = SVMS_RESULT_INVALID_ARGUMENT;
+        } else {
+            LOG("Engine restart (%s): %zu key(s)", hard ? "hard" : "soft", pending.size());
+            driver->Shutdown();
+            if (!StartEngine(*driver, next)) {
+                // Back to what ran before; the pending keys stay pending.
+                LOG("Engine restart failed; starting the previous configuration again");
+                driver->Shutdown();
+                StartEngine(*driver, before);
+                result = SVMS_RESULT_INTERNAL_ERROR;
+            }
+        }
+    }
+    if (result == SVMS_RESULT_OK) {
+        applied = pending;
+        needHard.clear();
+    }
+    {
+        // Shutdown forgot the document: what was not saved stays unsaved,
+        // and after a failed restart the keys keep waiting.
+        std::lock_guard<std::mutex> guard(g_settingsMutex);
+        if (g_driver && g_driver->initialized) {
+            Seed(*g_driver);
+            for (const std::string& key : unsaved) {
+                SetValueAtKey(g_settings, key, ValueAtKey(unsavedValues, key));
+                g_unsaved.insert(key);
+            }
+            if (result != SVMS_RESULT_OK)
+                for (const std::string& key : pending) g_pendingRestart.insert(key);
+        }
+    }
+    LeaveCriticalSection(&g_frontendLock);
+    OpenEngineGate();
+    return result;
+}
+
 uint32_t EngineGetSetting(const std::string& key, std::string& valueJson) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (!FindSettingRow(key)) return SVMS_RESULT_UNSUPPORTED;
     Driver* driver = g_driver;
     if (!driver) return SVMS_RESULT_NOT_INITIALIZED;
@@ -59,6 +151,7 @@ uint32_t EngineGetSetting(const std::string& key, std::string& valueJson) {
 }
 
 uint32_t EngineSetSetting(const std::string& key, const std::string& valueJson) {
+    SVMS_ENGINE_ENTER_OR_RETURN(SVMS_RESULT_BUSY);
     const json value = json::parse(valueJson, nullptr, false);
     if (value.is_discarded()) return SVMS_RESULT_INVALID_ARGUMENT;
     const SettingRow* row = FindSettingRow(key);
@@ -121,6 +214,7 @@ uint32_t EngineSaveSettings() {
 }
 
 std::string EngineRunningCore() {
+    SVMS_ENGINE_ENTER_WAIT();
     const Driver* driver = g_driver;
     if (!driver) return std::string();
     return driver->RunningConfig().v4Core ? "v4" : "v3";

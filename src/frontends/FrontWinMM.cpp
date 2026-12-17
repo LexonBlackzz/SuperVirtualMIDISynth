@@ -164,6 +164,7 @@ MMRESULT WINAPI midiOutGetDevCapsW(UINT_PTR uDeviceID, LPMIDIOUTCAPSW lpCaps, UI
 
 MMRESULT WINAPI midiOutOpen(LPHMIDIOUT phmo, UINT uDeviceID,
     DWORD_PTR dwCallback, DWORD_PTR dwInstance, DWORD fdwOpen) {
+    SVMS_ENGINE_ENTER_WAIT();
     XPBootstrapTrace("[SVMS XP] midiOutOpen reached\r\n");
     LOG("midiOutOpen: uDeviceID=%u", uDeviceID);
     if (!IsSupportedMidiOutputDevice(uDeviceID)) {
@@ -191,6 +192,7 @@ MMRESULT WINAPI midiOutOpen(LPHMIDIOUT phmo, UINT uDeviceID,
 }
 
 MMRESULT WINAPI midiOutClose(HMIDIOUT hmo) {
+    SVMS_ENGINE_ENTER_WAIT();
     if (hmo != kSVMSMidiOutHandle) return MMSYSERR_INVALHANDLE;
     XPBootstrapTrace("[SVMS XP] midiOutClose reached\r\n");
     uint32_t owners = g_winmmOwners.load(std::memory_order_acquire);
@@ -206,6 +208,7 @@ MMRESULT WINAPI midiOutClose(HMIDIOUT hmo) {
 }
 
 MMRESULT WINAPI midiOutShortMsg(HMIDIOUT hmo, DWORD dwMsg) {
+    SVMS_ENGINE_ENTER_WAIT();
     static LONG traceCount = 0;
     const LONG traceIndex = InterlockedIncrement(&traceCount);
     if (traceIndex <= 32) {
@@ -232,6 +235,7 @@ MMRESULT WINAPI midiOutShortMsg(HMIDIOUT hmo, DWORD dwMsg) {
 }
 
 MMRESULT WINAPI midiOutLongMsg(HMIDIOUT hmo, LPMIDIHDR lpMidiHdr, UINT cbMidiHdr) {
+    SVMS_ENGINE_ENTER_WAIT();
     XPBootstrapTrace("[SVMS XP] midiOutLongMsg reached\r\n");
     if (hmo != kSVMSMidiOutHandle) return MMSYSERR_INVALHANDLE;
     if (!HasMidiOutHeaderFields(lpMidiHdr, cbMidiHdr) ||
@@ -254,6 +258,7 @@ MMRESULT WINAPI midiOutLongMsg(HMIDIOUT hmo, LPMIDIHDR lpMidiHdr, UINT cbMidiHdr
 }
 
 MMRESULT WINAPI midiOutReset(HMIDIOUT hmo) {
+    SVMS_ENGINE_ENTER_WAIT();
     (void)hmo;
     if (g_driver) g_driver->ResetAllVoices();
     LOG("midiOutReset: all voices released");

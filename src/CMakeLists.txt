@@ -1517,7 +1517,7 @@ if(SVMS_BUILD_TESTS)
     add_dependencies(svms_api_tests svmsapi)
     target_include_directories(svms_api_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
-    foreach(mode basic schema settings offline metrics actions)
+    foreach(mode basic schema settings offline metrics actions restart)
         add_test(NAME svms_api_${mode}
                  COMMAND svms_api_tests "$<TARGET_FILE:svmsapi>" ${mode})
         set_tests_properties(svms_api_${mode} PROPERTIES TIMEOUT 120)

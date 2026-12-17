@@ -381,6 +381,7 @@ const MetricRow kMetrics[] = {
 // Actions: `args` is the shape of the arguments ({} = none), as JSON text.
 const ActionRow kActions[] = {
     {"reload_soundfont", "Reload SoundFont", "Loads the SoundFont again, or the file at path.", R"({"path":"string, optional"})", V0},
+    {"restart", "Restart the engine", "Applies the settings that wait for a restart. Soft (the default) rebuilds the engine inside the host and refuses when a waiting setting needs more; hard also rebuilds what the host's process holds. Returns the keys applied and the keys that need a hard restart.", R"({"mode":"string: soft or hard, optional"})", V0},
     {"reset_voices", "Reset voices", "Stops every sounding voice at once.", "{}", V0},
     {"recording.start", "Start recording", "Records the output to a WAV file.", R"({"path":"string"})", V0},
     {"recording.stop", "Stop recording", "Stops the recording and finishes the WAV file.", "{}", V0},

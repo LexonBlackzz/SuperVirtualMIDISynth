@@ -72,14 +72,10 @@ uint64_t FrameToNanoseconds(uint64_t frame, uint32_t rate) {
            ((frame % rate) * 1000000000ull) / rate;
 }
 
-SVMS_Result OpenOffline(const json& options, ApiSession& session) {
-    EngineConfig cfg = EngineConfig::Default();
-    json nested;
-    if (NestOptions(options, nested) != SVMS_RESULT_OK)
-        return SVMS_RESULT_INVALID_ARGUMENT;
-    std::string warning;
-    if (!ApplyConfigJsonText(nested.dump(), cfg, &warning))
-        return SVMS_RESULT_INVALID_ARGUMENT;
+// Creates the offline engine for `cfg` into `inner`, SoundFont stack and
+// channel pins included.
+SVMS_Result CreateOfflineEngine(const EngineConfig& cfg, ApiSession& session,
+                                SVMS_Session& inner) {
     const std::vector<std::wstring> fonts = ResolveV3SoundFontPaths(cfg);
     if (fonts.empty()) return SVMS_RESULT_LOAD_FAILED;
 
@@ -106,21 +102,57 @@ SVMS_Result OpenOffline(const json& options, ApiSession& session) {
     std::vector<std::string> paths;
     for (const std::wstring& font : fonts) paths.push_back(WideToUtf8Path(font));
     const SVMS_Result created = session.table.create_offline_session(
-        &config, paths.front().c_str(), &session.inner);
+        &config, paths.front().c_str(), &inner);
     if (created != SVMS_RESULT_OK) return created;
+    SVMS_Result r = SVMS_RESULT_OK;
     if (paths.size() > 1u && session.table.set_offline_soundfonts) {
         std::vector<const char*> list;
         for (const std::string& p : paths) list.push_back(p.c_str());
-        const SVMS_Result stacked = session.table.set_offline_soundfonts(
-            session.inner, list.data(), static_cast<uint32_t>(list.size()));
-        if (stacked != SVMS_RESULT_OK) {
-            session.table.destroy_session(session.inner);
-            return stacked;
-        }
+        r = session.table.set_offline_soundfonts(inner, list.data(),
+                                                 static_cast<uint32_t>(list.size()));
+    }
+    for (uint32_t ch = 0; r == SVMS_RESULT_OK && ch < 16u; ++ch)
+        if (cfg.soundFontChannels[ch] != 0u && session.table.set_offline_channel_soundfont)
+            r = session.table.set_offline_channel_soundfont(inner, ch, cfg.soundFontChannels[ch]);
+    if (r != SVMS_RESULT_OK) {
+        session.table.destroy_session(inner);
+        inner = 0;
+        return r;
     }
     session.sampleRate = cfg.sampleRate;
     session.maxBlockFrames = config.max_block_frames;
     session.settings = json::parse(MakeConfigJsonText(cfg));
+    return SVMS_RESULT_OK;
+}
+
+SVMS_Result OpenOffline(const json& options, ApiSession& session) {
+    EngineConfig cfg = EngineConfig::Default();
+    json nested;
+    if (NestOptions(options, nested) != SVMS_RESULT_OK)
+        return SVMS_RESULT_INVALID_ARGUMENT;
+    std::string warning;
+    if (!ApplyConfigJsonText(nested.dump(), cfg, &warning))
+        return SVMS_RESULT_INVALID_ARGUMENT;
+    return CreateOfflineEngine(cfg, session, session.inner);
+}
+
+// An offline session's restart builds a new engine from its settings; its
+// clock and the events waiting for SVMS_Render carry over.
+SVMS_Result RestartOffline(ApiSession& session, json& out) {
+    std::lock_guard<std::mutex> guard(session.mutex);
+    out = {{"applied", json::array()}, {"need_hard", json::array()}};
+    if (session.pendingRestart.empty()) return SVMS_RESULT_OK;
+    EngineConfig cfg = EngineConfig::Default();
+    if (!ApplyConfigJsonText(session.settings.dump(), cfg)) return SVMS_RESULT_INVALID_ARGUMENT;
+    const json settings = session.settings;
+    SVMS_Session next = 0;
+    const SVMS_Result r = CreateOfflineEngine(cfg, session, next);
+    session.settings = settings;
+    if (r != SVMS_RESULT_OK) return r;
+    session.table.destroy_session(session.inner);
+    session.inner = next;
+    for (const std::string& key : session.pendingRestart) out["applied"].push_back(key);
+    session.pendingRestart.clear();
     return SVMS_RESULT_OK;
 }
 
@@ -286,6 +318,19 @@ SVMS_Result RunAction(ApiSession& session, const std::string& name, const json& 
                       json& out) {
     if (!FindActionRow(name)) return SVMS_RESULT_UNSUPPORTED;
     if (!args.is_object()) return SVMS_RESULT_INVALID_ARGUMENT;
+    if (name == "restart") {
+        const auto mode = args.find("mode");
+        if (mode != args.end() && (!mode->is_string() || (*mode != "soft" && *mode != "hard")))
+            return SVMS_RESULT_INVALID_ARGUMENT;
+        const bool hard = mode != args.end() && *mode == "hard";
+        if (session.kind == SVMS_OPEN_OFFLINE) return RestartOffline(session, out);
+        if (session.kind != SVMS_OPEN_SHARED) return SVMS_RESULT_UNSUPPORTED;
+        std::vector<std::string> applied, needHard;
+        const SVMS_Result r = static_cast<SVMS_Result>(EngineRestart(hard, applied, needHard));
+        if (r != SVMS_RESULT_OK && r != SVMS_RESULT_RESTART_REQUIRED) return r;
+        out = {{"applied", applied}, {"need_hard", needHard}};
+        return r;
+    }
     if (session.kind == SVMS_OPEN_OFFLINE) return SVMS_RESULT_UNSUPPORTED;
     out = json::object();
     const auto text = [&](const char* key, bool required, std::string& value) {
@@ -766,9 +811,10 @@ SVMS_Result SVMS_CALL SVMS_Run(SVMS_Session handle, const char* name, const char
     if (args.is_discarded()) return SVMS_RESULT_INVALID_ARGUMENT;
     nlohmann::json out;
     const SVMS_Result r = svms::api::RunAction(*session, name, args, out);
-    if (r != SVMS_RESULT_OK) return r;
-    return svms::api::CopyText(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
-                               outJson, inoutBytes);
+    if (r != SVMS_RESULT_OK && r != SVMS_RESULT_RESTART_REQUIRED) return r;
+    const SVMS_Result copied = svms::api::CopyText(
+        out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), outJson, inoutBytes);
+    return copied == SVMS_RESULT_OK ? r : copied;
 }
 
 // The schema is the engine's own table: session 0 asks without opening one.

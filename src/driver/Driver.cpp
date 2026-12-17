@@ -308,7 +308,9 @@ bool Driver::Initialize() {
     noteOnCollapse_.SetReExciteSpacing(
         freq.QuadPart * kReExciteAttackMs / 1000u);
 
-    EngineConfig cfg = shard ? shardMaster_->engineConfig_ : EngineConfig::Load();
+    EngineConfig cfg = shard ? shardMaster_->engineConfig_
+                     : restartConfig_ ? *restartConfig_ : EngineConfig::Load();
+    restartConfig_.reset();
     if (!shard && !cfg.configWarning.empty()) {
         std::string warning = "[SVMS] configuration warning: " +
                               cfg.configWarning + "\n";
