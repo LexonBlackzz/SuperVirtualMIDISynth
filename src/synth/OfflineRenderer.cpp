@@ -1345,6 +1345,7 @@ public:
         if (const char* merge = std::getenv("SVMS_KEY_MERGE")) c.keyMerge = merge[0] == '1';
         if (const char* half = std::getenv("SVMS_HALF_RATE_TAILS")) c.halfRateTails = half[0] == '1';
         if (const char* quarter = std::getenv("SVMS_QUARTER_RATE_TAILS")) c.quarterRateTails = quarter[0] == '1';
+        if (const char* maxHz = std::getenv("SVMS_LOW_RATE_MAX_HZ")) c.lowRateMaxHz = float(std::atof(maxHz));
         if (const char* cap = std::getenv("SVMS_RENDER_CAP")) c.renderCapPercent = uint32_t(std::strtoul(cap, nullptr, 10));
         if (!core_.Init(c, fonts)) { error = "v4 core: out of memory"; return false; }
         if (c.gpu && !core_.Stats().gpu) std::fprintf(stderr, "v4 GPU stage off: %s\n", core_.GpuError());

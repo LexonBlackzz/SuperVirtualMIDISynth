@@ -619,21 +619,34 @@ void DrawPerformancePageV4(ConfigDocument& doc) {
         ui::EndRow();
     }
     {
-        const ChipDef c[] = {{"Saves a lot of CPU", ChipKind::Cpu}, {"Tails lose >12 kHz", ChipKind::Bad}};
+        const ChipDef c[] = {{"Saves a lot of CPU", ChipKind::Cpu}, {"Dark tails lose >11 kHz", ChipKind::Bad}};
         ui::BeginRow("halfRate", "Half-rate tails",
-                     "Fading notes render every other sample. About a third less mixing on dense files. "
+                     "Dark fading notes render every other sample. About a third less mixing on dense files. "
                      "Applies on restart.",
                      toggle, c, 2);
         if (ui::Toggle("##halfrate", &w.halfRateTails, 0.08f)) doc.MarkDirty();
         ui::EndRow();
     }
     {
-        const ChipDef c[] = {{"Saves a lot of CPU", ChipKind::Cpu}, {"Tails lose >6 kHz", ChipKind::Bad}};
+        const ChipDef c[] = {{"Saves a lot of CPU", ChipKind::Cpu}, {"Dark tails lose >5.5 kHz", ChipKind::Bad}};
         ui::BeginRow("quarterRate", "Quarter-rate tails",
-                     "Fading notes render every fourth sample. Faster than half-rate tails; wins over it. "
+                     "Dark fading notes render every fourth sample. Faster than half-rate tails; wins over it. "
                      "Applies on restart.",
                      toggle, c, 2);
         if (ui::Toggle("##quarterrate", &w.quarterRateTails, 0.08f)) doc.MarkDirty();
+        ui::EndRow();
+    }
+    {
+        const ImVec2 size(258.0f * ui::Scale(), 28.0f * ui::Scale());
+        ui::BeginRow("lowRateHz", "Brightest low-rate tail (Hz)",
+                     "Only tails whose sound sits at or below this go to quarter rate (twice it: half rate); "
+                     "brighter tails stay exact. Higher saves more and dulls more. Applies on restart.",
+                     size);
+        int v = static_cast<int>(w.lowRateMaxHz);
+        if (SliderControl("##lowratehz", &v, 500, 8000, nullptr, size)) {
+            w.lowRateMaxHz = static_cast<uint32_t>((v + 50) / 100 * 100);
+            doc.MarkDirty();
+        }
         ui::EndRow();
     }
     ImGui::EndDisabled();

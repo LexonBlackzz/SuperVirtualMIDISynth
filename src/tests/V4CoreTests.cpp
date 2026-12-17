@@ -503,11 +503,12 @@ static void HalfRateTailsStayClose() {
     TestFont font(16384, true);                  // 480 Hz sine at key 60
     font.data->regions[0].releaseVolEnv = 0;     // 1 s release
     const std::vector<RenderEvent> ev = {On(60u, 0u), Off(60u, 512u)};
-    auto run = [&](bool performance, bool half, bool quarter, CoreStats& st) {
+    auto run = [&](bool performance, bool half, bool quarter, CoreStats& st, float maxHz = 4000.0f) {
         CoreConfig c = Config(16u);
         c.performance = performance;
         c.halfRateTails = half;
         c.quarterRateTails = quarter;
+        c.lowRateMaxHz = maxHz;
         Core core;
         CHECK(core.Init(c, font.fonts));
         const Out o = Play(core, ev, 65536u, 1024u);
@@ -524,6 +525,13 @@ static void HalfRateTailsStayClose() {
     CHECK(half.halfRateBlocks > 20u && half.quarterRateBlocks == 0u);
     CHECK(quarter.quarterRateBlocks > 20u && quarter.halfRateBlocks == 0u);
     CHECK(half.active == exact.active && quarter.active == exact.active);
+    // Too bright for the limit (a 480 Hz sine over a 400 Hz limit): the tail
+    // stays exact.  Between the limit and twice it: half rate, not quarter.
+    CoreStats bright, between;
+    CHECK(MaxDiff(run(true, true, true, bright, 200.0f), a) == 0.0f);
+    CHECK(bright.halfRateBlocks == 0u && bright.quarterRateBlocks == 0u);
+    run(true, true, true, between, 400.0f);
+    CHECK(between.halfRateBlocks > 20u && between.quarterRateBlocks == 0u);
     for (const Out* o : {&h, &f})
         for (uint32_t from = 2048u; from < 40960u; from += 4096u) {
             double ea = 0.0, eh = 0.0;

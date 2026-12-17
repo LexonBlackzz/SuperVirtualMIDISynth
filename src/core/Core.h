@@ -52,6 +52,9 @@ struct CoreConfig {
     bool keyMerge = false;                     // voices.key_merge (performance mode only)
     bool halfRateTails = false;                // voices.half_rate_tails (performance mode only)
     bool quarterRateTails = false;             // voices.quarter_rate_tails: tails at quarter rate (performance mode only)
+    // Only tails whose sound is dark enough go to a low rate: RMS frequency
+    // (as played, after pitch) at most this for quarter rate, twice it for half.
+    float lowRateMaxHz = 4000.0f;               // voices.low_rate_max_hz
     uint32_t tuningEdo = 12u;                  // tuning.edo: 12 or 31 (melodic channels)
     bool unrollLoops = true;                   // short loops copied out (same output; tests turn it off)
     // Voices live and render on the GPU (Vulkan device `gpuDevice` in the

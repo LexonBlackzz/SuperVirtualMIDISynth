@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
     if (const char* p = std::getenv("SVMS_V4_PERF")) c.performance = p[0] == '1';
     if (const char* h = std::getenv("SVMS_V4_HALF")) c.halfRateTails = h[0] == '1';
     if (const char* q = std::getenv("SVMS_V4_QUARTER")) c.quarterRateTails = q[0] == '1';
+    if (const char* hz = std::getenv("SVMS_V4_LOW_MAX_HZ")) c.lowRateMaxHz = float(std::atof(hz));
     Core core;
     if (!core.Init(c, fonts)) return 1;
     std::vector<float> L(frames), R(frames);

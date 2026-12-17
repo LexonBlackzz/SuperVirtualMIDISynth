@@ -470,6 +470,7 @@ json MakeDefaultJson(const EngineConfig& cfg) {
             {"key_merge", cfg.keyMerge},
             {"half_rate_tails", cfg.halfRateTails},
             {"quarter_rate_tails", cfg.quarterRateTails},
+            {"low_rate_max_hz", cfg.lowRateMaxHz},
             {"launch_staging", cfg.launchStaging},
             {"launch_staging_auto", cfg.launchStagingAuto},
             {"bulk_admission_percent", cfg.bulkAdmissionPercent},
@@ -1132,6 +1133,8 @@ void ApplyJson(const json& root, EngineConfig& cfg) {
             AppendWarning(cfg.configWarning, "voices.half_rate_tails");
         if (!ReadBool(*it, "quarter_rate_tails", cfg.quarterRateTails))
             AppendWarning(cfg.configWarning, "voices.quarter_rate_tails");
+        if (!ReadValue(*it, "low_rate_max_hz", cfg.lowRateMaxHz, 100u, 22050u))
+            AppendWarning(cfg.configWarning, "voices.low_rate_max_hz");
         if (!ReadBool(*it, "launch_staging", cfg.launchStaging))
             AppendWarning(cfg.configWarning, "voices.launch_staging");
         if (!ReadBool(*it, "launch_staging_auto", cfg.launchStagingAuto))
@@ -1349,6 +1352,7 @@ EngineConfig EngineConfig::Default() {
     cfg.keyMerge = false;
     cfg.halfRateTails = false;
     cfg.quarterRateTails = false;
+    cfg.lowRateMaxHz = 4000u;
     cfg.launchStaging = false;    // forced staging is opt-in
     cfg.launchStagingAuto = true; // large pools stage on their own
     cfg.bulkAdmissionPercent = 0; // opt-in: every note-on launches

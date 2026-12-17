@@ -27,6 +27,7 @@ struct VoiceInit {
     bool unrolled = false;                     // start/loop/end index the unrolled store
     bool openFilter = false;                   // cutoff >= kOpenFilterCents, little resonance
     bool sharpFilter = false;                  // too sharp for the chunked filter
+    float bright = 0.0f;                       // RMS frequency of the sample, cycles per sample frame (low-rate tails)
 };
 
 // Performance mode drops a low-pass this open: its cutoff is at least about
@@ -55,6 +56,7 @@ struct alignas(64) Voice {
     float fa0, fb1, fb2, z1, z2;
     float level;                   // steal score, refreshed every block
     uint8_t stage, loop, channel, flags, key, velocity;
+    float bright;                  // VoiceInit::bright; after the bytes the GPU reads
 };
 static_assert(sizeof(Voice) <= 128, "the hot voice record stays within two cache lines");
 

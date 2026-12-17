@@ -174,6 +174,9 @@ struct EngineConfig {
     bool halfRateTails;
     // The same at quarter rate (nothing above 6 kHz); wins over half rate.
     bool quarterRateTails;
+    // Only tails whose sound (RMS frequency as played) is at most this go to
+    // quarter rate, twice it to half rate; brighter tails stay exact.
+    uint32_t lowRateMaxHz;
     // Experimental: staged steal relaunches with deferred ghost copies (bit-
     // identical audio). Applied at engine init. Off by default.
     bool launchStaging;

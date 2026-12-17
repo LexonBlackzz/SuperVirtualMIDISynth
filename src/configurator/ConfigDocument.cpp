@@ -195,6 +195,7 @@ ConfigValues ConfigDocument::Defaults() {
     d.keyMerge = false;
     d.halfRateTails = false;
     d.quarterRateTails = false;
+    d.lowRateMaxHz = 4000u;
     d.sampledSteal = false;
     d.launchStaging = false;
     d.launchStagingAuto = true;
@@ -507,6 +508,7 @@ void ConfigDocument::FromJson(const json& root) {
         ReadBool(*it, "key_merge", working_.keyMerge);
         ReadBool(*it, "half_rate_tails", working_.halfRateTails);
         ReadBool(*it, "quarter_rate_tails", working_.quarterRateTails);
+        ReadNum(*it, "low_rate_max_hz", working_.lowRateMaxHz, 100u, 22050u);
         ReadBool(*it, "sampled_steal", working_.sampledSteal);
         ReadBool(*it, "launch_staging", working_.launchStaging);
         ReadBool(*it, "launch_staging_auto", working_.launchStagingAuto);
@@ -663,6 +665,7 @@ nlohmann::json ConfigDocument::ToJson() const {
     root["voices"]["key_merge"] = working_.keyMerge;
     root["voices"]["half_rate_tails"] = working_.halfRateTails;
     root["voices"]["quarter_rate_tails"] = working_.quarterRateTails;
+    root["voices"]["low_rate_max_hz"] = working_.lowRateMaxHz;
     root["voices"]["sampled_steal"] = working_.sampledSteal;
     root["voices"]["launch_staging"] = working_.launchStaging;
     root["voices"]["launch_staging_auto"] = working_.launchStagingAuto;
@@ -895,6 +898,7 @@ bool ConfigValuesEqual(const ConfigValues& a, const ConfigValues& b) {
         && a.keyMerge == b.keyMerge
         && a.halfRateTails == b.halfRateTails
         && a.quarterRateTails == b.quarterRateTails
+        && a.lowRateMaxHz == b.lowRateMaxHz
         && a.sampledSteal == b.sampledSteal
         && a.launchStaging == b.launchStaging
         && a.launchStagingAuto == b.launchStagingAuto

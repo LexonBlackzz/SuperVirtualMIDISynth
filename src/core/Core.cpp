@@ -239,7 +239,8 @@ static bool ToFloat(const CoreFonts& f, std::vector<float>& out) {
 }
 
 // Adds a low-rate plane (sample i at frame f x i) to `out`, Catmull-Rom
-// between samples.  The block's edge samples repeat.  Straight lines would
+// between samples.  lo[n] and lo[n + 1] are the two samples past the block;
+// before the block the first sample repeats.  Straight lines would
 // dull the tails' mids and leave images of them in the highs.
 template <uint32_t f>
 static void Upsample(const float* lo, uint32_t n, float* out) {
@@ -255,7 +256,7 @@ static void Upsample(const float* lo, uint32_t n, float* out) {
         return t;
     }();
     for (uint32_t i = 0u; i < n; ++i) {
-        const uint32_t a = i ? i - 1u : 0u, b = i + 1u < n ? i + 1u : i, c = i + 2u < n ? i + 2u : b;
+        const uint32_t a = i ? i - 1u : 0u, b = i + 1u, c = i + 2u;
         for (uint32_t k = 0u; k < f; ++k)
             out[f * i + k] += w.c[k][0] * lo[a] + w.c[k][1] * lo[i] + w.c[k][2] * lo[b] + w.c[k][3] * lo[c];
     }
@@ -288,6 +289,31 @@ struct Core::Impl {
         if (!Edo31(c)) return;
         const uint8_t region = MidiRegionKey(key, true);
         in.baseStep *= std::pow(2.0f, (MidiKeyPitch(key, true) - float(region)) * in.bendScale / 12.0f);
+    }
+    // Low-rate tails (performance mode) only take dark voices.  A sample's
+    // brightness is its RMS frequency, sqrt(mean x'^2 / mean x^2) / 2pi in
+    // cycles per frame, over its loop (or its first 64k frames without one),
+    // measured the first time a note uses it.
+    std::unordered_map<uint64_t, float> brightness;
+    float lowRateMax = 0.0f;   // cycles per output frame, 0 = no low-rate tails
+    void Brightness(VoiceInit& in) {
+        if (lowRateMax <= 0.0f || in.end <= in.start + 2u || in.end > fonts.frames) return;
+        const bool looped = (in.loopMode == 1u || in.loopMode == 3u) && in.loopEnd > in.loopStart + 2u &&
+                            in.loopStart >= in.start && in.loopEnd <= in.end;
+        const uint32_t from = looped ? in.loopStart : in.start;
+        const uint32_t to = looped ? in.loopEnd : (std::min)(in.end, in.start + 65536u);
+        const auto [it, fresh] = brightness.try_emplace(uint64_t(from) << 32 | to, 0.0f);
+        if (fresh) {
+            double sum = 0.0, diff = 0.0;
+            for (uint32_t i = from; i < to; ++i) {
+                const double x = storeData[i];
+                const double d = x - storeData[i + 1u < to ? i + 1u : (looped ? from : i)];
+                sum += x * x;
+                diff += d * d;
+            }
+            it->second = sum > 0.0 ? float(std::sqrt(diff / sum) / (2.0 * 3.14159265358979323846)) : 0.0f;
+        }
+        in.bright = it->second;
     }
     const float* Samples(const Voice& v) const { return (v.flags & kUnrolled) ? unroll.data() : storeData; }
     void Unroll(VoiceInit& in) {
@@ -700,6 +726,7 @@ struct Core::Impl {
         v.gainL = in.gainL;
         v.gainR = in.gainR;
         v.fa0 = in.fa0; v.fb1 = in.fb1; v.fb2 = in.fb2;
+        v.bright = in.bright;
         v.channel = channel;
         v.key = key;
         v.velocity = velocity;
@@ -761,7 +788,7 @@ struct Core::Impl {
             layers = scratchLayers.data();
             n = BuildNoteLaunch(fonts, selFont[c], preset, channels, k, cfg.sampleRate, vg, RegionKey(c, key),
                                 vel, scratchLayers.data(), kMaxLayers);
-            for (uint32_t i = 0u; i < n; ++i) { Retune(scratchLayers[i], c, key); Unroll(scratchLayers[i]); }
+            for (uint32_t i = 0u; i < n; ++i) { Retune(scratchLayers[i], c, key); Brightness(scratchLayers[i]); Unroll(scratchLayers[i]); }
         } else {
             const uint64_t id = uint64_t(selFont[c]) << 32 | uint64_t(preset) << 14 | uint64_t(key) << 7 | vel;
             Launched& e = launched[id];
@@ -774,6 +801,7 @@ struct Core::Impl {
                 launchedLayers.resize(e.at + e.n);
                 for (uint32_t i = 0u; i < e.n; ++i) {
                     Retune(launchedLayers[e.at + i], c, key);
+                    Brightness(launchedLayers[e.at + i]);
                     Unroll(launchedLayers[e.at + i]);
                 }
             }
@@ -1081,8 +1109,10 @@ struct Core::Impl {
         if (halfL && start == 0u && release == kNone && end >= stretchFrames && list.empty() &&
             !r && !muted && !busL && (stretchFrames & 1u) == 0u && !(v.flags & kFilter) &&
             !(vibStep != 0.0f && vibCents > 0.0f && st.depth > 0.0f) &&
-            v.stage == kRelease && (v.relLeft == UINT32_MAX || v.relLeft >= 4u)) {
-            const bool quarter = quarterL && (stretchFrames & 3u) == 0u && (v.relLeft == UINT32_MAX || v.relLeft >= 8u);
+            v.stage == kRelease && (v.relLeft == UINT32_MAX || v.relLeft >= 4u) &&
+            v.bright * v.step <= 2.0f * lowRateMax) {
+            const bool quarter = quarterL && (stretchFrames & 3u) == 0u && (v.relLeft == UINT32_MAX || v.relLeft >= 8u) &&
+                                 v.bright * v.step <= lowRateMax;
             const uint32_t f = quarter ? 4u : 2u;
             RunArgs h;
             h.samples = Samples(v);
@@ -1096,7 +1126,18 @@ struct Core::Impl {
             v.step = step * float(f);
             v.releaseDecay = quarter ? (decay * decay) * (decay * decay) : decay * decay;
             v.relLeft = relLow;
-            const uint32_t got = run(v, h, stretchFrames / f);
+            const uint32_t n = stretchFrames / f;
+            const uint32_t got = run(v, h, n);
+            // The upsampler needs the two low-rate samples past the block to
+            // end the block where the next one starts; a throwaway copy of the
+            // voice renders them (without them the edge clicks once a block).
+            if (v.stage != kDone) {
+                Voice t = v;
+                RunArgs ahead = h;
+                ahead.outL += n;
+                ahead.outR += n;
+                run(t, ahead, 2u);
+            }
             v.step = step;
             v.releaseDecay = decay;
             if (rel != UINT32_MAX && v.stage != kDone) v.relLeft = rel - f * (relLow - v.relLeft);
@@ -1601,6 +1642,7 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
             if (m.gpu) m.cfg.unrollLoops = false;
         }
     }
+    if (m.cfg.halfRateTails || m.cfg.quarterRateTails) m.lowRateMax = m.cfg.lowRateMaxHz / float(m.cfg.sampleRate);
     if (!m.Allocate((std::min)(m.cfg.maxVoices, (std::max)(1u, config.initialVoices)))) return false;
     m.ResetChannels();
     BuildVelocityTable(m.channels, m.live, m.velGain);
@@ -1675,6 +1717,7 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
             m.launched.clear();
             m.launchedLayers.clear();
             m.unrolled.clear();
+            m.brightness.clear();
             std::vector<float>().swap(m.unroll);
             if (m.gpu && !m.gpu->SetSamples(m.fonts.samples, m.fonts.frames)) {
                 m.GpuLost();

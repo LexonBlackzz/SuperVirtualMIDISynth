@@ -747,6 +747,7 @@ bool Driver::Initialize() {
         c.keyMerge = cfg.keyMerge;
         c.halfRateTails = cfg.halfRateTails;
         c.quarterRateTails = cfg.quarterRateTails;
+        c.lowRateMaxHz = float(cfg.lowRateMaxHz);
         c.tuningEdo = cfg.tuningEdo;
         c.live = *configSnapshot;
         // The v4 GPU stage runs on Vulkan: Auto takes the first device.
