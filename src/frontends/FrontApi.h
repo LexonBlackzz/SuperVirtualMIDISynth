@@ -42,6 +42,14 @@ std::shared_ptr<ApiSession> FindApiSession(SVMS_Session handle);
 // Copies text into a caller buffer with the API's size convention.
 SVMS_Result CopyText(const std::string& text, char* out, uint32_t* inoutBytes);
 
+// Settings-document requests to a host in another process (RemoteClient.cpp).
+// The numbers are the wire's RLDocumentOp.
+enum class RemoteOp : uint32_t { Get = 1, Set = 2, Save = 3, Run = 4, Schema = 5, Metrics = 6 };
+SVMS_Result RemoteDocument(SVMS_Session session, uint32_t op, const std::string& name,
+                           const std::string& request, std::string& response,
+                           uint32_t& result, uint32_t timeoutMs = 0);
+std::string RemoteHostCore(uint32_t pid);
+
 } // namespace svms::api
 
 #endif

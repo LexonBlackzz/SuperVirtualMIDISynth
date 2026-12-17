@@ -13,6 +13,9 @@
 #define SVMSAPI_NO_CLIENT_BINDERS
 #include "frontends/SVMSAPI.h"
 #include "frontends/FrontApi.h"
+#if defined(_WIN32) && !defined(SVMS_XP_COMPAT)
+#include "driver/RuntimeLinkProtocol.h"
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -266,6 +269,40 @@ bool MetricWanted(const char* filter, const std::string& id) {
     return false;
 }
 
+// {core, soundfont, metrics} for the ids the filter takes.
+SVMS_Result CollectMetrics(ApiSession& session, const char* filter, json& out) {
+    SVMS_TelemetryV3 t;
+    bool offline = false;
+    std::string core;
+    const SVMS_Result r = ReadTelemetry(session, t, offline, core);
+    if (r != SVMS_RESULT_OK) return r;
+    json metrics = json::object();
+    size_t count = 0;
+    const MetricRow* rows = AllMetrics(&count);
+    for (size_t i = 0; i < count; ++i)
+        if (MetricAvailable(rows[i], offline, core) && MetricWanted(filter, rows[i].id))
+            metrics[rows[i].id] = rows[i].read(t);
+    t.soundfont_name[sizeof(t.soundfont_name) - 1] = '\0';
+    out = json{{"core", core}, {"soundfont", std::string(t.soundfont_name)},
+               {"metrics", std::move(metrics)}};
+    return SVMS_RESULT_OK;
+}
+
+// A document request to a remote session's host; the host's own answer.
+SVMS_Result RemoteCall(ApiSession& session, RemoteOp op, const std::string& name,
+                       const std::string& request, std::string& response) {
+    // A restart rebuilds the host's engine: seconds, not the usual round trip.
+    const uint32_t timeoutMs = op == RemoteOp::Run && name == "restart" ? 30000u : 0u;
+    uint32_t result = SVMS_RESULT_INTERNAL_ERROR;
+    const SVMS_Result r = RemoteDocument(session.inner, static_cast<uint32_t>(op), name,
+                                         request, response, result, timeoutMs);
+    return r == SVMS_RESULT_OK ? static_cast<SVMS_Result>(result) : r;
+}
+
+std::string Dump(const json& value) {
+    return value.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
 // "key=value" lines into an object; values that read as numbers become numbers.
 json KeyValues(const std::string& text) {
     json out = json::object();
@@ -456,6 +493,52 @@ SVMS_Result RunAction(ApiSession& session, const std::string& name, const json& 
     return SVMS_RESULT_UNSUPPORTED;
 }
 
+#if defined(_WIN32) && !defined(SVMS_XP_COMPAT)
+static_assert(static_cast<uint32_t>(RemoteOp::Metrics) ==
+              static_cast<uint32_t>(RLDocumentOp::Metrics), "document ops match the wire");
+
+// Answers clients in other processes, on this process's RuntimeLink thread.
+// It speaks for the shared engine through a session that owns nothing.
+uint32_t ServeRemoteDocument(uint32_t op, const std::string& name, const std::string& request,
+                             std::string& response) {
+    static ApiSession* host = [] {
+        auto* session = new ApiSession();
+        session->kind = SVMS_OPEN_SHARED;
+        session->inner = kEngineHostSession;
+        if (SVMS_GetInterface(SVMS_ABI_VERSION_1, sizeof(session->table), &session->table) !=
+            SVMS_RESULT_OK)
+            session->table = SVMS_Interface{};
+        return session;
+    }();
+    switch (static_cast<RemoteOp>(op)) {
+    case RemoteOp::Get: return EngineGetSetting(name, response);
+    case RemoteOp::Set: return EngineSetSetting(name, request);
+    case RemoteOp::Save: return EngineSaveSettings();
+    case RemoteOp::Run: {
+        const json args = request.empty() ? json::object()
+                                          : json::parse(request, nullptr, false);
+        if (args.is_discarded()) return SVMS_RESULT_INVALID_ARGUMENT;
+        json out;
+        const SVMS_Result r = RunAction(*host, name, args, out);
+        if (r == SVMS_RESULT_OK || r == SVMS_RESULT_RESTART_REQUIRED) response = Dump(out);
+        return r;
+    }
+    case RemoteOp::Schema:
+        response = SchemaJson(name.empty() ? nullptr : name.c_str());
+        return SVMS_RESULT_OK;
+    case RemoteOp::Metrics: {
+        json out;
+        const SVMS_Result r = CollectMetrics(*host, name.empty() ? nullptr : name.c_str(), out);
+        if (r == SVMS_RESULT_OK) response = Dump(out);
+        return r;
+    }
+    }
+    return SVMS_RESULT_UNSUPPORTED;
+}
+
+const bool g_servingRemote = (g_runtimeDocumentHandler.store(&ServeRemoteDocument), true);
+#endif
+
 SVMS_Result AddOfflineEvents(ApiSession& session, const SVMS_TimedEvent* events,
                              uint32_t count, bool now) {
     std::lock_guard<std::mutex> guard(session.mutex);
@@ -576,6 +659,10 @@ SVMS_Result SVMS_CALL SVMS_ListHosts(char* outJson, uint32_t* inoutBytes) {
             host["version"] = std::to_string(hosts[i].product_major) + "." +
                 std::to_string(hosts[i].product_minor) + "." +
                 std::to_string(hosts[i].product_patch);
+        if (hosts[i].fresh) {
+            const std::string core = svms::api::RemoteHostCore(hosts[i].pid);
+            if (!core.empty()) host["core"] = core;
+        }
         list.push_back(std::move(host));
     }
     return svms::api::CopyText(list.dump(), outJson, inoutBytes);
@@ -730,6 +817,8 @@ SVMS_Result SVMS_CALL SVMS_Get(SVMS_Session handle, const char* key, char* outJs
     SVMS_Result result = SVMS_RESULT_UNSUPPORTED;
     if (session->kind == SVMS_OPEN_OFFLINE)
         result = svms::api::GetSessionSetting(*session, key, text);
+    if (session->kind == SVMS_OPEN_REMOTE)
+        result = svms::api::RemoteCall(*session, svms::api::RemoteOp::Get, key, "", text);
 #if !defined(SVMS_XP_COMPAT)
     if (session->kind == SVMS_OPEN_SHARED)
         result = static_cast<SVMS_Result>(svms::EngineGetSetting(key, text));
@@ -744,6 +833,10 @@ SVMS_Result SVMS_CALL SVMS_Set(SVMS_Session handle, const char* key, const char*
     if (!key || !valueJson) return SVMS_RESULT_INVALID_ARGUMENT;
     if (session->kind == SVMS_OPEN_OFFLINE)
         return svms::api::SetSessionSetting(*session, key, valueJson);
+    if (session->kind == SVMS_OPEN_REMOTE) {
+        std::string unused;
+        return svms::api::RemoteCall(*session, svms::api::RemoteOp::Set, key, valueJson, unused);
+    }
 #if !defined(SVMS_XP_COMPAT)
     if (session->kind == SVMS_OPEN_SHARED)
         return static_cast<SVMS_Result>(svms::EngineSetSetting(key, valueJson));
@@ -754,6 +847,10 @@ SVMS_Result SVMS_CALL SVMS_Set(SVMS_Session handle, const char* key, const char*
 SVMS_Result SVMS_CALL SVMS_Save(SVMS_Session handle) {
     const auto session = FindApiSession(handle);
     if (!session) return SVMS_RESULT_NOT_INITIALIZED;
+    if (session->kind == SVMS_OPEN_REMOTE) {
+        std::string unused;
+        return svms::api::RemoteCall(*session, svms::api::RemoteOp::Save, "", "", unused);
+    }
 #if !defined(SVMS_XP_COMPAT)
     if (session->kind == SVMS_OPEN_SHARED)
         return static_cast<SVMS_Result>(svms::EngineSaveSettings());
@@ -766,23 +863,18 @@ SVMS_Result SVMS_CALL SVMS_GetMetrics(SVMS_Session handle, const char* filter,
     const auto session = FindApiSession(handle);
     if (!session) return SVMS_RESULT_NOT_INITIALIZED;
     if (!inoutBytes) return SVMS_RESULT_INVALID_ARGUMENT;
-    SVMS_TelemetryV3 t;
-    bool offline = false;
-    std::string core;
-    const SVMS_Result r = svms::api::ReadTelemetry(*session, t, offline, core);
+    if (session->kind == SVMS_OPEN_REMOTE) {
+        std::string text;
+        const SVMS_Result r = svms::api::RemoteCall(*session, svms::api::RemoteOp::Metrics,
+                                                    filter ? filter : "", "", text);
+        // A host older than the document section still has its telemetry.
+        if (r != SVMS_RESULT_UNSUPPORTED)
+            return r == SVMS_RESULT_OK ? svms::api::CopyText(text, outJson, inoutBytes) : r;
+    }
+    nlohmann::json out;
+    const SVMS_Result r = svms::api::CollectMetrics(*session, filter, out);
     if (r != SVMS_RESULT_OK) return r;
-    nlohmann::json metrics = nlohmann::json::object();
-    size_t count = 0;
-    const svms::MetricRow* rows = svms::AllMetrics(&count);
-    for (size_t i = 0; i < count; ++i)
-        if (svms::api::MetricAvailable(rows[i], offline, core) &&
-            svms::api::MetricWanted(filter, rows[i].id))
-            metrics[rows[i].id] = rows[i].read(t);
-    t.soundfont_name[sizeof(t.soundfont_name) - 1] = '\0';
-    const nlohmann::json out{{"core", core}, {"soundfont", std::string(t.soundfont_name)},
-                             {"metrics", std::move(metrics)}};
-    return svms::api::CopyText(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
-                               outJson, inoutBytes);
+    return svms::api::CopyText(svms::api::Dump(out), outJson, inoutBytes);
 }
 
 SVMS_Result SVMS_CALL SVMS_GetMetric(SVMS_Session handle, const char* id, double* outValue) {
@@ -790,6 +882,21 @@ SVMS_Result SVMS_CALL SVMS_GetMetric(SVMS_Session handle, const char* id, double
     if (!session) return SVMS_RESULT_NOT_INITIALIZED;
     if (!id || !outValue) return SVMS_RESULT_INVALID_ARGUMENT;
     const svms::MetricRow* row = svms::FindMetricRow(id);
+    if (session->kind == SVMS_OPEN_REMOTE) {
+        // The host knows ids this client may not.
+        std::string text;
+        const SVMS_Result r = svms::api::RemoteCall(*session, svms::api::RemoteOp::Metrics,
+                                                    id, "", text);
+        if (r != SVMS_RESULT_UNSUPPORTED) {
+            if (r != SVMS_RESULT_OK) return r;
+            const nlohmann::json out = nlohmann::json::parse(text, nullptr, false);
+            if (out.is_discarded() || !out["metrics"].is_object() ||
+                !out["metrics"].contains(id) || !out["metrics"][id].is_number())
+                return SVMS_RESULT_UNSUPPORTED;
+            *outValue = out["metrics"][id].get<double>();
+            return SVMS_RESULT_OK;
+        }
+    }
     if (!row) return SVMS_RESULT_UNSUPPORTED;
     SVMS_TelemetryV3 t;
     bool offline = false;
@@ -806,6 +913,14 @@ SVMS_Result SVMS_CALL SVMS_Run(SVMS_Session handle, const char* name, const char
     const auto session = FindApiSession(handle);
     if (!session) return SVMS_RESULT_NOT_INITIALIZED;
     if (!name || !inoutBytes) return SVMS_RESULT_INVALID_ARGUMENT;
+    if (session->kind == SVMS_OPEN_REMOTE) {
+        std::string text;
+        const SVMS_Result r = svms::api::RemoteCall(*session, svms::api::RemoteOp::Run, name,
+                                                    argsJson ? argsJson : "", text);
+        if (r != SVMS_RESULT_OK && r != SVMS_RESULT_RESTART_REQUIRED) return r;
+        const SVMS_Result copied = svms::api::CopyText(text, outJson, inoutBytes);
+        return copied == SVMS_RESULT_OK ? r : copied;
+    }
     const nlohmann::json args = argsJson && *argsJson
         ? nlohmann::json::parse(argsJson, nullptr, false) : nlohmann::json::object();
     if (args.is_discarded()) return SVMS_RESULT_INVALID_ARGUMENT;
@@ -821,7 +936,15 @@ SVMS_Result SVMS_CALL SVMS_Run(SVMS_Session handle, const char* name, const char
 SVMS_Result SVMS_CALL SVMS_GetSchema(SVMS_Session handle, const char* maxVersion,
                                      char* outJson, uint32_t* inoutBytes) {
     if (!inoutBytes) return SVMS_RESULT_INVALID_ARGUMENT;
-    if (handle != 0 && !FindApiSession(handle)) return SVMS_RESULT_NOT_INITIALIZED;
+    const auto session = handle != 0 ? FindApiSession(handle) : nullptr;
+    if (handle != 0 && !session) return SVMS_RESULT_NOT_INITIALIZED;
+    if (session && session->kind == SVMS_OPEN_REMOTE) {
+        // The host's own table: it may know settings this client does not.
+        std::string text;
+        const SVMS_Result r = svms::api::RemoteCall(*session, svms::api::RemoteOp::Schema,
+                                                    maxVersion ? maxVersion : "", "", text);
+        return r == SVMS_RESULT_OK ? svms::api::CopyText(text, outJson, inoutBytes) : r;
+    }
     return svms::api::CopyText(svms::SchemaJson(maxVersion), outJson, inoutBytes);
 }
 

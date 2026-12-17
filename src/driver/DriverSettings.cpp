@@ -94,8 +94,17 @@ uint32_t EngineRestart(bool hard, std::vector<std::string>& applied,
     if (!hard && pending.empty()) return SVMS_RESULT_OK;
 
     if (!CloseEngineGate()) return SVMS_RESULT_BUSY;
+    // A front end closing the engine holds this lock while it waits for the
+    // RuntimeLink thread, which may be the one asking for this restart.
+    bool locked = false;
+    for (DWORD start = GetTickCount(); !(locked = TryEnterCriticalSection(&g_frontendLock) != FALSE) &&
+                                       GetTickCount() - start < 2000u;)
+        Sleep(1);
+    if (!locked) {
+        OpenEngineGate();
+        return SVMS_RESULT_BUSY;
+    }
     uint32_t result = SVMS_RESULT_OK;
-    EnterCriticalSection(&g_frontendLock);
     Driver* driver = g_driver;
     if (!driver || !driver->initialized) {
         result = SVMS_RESULT_NOT_INITIALIZED;
@@ -106,6 +115,7 @@ uint32_t EngineRestart(bool hard, std::vector<std::string>& applied,
             result = SVMS_RESULT_INVALID_ARGUMENT;
         } else {
             LOG("Engine restart (%s): %zu key(s)", hard ? "hard" : "soft", pending.size());
+            driver->KeepRuntimeLink(true);
             driver->Shutdown();
             if (!StartEngine(*driver, next)) {
                 // Back to what ran before; the pending keys stay pending.
@@ -114,6 +124,7 @@ uint32_t EngineRestart(bool hard, std::vector<std::string>& applied,
                 StartEngine(*driver, before);
                 result = SVMS_RESULT_INTERNAL_ERROR;
             }
+            driver->KeepRuntimeLink(false);
         }
     }
     if (result == SVMS_RESULT_OK) {

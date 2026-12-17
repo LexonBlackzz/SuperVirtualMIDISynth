@@ -21,6 +21,10 @@ uint32_t EngineSaveSettings();
 // streams and open WinMM handles stay; sounding notes stop.
 uint32_t EngineRestart(bool hard, std::vector<std::string>& applied,
                        std::vector<std::string>& needHard);
+// The session the API front end uses inside the host process to serve
+// clients in other processes. It owns nothing: the engine lives as long as
+// the host's own front ends keep it.
+inline constexpr uint64_t kEngineHostSession = 0xFFFFFFFF00000000ull;
 // "v3" or "v4": the core the process engine runs; "" when it is not running.
 std::string EngineRunningCore();
 // The engine shut down: the next call reads its settings afresh.

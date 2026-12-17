@@ -36,6 +36,8 @@
 #include <functional>
 #include <atomic>
 #include <thread>
+#include <string>
+#include "driver/EngineGate.h"
 
 #include "driver/RuntimeLinkProtocol.h"
 #include "synth/LiveControl.h"
@@ -131,13 +133,63 @@ private:
                 v3CmdEvent_, kRuntimeLinkPublishIntervalMs);
             if (!controlThreadRunning_.load(std::memory_order_acquire)) break;
             if (wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT) {
-                for (int i = 0; i < 4; ++i)
-                    if (!ProcessPendingCommandV3()) break;
-                PublishTelemetry();
+                // Outside the engine gate: a document request may restart
+                // the engine from this thread, and its calls gate themselves.
+                ProcessPendingDocument();
+                ServeEngine();
             } else {
                 Sleep(5);
             }
         }
+    }
+
+    // Commands and telemetry read the engine: skipped while it restarts.
+    void ServeEngine() {
+        SVMS_ENGINE_ENTER_OR_RETURN();
+        for (int i = 0; i < 4; ++i)
+            if (!ProcessPendingCommandV3()) break;
+        PublishTelemetry();
+    }
+
+    RuntimeLinkDocumentV1* Document() const {
+        return v3View_ ? reinterpret_cast<RuntimeLinkDocumentV1*>(
+            reinterpret_cast<uint8_t*>(v3View_) + RuntimeLinkDocumentOffsetV3()) : nullptr;
+    }
+
+    // The client holds the command mutex for its whole round trip, so the
+    // request cannot change under us once its markers are new.
+    void ProcessPendingDocument() {
+        volatile RuntimeLinkDocumentV1* d = Document();
+        if (!d) return;
+        const uint32_t req = d->requestId;
+        const uint32_t tok = d->requestToken;
+        if (req == 0u || (req == d->processedId && tok == d->processedToken)) return;
+        RLV2_MemBarrier();
+        char* data = reinterpret_cast<char*>(Document()) + sizeof(RuntimeLinkDocumentV1);
+        const uint32_t op = d->op;
+        char name[sizeof(RuntimeLinkDocumentV1::name)];
+        std::memcpy(name, const_cast<const char*>(d->name), sizeof(name));
+        name[sizeof(name) - 1] = '\0';
+        const uint32_t bytes = (std::min)(static_cast<uint32_t>(d->requestBytes), kRLDocumentDataBytes);
+        const std::string request(data, bytes);
+        std::string response;
+        const RuntimeDocumentHandler handler = g_runtimeDocumentHandler.load();
+        uint32_t result = handler ? handler(op, name, request, response)
+                                  : kRLDocumentUnsupported;
+        if (response.size() > kRLDocumentDataBytes) {
+            response.clear();
+            result = kRLDocumentNoRoom;
+        }
+        std::memcpy(data, response.data(), response.size());
+        d->responseBytes = static_cast<uint32_t>(response.size());
+        d->result = result;
+        RLV2_MemBarrier();
+        d->processedToken = tok;
+        d->processedId = req;
+        RLV2_MemBarrier();
+        LARGE_INTEGER qpc;
+        QueryPerformanceCounter(&qpc);
+        v3View_->header.heartbeatQpc = static_cast<uint64_t>(qpc.QuadPart);
     }
 
     // Returns true when a new command was captured.  The payload copy
@@ -273,7 +325,7 @@ private:
         RLV3_MutexName(pid_, mutexName, 128);
         RLV3_CmdEventName(pid_, evtName, 128);
 
-        const uint32_t mapSize = RuntimeLinkMappingSizeWithScopeV3();
+        const uint32_t mapSize = RuntimeLinkMappingSizeWithDocumentV3();
         v3Map_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
                                     PAGE_READWRITE, 0, mapSize, memName);
         if (!v3Map_) {
@@ -328,6 +380,8 @@ private:
         h.capabilityFlags = build::kDriverCapabilities;
         h.reserved[0] = RuntimeLinkScopeOffsetV3();
         h.reserved[1] = sizeof(RuntimeLinkScopeV1);
+        h.reserved[2] = RuntimeLinkDocumentOffsetV3();
+        h.reserved[3] = kRLDocumentBytes;
         h.headerCrc = RLV3_HeaderCrc(h);
         h.sessionId = sessionId_;
         h.telemetrySequence = 2u;
@@ -590,6 +644,7 @@ public:
         if (hMap_) { CloseHandle(hMap_); hMap_ = nullptr; }
         if (hMutex_) { CloseHandle(hMutex_); hMutex_ = nullptr; }
         if (hCmdEvent_) { CloseHandle(hCmdEvent_); hCmdEvent_ = nullptr; }
+        if (hProcess_) { CloseHandle(hProcess_); hProcess_ = nullptr; }
         pid_ = 0u;
         qpcFreq_ = 0u;
         hasTelemetry_ = false;
@@ -731,6 +786,70 @@ public:
             kRuntimeLinkResultTextCapacity, "no ACK within timeout",
             _TRUNCATE);
         return RLResult::Busy;
+    }
+
+    enum class DocumentStatus { Done, NoSection, TooLarge, Busy, HostGone };
+
+    // One document round trip (see RuntimeLinkDocumentV1). The command mutex
+    // is held until the response is copied out, so clients never see each
+    // other's answers.
+    DocumentStatus SendDocument(uint32_t op, const std::string& name,
+                                const std::string& request, std::string& response,
+                                uint32_t& result, uint32_t timeoutMs) {
+        if (!header_ || !hMutex_) return DocumentStatus::HostGone;
+        volatile RuntimeDiscoveryHeaderV3* h = header_;
+        const uint32_t offset = h->reserved[2];
+        const uint32_t size = h->reserved[3];
+        if (offset < peer_.headerSize || size <= sizeof(RuntimeLinkDocumentV1) ||
+            offset + size > peer_.totalSize || (offset & 63u) != 0u)
+            return DocumentStatus::NoSection;
+        const uint32_t capacity = size - static_cast<uint32_t>(sizeof(RuntimeLinkDocumentV1));
+        if (name.size() >= sizeof(RuntimeLinkDocumentV1::name) || request.size() > capacity)
+            return DocumentStatus::TooLarge;
+        if (HostProcessGone()) return DocumentStatus::HostGone;
+        const DWORD locked = WaitForSingleObject(
+            hMutex_, (std::min)(timeoutMs, static_cast<uint32_t>(kRuntimeLinkMutexTimeoutMs)));
+        if (locked != WAIT_OBJECT_0 && locked != WAIT_ABANDONED)
+            return HostProcessGone() ? DocumentStatus::HostGone : DocumentStatus::Busy;
+        volatile RuntimeLinkDocumentV1* d =
+            reinterpret_cast<RuntimeLinkDocumentV1*>(mapping_ + offset);
+        char* data = reinterpret_cast<char*>(mapping_ + offset) + sizeof(RuntimeLinkDocumentV1);
+        const uint32_t requestId = requestCounter_++;
+        d->op = op;
+        std::memset(const_cast<char*>(d->name), 0, sizeof(RuntimeLinkDocumentV1::name));
+        std::memcpy(const_cast<char*>(d->name), name.data(), name.size());
+        std::memcpy(data, request.data(), request.size());
+        d->requestBytes = static_cast<uint32_t>(request.size());
+        RLV2_MemBarrier();
+        d->requestToken = token_;
+        RLV2_MemBarrier();
+        d->requestId = requestId;
+        RLV2_MemBarrier();
+        if (hCmdEvent_) SetEvent(hCmdEvent_);
+        DocumentStatus status = DocumentStatus::Busy;
+        for (const uint32_t start = GetTickCount();;) {
+            if (d->processedId == requestId && d->processedToken == token_) {
+                RLV2_MemBarrier();
+                result = d->result;
+                const uint32_t bytes = (std::min)(static_cast<uint32_t>(d->responseBytes), capacity);
+                response.assign(data, bytes);
+                status = DocumentStatus::Done;
+                break;
+            }
+            if (HostProcessGone()) { status = DocumentStatus::HostGone; break; }
+            if (static_cast<int32_t>(GetTickCount() - start) >= static_cast<int32_t>(timeoutMs))
+                break;
+            Sleep(1);
+        }
+        ReleaseMutex(hMutex_);
+        return status;
+    }
+
+    // True once the publishing process has exited.
+    bool HostProcessGone() {
+        if (!hProcess_ && pid_ != 0u)
+            hProcess_ = OpenProcess(SYNCHRONIZE, FALSE, pid_);
+        return hProcess_ && WaitForSingleObject(hProcess_, 0) == WAIT_OBJECT_0;
     }
 
     RLResult SendPing(uint32_t timeoutMs,
@@ -895,6 +1014,7 @@ private:
     HANDLE hMutex_ = nullptr;
     HANDLE hCmdEvent_ = nullptr;
     uint8_t* mapping_ = nullptr;
+    HANDLE hProcess_ = nullptr;
     RuntimeDiscoveryHeaderV3* header_ = nullptr;
     RuntimeLinkTelemetryV2* telemetry_ = nullptr;
     RuntimeLinkCommandV2* command_ = nullptr;
@@ -974,6 +1094,14 @@ public:
         if (resultText) strncpy_s(resultText,
             kRuntimeLinkResultTextCapacity, "not connected", _TRUNCATE);
         return RLResult::InternalError;
+    }
+
+    using DocumentStatus = RuntimeLinkClientV3::DocumentStatus;
+    DocumentStatus SendDocument(uint32_t op, const std::string& name,
+                                const std::string& request, std::string& response,
+                                uint32_t& result, uint32_t timeoutMs) {
+        if (!IsOpen()) return DocumentStatus::HostGone;
+        return v3_.SendDocument(op, name, request, response, result, timeoutMs);
     }
 
     static uint32_t EnumerateHosts(HostInfo* out, uint32_t maxCount) {

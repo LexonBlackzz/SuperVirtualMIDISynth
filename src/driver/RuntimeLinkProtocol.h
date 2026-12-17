@@ -61,6 +61,7 @@
 #include <type_traits>
 #include <cmath>
 #include <atomic>
+#include <string>
 
 #include "BuildInfo.h"
 
@@ -621,6 +622,57 @@ inline constexpr uint32_t RuntimeLinkScopeOffsetV3() {
 inline constexpr uint32_t RuntimeLinkMappingSizeWithScopeV3() {
     return RuntimeLinkScopeOffsetV3() + sizeof(RuntimeLinkScopeV1);
 }
+
+// ─── Settings document (appended section) ───────────────────────────────────
+//
+// Settings, metrics, actions and the schema as JSON text, for clients in
+// another process. It follows the scope section; the discovery header
+// advertises it in reserved[2] (offset) and reserved[3] (size), zero on an
+// older host. A client holds the host's command mutex for the whole round
+// trip: it writes op, name and request, then requestToken and requestId; the
+// host answers with result, the response and processedId/processedToken.
+
+inline constexpr uint32_t kRLDocumentBytes = 512u * 1024u;
+// SVMS_RESULT_UNSUPPORTED / SVMS_RESULT_NO_RESOURCES, for hosts without a handler.
+inline constexpr uint32_t kRLDocumentUnsupported = 3u;
+inline constexpr uint32_t kRLDocumentNoRoom = 5u;
+
+enum class RLDocumentOp : uint32_t {
+    Get = 1, Set = 2, Save = 3, Run = 4, Schema = 5, Metrics = 6,
+};
+
+struct alignas(64) RuntimeLinkDocumentV1 {
+    uint32_t requestId = 0;
+    uint32_t requestToken = 0;
+    uint32_t processedId = 0;
+    uint32_t processedToken = 0;
+    uint32_t op = 0;             // RLDocumentOp
+    uint32_t result = 0;         // SVMS_RESULT_*
+    uint32_t requestBytes = 0;   // of data, request text
+    uint32_t responseBytes = 0;  // of data, response text
+    char name[256] = {};         // key, action, metric filter or schema version
+    // data[] follows: the request in, the response out.
+};
+
+static_assert(sizeof(RuntimeLinkDocumentV1) == 320u,
+              "RuntimeLinkDocumentV1 layout must remain deterministic");
+
+inline constexpr uint32_t kRLDocumentDataBytes =
+    kRLDocumentBytes - static_cast<uint32_t>(sizeof(RuntimeLinkDocumentV1));
+
+inline constexpr uint32_t RuntimeLinkDocumentOffsetV3() {
+    return (RuntimeLinkMappingSizeWithScopeV3() + 63u) & ~63u;
+}
+inline constexpr uint32_t RuntimeLinkMappingSizeWithDocumentV3() {
+    return RuntimeLinkDocumentOffsetV3() + kRLDocumentBytes;
+}
+
+// Serves one document request in the host process (registered by the API
+// front end; nullptr = the host answers UNSUPPORTED). Returns SVMS_RESULT_*.
+using RuntimeDocumentHandler = uint32_t (*)(uint32_t op, const std::string& name,
+                                            const std::string& request,
+                                            std::string& response);
+inline std::atomic<RuntimeDocumentHandler> g_runtimeDocumentHandler{nullptr};
 
 // Audio thread -> control thread hand-off: Push() only averages and stores
 // into a ring; Snapshot() copies the newest window out on the control thread.

@@ -1517,7 +1517,7 @@ if(SVMS_BUILD_TESTS)
     add_dependencies(svms_api_tests svmsapi)
     target_include_directories(svms_api_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
-    foreach(mode basic schema settings offline metrics actions restart)
+    foreach(mode basic schema settings offline metrics actions restart remote)
         add_test(NAME svms_api_${mode}
                  COMMAND svms_api_tests "$<TARGET_FILE:svmsapi>" ${mode})
         set_tests_properties(svms_api_${mode} PROPERTIES TIMEOUT 120)
@@ -1927,9 +1927,10 @@ if(SVMS_BUILD_TESTS)
         add_test(NAME svms_v3_runtime_link_smoke
                  COMMAND svms_v3_runtime_link_smoke "$<TARGET_FILE:svmsynth>")
         set_tests_properties(svms_v3_runtime_link_smoke PROPERTIES
-            SKIP_RETURN_CODE 77)
+            SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
         # The two-process flow against the shipping winmm.dll as the host (the
+        # It expects to be the only SVMS host: other engine tests publish one too.
         # old TwoProcessSmoke + probe): same test as svms_v3_remote_client, with
         # the host engine taken from winmm.dll instead of SVMSAPI.dll.
         add_test(NAME svms_v3_two_process_smoke

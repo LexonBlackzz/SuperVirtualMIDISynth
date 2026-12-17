@@ -607,6 +607,9 @@ public:
     const EngineConfig& RunningConfig() const { return engineConfig_; }
     // The next Initialize starts from this configuration instead of the file.
     void SetRestartConfig(const EngineConfig& cfg) { restartConfig_.reset(new EngineConfig(cfg)); }
+    // While set, Shutdown and Initialize leave RuntimeLink running: a restart
+    // may come from its own control thread, and remote clients stay attached.
+    void KeepRuntimeLink(bool keep) { keepRuntimeLink_ = keep; }
     // Fills SVMS_TelemetryV2 from the live engine census (SVMS_CAP_TELEMETRY_V2).
     void CopyTelemetryCensus(SVMS_TelemetryV2* out) const;
     // Per-callback trace (SVMS_CAP_CALLBACK_TRACE). The ring is allocated on
@@ -1220,6 +1223,7 @@ private:
     uint32_t nextPlayIndex_;
     EngineConfig engineConfig_;
     std::unique_ptr<EngineConfig> restartConfig_;
+    bool keepRuntimeLink_ = false;
 
     #if !defined(SVMS_XP_COMPAT)
     svms::RLResult HandleRuntimeLinkCommand(const svms::RuntimeLinkCommandV2& cmd,

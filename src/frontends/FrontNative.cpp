@@ -2,6 +2,7 @@
 
 #include "driver/DriverInternal.h"
 #include "driver/LiveParamsConvert.h"
+#include "driver/DriverSettings.h"
 #include "frontends/NativeOffline.h"
 
 
@@ -17,6 +18,7 @@ static std::atomic<uint32_t> g_nativeSessionGeneration{1u};
 static svms::NativeOfflineSessions g_nativeOfflineSessions;
 
 static bool NativeSessionIsValid(SVMS_Session session) {
+    if (session == svms::kEngineHostSession) return g_driver != nullptr;
     const uint32_t encodedIndex = static_cast<uint32_t>(session);
     if (encodedIndex == 0u || encodedIndex > kNativeSessionCapacity)
         return false;

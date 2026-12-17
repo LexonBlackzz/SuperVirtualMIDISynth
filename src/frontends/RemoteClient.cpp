@@ -43,9 +43,7 @@ SVMS_PUBLIC SVMS_Result SVMS_CALL SVMS_Remote_IsAlive(SVMS_Session, uint32_t,
 #include "configurator/SocketRuntimeLink.h"
 #define SVMS_REMOTE_SCHEMA 1
 #endif
-#ifdef SVMS_REMOTE_SCHEMA
 #include <nlohmann/json.hpp>
-#endif
 #include "driver/LiveParamsConvert.h"
 
 #include <algorithm>
@@ -436,5 +434,56 @@ SVMS_PUBLIC SVMS_Result SVMS_CALL SVMS_Remote_IsAlive(
 }
 
 } // extern "C"
+
+namespace svms::api {
+
+// One settings-document round trip with an attached host (see
+// RuntimeLinkDocumentV1). The SVMS result of the call itself: UNSUPPORTED
+// when the host predates the document section, NOT_INITIALIZED once it is
+// gone; `result` is the host's answer when this returns OK. `timeoutMs` 0 =
+// the session's timeout.
+SVMS_Result RemoteDocument(SVMS_Session session, uint32_t op, const std::string& name,
+                           const std::string& request, std::string& response,
+                           uint32_t& result, uint32_t timeoutMs) {
+    const std::shared_ptr<Remote> remote = FindRemote(session);
+    if (!remote) return SVMS_RESULT_NOT_INITIALIZED;
+#ifdef SVMS_REMOTE_SCHEMA
+    (void)op; (void)name; (void)request; (void)response; (void)result; (void)timeoutMs;
+    return SVMS_RESULT_UNSUPPORTED;
+#else
+    std::lock_guard<std::mutex> lock(remote->mutex);
+    using Status = svms::RuntimeLinkClient::DocumentStatus;
+    switch (remote->client.SendDocument(op, name, request, response, result,
+                                        timeoutMs ? timeoutMs : remote->timeoutMs.load())) {
+    case Status::Done: return SVMS_RESULT_OK;
+    case Status::NoSection: return SVMS_RESULT_UNSUPPORTED;
+    case Status::TooLarge: return SVMS_RESULT_INVALID_ARGUMENT;
+    case Status::HostGone: return SVMS_RESULT_NOT_INITIALIZED;
+    default: return SVMS_RESULT_BUSY;
+    }
+#endif
+}
+
+// The core a host runs ("" when it cannot say), asked without an open session.
+std::string RemoteHostCore(uint32_t pid) {
+#ifdef SVMS_REMOTE_SCHEMA
+    (void)pid;
+    return std::string();
+#else
+    svms::RuntimeLinkClient client;
+    if (!client.Open(pid)) return std::string();
+    std::string response;
+    uint32_t result = 0;
+    if (client.SendDocument(static_cast<uint32_t>(svms::RLDocumentOp::Metrics), "-", "",
+                            response, result, 500u) != svms::RuntimeLinkClient::DocumentStatus::Done ||
+        result != SVMS_RESULT_OK)
+        return std::string();
+    const nlohmann::json out = nlohmann::json::parse(response, nullptr, false);
+    return out.is_object() && out.contains("core") && out["core"].is_string()
+        ? out["core"].get<std::string>() : std::string();
+#endif
+}
+
+} // namespace svms::api
 
 #endif // SVMS_XP_COMPAT

@@ -866,7 +866,9 @@ bool Driver::Initialize() {
     // Start RuntimeLink V2 IPC so the V3 Configurator can connect.
     // Optional: failure must never break midiOutOpen/KDMAPI/audio.
 #if !defined(SVMS_XP_COMPAT)
-    if (g_rlDriver.Initialize()) {
+    if (keepRuntimeLink_ && g_rlDriver.IsInitialized()) {
+        // Restarting: the link and its control thread carry on.
+    } else if (g_rlDriver.Initialize()) {
         g_rlDriver.StartControlThread(
             [this]() { return BuildRuntimeLinkTelemetry(); },
             [this](const svms::RuntimeLinkCommandV2& cmd, char* resultText) {
@@ -920,7 +922,7 @@ void Driver::Shutdown() {
 #endif
     ShutdownExternalBackend();
 #if !defined(SVMS_XP_COMPAT)
-    if (!shardMaster_) g_rlDriver.Shutdown();
+    if (!shardMaster_ && !keepRuntimeLink_) g_rlDriver.Shutdown();
     liveRecorder_.Stop();
     soundFontLoaderStop_.store(true, std::memory_order_release);
     if (soundFontLoadEvent_) SetEvent(soundFontLoadEvent_);

@@ -404,13 +404,19 @@ bool LegacyTelemetry(HMODULE dll, SVMS_TelemetryV3& out) {
     return ok;
 }
 
+// Values move between the sizing call and the read: retry with what it needs.
 nlohmann::json Metrics(SVMS_Session s, const char* filter) {
     uint32_t bytes = 0;
     if (SVMS_GetMetrics(s, filter, nullptr, &bytes) != SVMS_RESULT_BUFFER_TOO_SMALL)
         return nullptr;
-    std::string text(bytes, '\0');
-    if (SVMS_GetMetrics(s, filter, &text[0], &bytes) != SVMS_RESULT_OK) return nullptr;
-    return nlohmann::json::parse(text.c_str(), nullptr, false);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        std::string text(bytes + 64u, '\0');
+        bytes = static_cast<uint32_t>(text.size());
+        const SVMS_Result r = SVMS_GetMetrics(s, filter, &text[0], &bytes);
+        if (r == SVMS_RESULT_OK) return nlohmann::json::parse(text.c_str(), nullptr, false);
+        if (r != SVMS_RESULT_BUFFER_TOO_SMALL) return nullptr;
+    }
+    return nullptr;
 }
 
 void MetricsOnSharedEngine(HMODULE dll) {
@@ -656,6 +662,133 @@ void RestartOfflineSession() {
     CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
 }
 
+// ---- remote sessions ---------------------------------------------------------
+
+// The child half: an engine kept open until the parent ends this process.
+void HostForParent() {
+    SVMS_Session s = 0;
+    if (SVMS_Open(SVMS_OPEN_SHARED, nullptr, &s) != SVMS_RESULT_OK) return;
+    Sleep(60000);
+    SVMS_Close(s);
+}
+
+struct Host {
+    PROCESS_INFORMATION process{};
+    bool ok = false;
+};
+
+Host StartHost(const char* dllPath) {
+    Host host;
+    char self[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, self, MAX_PATH);
+    std::string commandLine = std::string("\"") + self + "\" \"" + dllPath + "\" host";
+    STARTUPINFOA startup{};
+    startup.cb = sizeof(startup);
+    if (!CreateProcessA(nullptr, commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &startup, &host.process))
+        return host;
+    // Up once its engine is listed.
+    for (DWORD start = GetTickCount(); GetTickCount() - start < 15000u; Sleep(50)) {
+        std::vector<char> text(1 << 16);
+        uint32_t bytes = static_cast<uint32_t>(text.size());
+        if (SVMS_ListHosts(text.data(), &bytes) != SVMS_RESULT_OK) continue;
+        const nlohmann::json hosts = nlohmann::json::parse(text.data(), nullptr, false);
+        for (const auto& h : hosts)
+            if (h.value("pid", 0u) == host.process.dwProcessId && h.contains("core")) {
+                host.ok = true;
+                return host;
+            }
+    }
+    return host;
+}
+
+void StopHost(Host& host) {
+    if (!host.process.hProcess) return;
+    TerminateProcess(host.process.hProcess, 0);
+    WaitForSingleObject(host.process.hProcess, 5000);
+    CloseHandle(host.process.hThread);
+    CloseHandle(host.process.hProcess);
+    host.process = PROCESS_INFORMATION{};
+}
+
+SVMS_Session OpenRemote(const Host& host) {
+    const std::string options = "{\"pid\": " + std::to_string(host.process.dwProcessId) + "}";
+    SVMS_Session s = 0;
+    CHECK(SVMS_Open(SVMS_OPEN_REMOTE, options.c_str(), &s) == SVMS_RESULT_OK);
+    return s;
+}
+
+void RemoteSetGetSchemaMetrics(const char* dllPath) {
+    Host host = StartHost(dllPath);
+    CHECK(host.ok);
+    if (!host.ok) { StopHost(host); return; }
+    const SVMS_Session s = OpenRemote(host);
+    if (!s) { StopHost(host); return; }
+
+    std::vector<char> text(1 << 20);
+    uint32_t bytes = static_cast<uint32_t>(text.size());
+    CHECK(SVMS_GetSchema(s, nullptr, text.data(), &bytes) == SVMS_RESULT_OK);
+    const nlohmann::json schema = nlohmann::json::parse(text.data(), nullptr, false);
+    CHECK(schema.is_object() && schema["settings"].is_array() && !schema["settings"].empty());
+
+    CHECK(SVMS_Set(s, "synth.master_volume", "0.25") == SVMS_RESULT_OK);
+    CHECK(GetText(s, "synth.master_volume") == "0.25");
+    CHECK(SVMS_Set(s, "synth.render_threads", "3") == SVMS_RESULT_RESTART_REQUIRED);
+    CHECK(SVMS_Set(s, "reverb.mix", "2.0") == SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(SVMS_Set(s, "no.such_key", "1") == SVMS_RESULT_UNSUPPORTED);
+
+    const nlohmann::json metrics = Metrics(s, "cpu.");
+    CHECK(metrics.is_object() && metrics["core"] == "v3" && metrics["metrics"].is_object());
+    double active = -1.0;
+    CHECK(SVMS_GetMetric(s, "voices.active", &active) == SVMS_RESULT_OK && active >= 0.0);
+
+    SVMS_Result r = SVMS_RESULT_INTERNAL_ERROR;
+    const nlohmann::json audio = RunAction(s, "audio.query", nullptr, &r);
+    CHECK(r == SVMS_RESULT_OK && audio.is_object());
+    RunAction(s, "no.such_action", nullptr, &r);
+    CHECK(r == SVMS_RESULT_UNSUPPORTED);
+
+    // A restart asked from here runs on the host's link thread; the link
+    // stays attached through it.
+    CHECK(SVMS_Set(s, "synth.core", "\"v4\"") == SVMS_RESULT_RESTART_REQUIRED);
+    const nlohmann::json restarted = RunAction(s, "restart", nullptr, &r);
+    CHECK(r == SVMS_RESULT_OK && restarted.is_object() &&
+          Contains(restarted["applied"], "synth.core"));
+    CHECK(Metrics(s, "cpu.")["core"] == "v4");
+    CHECK(GetText(s, "synth.master_volume") == "0.25");
+
+    // RemoteEventsUnsupported
+    CHECK(SVMS_SendShort(s, 0x7F3C90u) == SVMS_RESULT_UNSUPPORTED);
+    CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+    StopHost(host);
+}
+
+void RemoteHostExitsWhilePolling(const char* dllPath) {
+    Host host = StartHost(dllPath);
+    CHECK(host.ok);
+    if (!host.ok) { StopHost(host); return; }
+    const SVMS_Session s = OpenRemote(host);
+    if (!s) { StopHost(host); return; }
+    std::thread killer([&] { Sleep(300); StopHost(host); });
+    bool sawGone = false;
+    for (DWORD start = GetTickCount(); GetTickCount() - start < 6000u && !sawGone;) {
+        std::vector<char> text(1 << 16);
+        uint32_t bytes = static_cast<uint32_t>(text.size());
+        const DWORD before = GetTickCount();
+        const SVMS_Result r = SVMS_GetMetrics(s, "voices.", text.data(), &bytes);
+        CHECK(GetTickCount() - before < 2000u);
+        CHECK(r == SVMS_RESULT_OK || r == SVMS_RESULT_NOT_INITIALIZED);
+        sawGone = r == SVMS_RESULT_NOT_INITIALIZED;
+        double value = 0.0;
+        const SVMS_Result one = SVMS_Set(s, "synth.master_volume", "0.5");
+        CHECK(one == SVMS_RESULT_OK || one == SVMS_RESULT_NOT_INITIALIZED);
+        (void)value;
+    }
+    killer.join();
+    CHECK(sawGone);
+    CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -689,6 +822,11 @@ int main(int argc, char** argv) {
     } else if (mode == "restart") {
         RestartOnSharedEngine(dll);
         RestartOfflineSession();
+    } else if (mode == "host") {
+        HostForParent();
+    } else if (mode == "remote") {
+        RemoteSetGetSchemaMetrics(argv[1]);
+        RemoteHostExitsWhilePolling(argv[1]);
     } else if (mode == "schema") {
         GetSchemaThroughDll();
     } else {
