@@ -287,7 +287,6 @@ const SettingRow kSettings[] = {
     {"diagnostics.debug_output", "Debug output", "Sends log lines to the debugger output.", "Diagnostics", "", B, NA, NA, "", BOTH, V0, nullptr},
 };
 
-// Filled in by a later part of the API: the action table.
 const MetricRow kMetrics[] = {
     {"voices.active", "Active voices", "voices", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.active_voices; }, true},
     {"voices.free", "Free voices", "voices", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.free_voices; }, true},
@@ -379,8 +378,21 @@ const MetricRow kMetrics[] = {
     {"gpu.rows", "GPU voices", "voices", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.gpu_rows; }, false},
     {"gpu.late_blocks", "Late GPU blocks", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.gpu_late_blocks; }, false},
 };
+// Actions: `args` is the shape of the arguments ({} = none), as JSON text.
 const ActionRow kActions[] = {
-    {"", "", "", "", V0},
+    {"reload_soundfont", "Reload SoundFont", "Loads the SoundFont again, or the file at path.", R"({"path":"string, optional"})", V0},
+    {"reset_voices", "Reset voices", "Stops every sounding voice at once.", "{}", V0},
+    {"recording.start", "Start recording", "Records the output to a WAV file.", R"({"path":"string"})", V0},
+    {"recording.stop", "Stop recording", "Stops the recording and finishes the WAV file.", "{}", V0},
+    {"recording.query", "Recording status", "State, sample rate, frames written, frames dropped and error code of the recording.", "{}", V0},
+    {"audio.query", "Audio output status", "The audio output's backend, device, buffer, rate and state.", "{}", V0},
+    {"audio.probe_asio", "Probe an ASIO driver", "Buffer sizes, sample rates and outputs of an ASIO driver.", R"({"driver":"string"})", V0},
+    {"channel_programs", "Channel programs", "The program each MIDI channel last chose (-1 = none yet).", "{}", V0},
+    {"soundfont.load_status", "SoundFont load status", "State of the latest SoundFont load and its error, if any.", "{}", V0},
+    {"cancel_submissions", "Cancel queued events", "Drops events this session sent that have not played yet.", "{}", V0},
+    {"callback_trace.enable", "Block trace on or off", "Records the timing of every audio block.", R"({"on":"bool"})", V0},
+    {"callback_trace.read", "Read the block trace", "Block timing records from index `from` on, and the index to read next.", R"({"from":"number"})", V0},
+    {"output_scope", "Output scope", "A short window of the final stereo output.", "{}", V0},
 };
 
 const char* TypeName(SettingType t) {
@@ -436,8 +448,7 @@ const MetricRow* AllMetrics(size_t* count) {
 }
 
 const ActionRow* AllActions(size_t* count) {
-    const size_t n = sizeof(kActions) / sizeof(kActions[0]);
-    if (count) *count = kActions[n - 1].name[0] ? n : n - 1;
+    if (count) *count = sizeof(kActions) / sizeof(kActions[0]);
     return kActions;
 }
 
@@ -566,7 +577,7 @@ std::string SchemaJson(const char* maxVersion) {
         if (!all && CompareVersions(a[i].since, maxVersion) > 0) continue;
         json item{{"name", a[i].name}, {"label", a[i].label},
                   {"description", a[i].description}, {"since", a[i].since}};
-        item["args"] = a[i].args[0] ? json::parse(a[i].args) : json::object();
+        item["args"] = json::parse(a[i].args);
         actions.push_back(std::move(item));
     }
     const std::string version = std::to_string(build::kProductMajor) + "." +

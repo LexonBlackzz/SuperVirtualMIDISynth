@@ -17,6 +17,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -230,6 +232,183 @@ bool MetricWanted(const char* filter, const std::string& id) {
         start = end + 1;
     }
     return false;
+}
+
+// "key=value" lines into an object; values that read as numbers become numbers.
+json KeyValues(const std::string& text) {
+    json out = json::object();
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string::npos) end = text.size();
+        const std::string line = text.substr(start, end - start);
+        const size_t eq = line.find('=');
+        if (eq != std::string::npos) {
+            const std::string value = line.substr(eq + 1);
+            const json number = json::parse(value, nullptr, false);
+            out[line.substr(0, eq)] = number.is_number() ? number : json(value);
+        }
+        start = end + 1;
+    }
+    return out;
+}
+
+json SplitList(const std::string& text, char separator, bool numbers) {
+    json out = json::array();
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find(separator, start);
+        if (end == std::string::npos) end = text.size();
+        const std::string item = text.substr(start, end - start);
+        if (numbers) out.push_back(std::strtoll(item.c_str(), nullptr, 10));
+        else out.push_back(item);
+        start = end + 1;
+    }
+    return out;
+}
+
+// Runs one of the engine's commands with an optional text payload.
+SVMS_Result Command(ApiSession& session, uint32_t code, uint32_t param,
+                    const std::string& payload, std::string& result) {
+    if (!session.table.send_runtime_command) return SVMS_RESULT_UNSUPPORTED;
+    char text[512] = {};
+    if (payload.size() >= 348u) return SVMS_RESULT_INVALID_ARGUMENT;
+    std::memcpy(text, payload.c_str(), payload.size() + 1u);
+    const SVMS_Result r = session.table.send_runtime_command(
+        session.inner, code, param, text, sizeof(text));
+    result = text;
+    return r;
+}
+
+// Every action wraps an existing command or table call; the engine's result
+// text is turned into JSON here, once.
+SVMS_Result RunAction(ApiSession& session, const std::string& name, const json& args,
+                      json& out) {
+    if (!FindActionRow(name)) return SVMS_RESULT_UNSUPPORTED;
+    if (!args.is_object()) return SVMS_RESULT_INVALID_ARGUMENT;
+    if (session.kind == SVMS_OPEN_OFFLINE) return SVMS_RESULT_UNSUPPORTED;
+    out = json::object();
+    const auto text = [&](const char* key, bool required, std::string& value) {
+        const auto it = args.find(key);
+        if (it == args.end()) return !required;
+        if (!it->is_string()) return false;
+        value = it->get<std::string>();
+        return true;
+    };
+    std::string payload, result;
+    SVMS_Result r = SVMS_RESULT_OK;
+    if (name == "reload_soundfont") {
+        if (!text("path", false, payload)) return SVMS_RESULT_INVALID_ARGUMENT;
+        return Command(session, SVMS_COMMAND_RELOAD_SOUNDFONT, 0, payload, result);
+    }
+    if (name == "reset_voices")
+        return Command(session, SVMS_COMMAND_RESET_VOICES, 0, "", result);
+    if (name == "recording.start") {
+        if (!text("path", true, payload)) return SVMS_RESULT_INVALID_ARGUMENT;
+        return Command(session, SVMS_COMMAND_START_LIVE_RECORDING, 0, payload, result);
+    }
+    if (name == "recording.stop")
+        return Command(session, SVMS_COMMAND_STOP_LIVE_RECORDING, 0, "", result);
+    if (name == "recording.query") {
+        r = Command(session, SVMS_COMMAND_QUERY_LIVE_RECORDING, 0, "", result);
+        if (r != SVMS_RESULT_OK) return r;
+        unsigned state = 0, rate = 0, error = 0;
+        unsigned long long written = 0, dropped = 0;
+        std::sscanf(result.c_str(), "%u\t%u\t%llu\t%llu\t%u", &state, &rate, &written,
+                    &dropped, &error);
+        static const char* const kStates[] = {"stopped", "recording", "stopping", "error",
+                                              "starting"};
+        out = {{"state", state < 5u ? kStates[state] : "unknown"}, {"sample_rate", rate},
+               {"frames_written", written}, {"dropped_frames", dropped}, {"error", error}};
+        return SVMS_RESULT_OK;
+    }
+    if (name == "audio.query") {
+        r = Command(session, SVMS_COMMAND_QUERY_AUDIO_OUTPUT, 0, "", result);
+        if (r == SVMS_RESULT_OK) out = KeyValues(result);
+        return r;
+    }
+    if (name == "audio.probe_asio") {
+        if (!text("driver", true, payload)) return SVMS_RESULT_INVALID_ARGUMENT;
+        r = Command(session, SVMS_COMMAND_PROBE_ASIO_DRIVER, 0, payload, result);
+        if (r != SVMS_RESULT_OK) return r;
+        out = KeyValues(result);
+        for (const char* key : {"sizes", "rates"})
+            out[key] = SplitList(out.value(key, json("")).is_string()
+                                     ? out[key].get<std::string>() : out[key].dump(), ',', true);
+        out["names"] = SplitList(out.value("names", std::string()), '|', false);
+        return SVMS_RESULT_OK;
+    }
+    if (name == "channel_programs") {
+        r = Command(session, SVMS_COMMAND_QUERY_CHANNEL_PROGRAMS, 0, "", result);
+        if (r != SVMS_RESULT_OK) return r;
+        json programs = SplitList(result, ',', true);
+        for (auto& p : programs)
+            if (p == 255) p = -1;
+        out["programs"] = std::move(programs);
+        return SVMS_RESULT_OK;
+    }
+    if (name == "soundfont.load_status") {
+        r = Command(session, SVMS_COMMAND_QUERY_SOUNDFONT_LOAD, 0, "", result);
+        if (r != SVMS_RESULT_OK) return r;
+        unsigned state = 0;
+        unsigned long long requested = 0, activated = 0;
+        int used = 0;
+        std::sscanf(result.c_str(), "%u\t%llu\t%llu\t%n", &state, &requested, &activated,
+                    &used);
+        out = {{"state", state}, {"requested", requested}, {"activated", activated},
+               {"error", used > 0 ? result.substr(static_cast<size_t>(used)) : ""}};
+        return SVMS_RESULT_OK;
+    }
+    if (name == "cancel_submissions") {
+        if (!session.table.cancel_session_submissions) return SVMS_RESULT_UNSUPPORTED;
+        return session.table.cancel_session_submissions(session.inner);
+    }
+    if (name == "callback_trace.enable") {
+        const auto on = args.find("on");
+        if (on == args.end() || !on->is_boolean()) return SVMS_RESULT_INVALID_ARGUMENT;
+        if (!session.table.enable_callback_trace) return SVMS_RESULT_UNSUPPORTED;
+        return session.table.enable_callback_trace(session.inner, on->get<bool>() ? 1u : 0u);
+    }
+    if (name == "callback_trace.read") {
+        const auto from = args.find("from");
+        if (from == args.end() || !from->is_number_unsigned()) return SVMS_RESULT_INVALID_ARGUMENT;
+        if (!session.table.read_callback_trace) return SVMS_RESULT_UNSUPPORTED;
+        uint64_t next = from->get<uint64_t>();
+        std::vector<SVMS_CallbackTrace> records(256);
+        uint32_t count = 0;
+        r = session.table.read_callback_trace(session.inner, &next, records.data(),
+                                              static_cast<uint32_t>(records.size()), &count);
+        if (r != SVMS_RESULT_OK) return r;
+        json list = json::array();
+        for (uint32_t i = 0; i < count; ++i) {
+            const SVMS_CallbackTrace& t = records[i];
+            list.push_back({{"index", t.index}, {"callback", t.callback},
+                            {"output_frame", t.output_frame}, {"frames", t.frames},
+                            {"total_ns", t.total_ns}, {"schedule_ns", t.schedule_ns},
+                            {"render_ns", t.render_ns}, {"post_ns", t.post_ns},
+                            {"events", t.events}, {"late_events", t.late_events},
+                            {"active_voices", t.active_voices},
+                            {"releasing_voices", t.releasing_voices}});
+        }
+        out = {{"next", next}, {"records", std::move(list)}};
+        return SVMS_RESULT_OK;
+    }
+    if (name == "output_scope") {
+        if (!session.table.get_output_scope) return SVMS_RESULT_UNSUPPORTED;
+        auto scope = std::make_unique<SVMS_OutputScope>();
+        *scope = SVMS_OutputScope{};
+        scope->struct_size = sizeof(SVMS_OutputScope);
+        scope->struct_version = SVMS_STRUCT_VERSION_1;
+        r = session.table.get_output_scope(session.inner, scope.get());
+        if (r != SVMS_RESULT_OK) return r;
+        const uint32_t n = (std::min)(scope->frame_count, SVMS_OUTPUT_SCOPE_FRAMES);
+        out = {{"sample_rate", scope->sample_rate}, {"decimation", scope->decimation},
+               {"position", scope->position},
+               {"left", std::vector<float>(scope->left, scope->left + n)},
+               {"right", std::vector<float>(scope->right, scope->right + n)}};
+        return SVMS_RESULT_OK;
+    }
+    return SVMS_RESULT_UNSUPPORTED;
 }
 
 SVMS_Result AddOfflineEvents(ApiSession& session, const SVMS_TimedEvent* events,
@@ -575,6 +754,21 @@ SVMS_Result SVMS_CALL SVMS_GetMetric(SVMS_Session handle, const char* id, double
     if (!svms::api::MetricAvailable(*row, offline, core)) return SVMS_RESULT_UNSUPPORTED;
     *outValue = row->read(t);
     return SVMS_RESULT_OK;
+}
+
+SVMS_Result SVMS_CALL SVMS_Run(SVMS_Session handle, const char* name, const char* argsJson,
+                               char* outJson, uint32_t* inoutBytes) {
+    const auto session = FindApiSession(handle);
+    if (!session) return SVMS_RESULT_NOT_INITIALIZED;
+    if (!name || !inoutBytes) return SVMS_RESULT_INVALID_ARGUMENT;
+    const nlohmann::json args = argsJson && *argsJson
+        ? nlohmann::json::parse(argsJson, nullptr, false) : nlohmann::json::object();
+    if (args.is_discarded()) return SVMS_RESULT_INVALID_ARGUMENT;
+    nlohmann::json out;
+    const SVMS_Result r = svms::api::RunAction(*session, name, args, out);
+    if (r != SVMS_RESULT_OK) return r;
+    return svms::api::CopyText(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                               outJson, inoutBytes);
 }
 
 // The schema is the engine's own table: session 0 asks without opening one.

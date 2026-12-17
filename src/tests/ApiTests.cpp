@@ -469,6 +469,85 @@ void MetricsOnSharedEngine(HMODULE dll) {
     CHECK(SVMS_Close(offline) == SVMS_RESULT_OK);
 }
 
+// ---- actions ---------------------------------------------------------------
+
+nlohmann::json RunAction(SVMS_Session s, const char* name, const char* args,
+                         SVMS_Result* result) {
+    char buffer[16384] = {};
+    uint32_t bytes = sizeof(buffer);
+    *result = SVMS_Run(s, name, args, buffer, &bytes);
+    if (*result != SVMS_RESULT_OK) return nullptr;
+    return nlohmann::json::parse(buffer, nullptr, false);
+}
+
+void ActionsOnSharedEngine() {
+    SVMS_Session s = 0;
+    CHECK(SVMS_Open(SVMS_OPEN_SHARED, nullptr, &s) == SVMS_RESULT_OK);
+    if (!s) return;
+    SVMS_Result r = SVMS_RESULT_INTERNAL_ERROR;
+
+    // ChannelProgramsAction
+    CHECK(SVMS_SendShort(s, 0x0005C2u) == SVMS_RESULT_OK);
+    Sleep(200);
+    const nlohmann::json programs = RunAction(s, "channel_programs", nullptr, &r);
+    CHECK(r == SVMS_RESULT_OK);
+    CHECK(programs.is_object() && programs["programs"].is_array() &&
+          programs["programs"].size() == 16u);
+    if (programs.is_object() && programs["programs"].size() == 16u) {
+        CHECK(programs["programs"][2] == 5);
+        CHECK(programs["programs"][0] == -1);
+    }
+
+    // RecordingStartStop
+    const std::string wav = g_dir + "take.wav";
+    const std::string args = "{\"path\": \"" + JsonPath(wav) + "\"}";
+    RunAction(s, "recording.start", args.c_str(), &r);
+    CHECK(r == SVMS_RESULT_OK);
+    CHECK(SVMS_SendShort(s, 0x7F3C90u) == SVMS_RESULT_OK);
+    Sleep(500);
+    RunAction(s, "recording.stop", "{}", &r);
+    CHECK(r == SVMS_RESULT_OK);
+    const nlohmann::json status = RunAction(s, "recording.query", nullptr, &r);
+    CHECK(r == SVMS_RESULT_OK && status.is_object() && status["state"] == "stopped");
+    CHECK(ReadFileText(wav).size() > 44u);
+
+    // Results parsed from the engine's text.
+    const nlohmann::json audio = RunAction(s, "audio.query", nullptr, &r);
+    CHECK(r == SVMS_RESULT_OK && audio.is_object() && audio["rate"].is_number());
+    const nlohmann::json load = RunAction(s, "soundfont.load_status", nullptr, &r);
+    CHECK(r == SVMS_RESULT_OK && load.is_object() && load.contains("state"));
+    RunAction(s, "reset_voices", nullptr, &r);
+    CHECK(r == SVMS_RESULT_OK);
+    RunAction(s, "callback_trace.enable", "{\"on\": true}", &r);
+    CHECK(r == SVMS_RESULT_OK);
+    Sleep(100);
+    const nlohmann::json trace = RunAction(s, "callback_trace.read", "{\"from\": 0}", &r);
+    CHECK(r == SVMS_RESULT_OK && trace.is_object() && trace["records"].is_array() &&
+          !trace["records"].empty());
+
+    // UnknownActionUnsupported and BadArgsRejected
+    RunAction(s, "future.action", nullptr, &r);
+    CHECK(r == SVMS_RESULT_UNSUPPORTED);
+    RunAction(s, "recording.start", "{}", &r);
+    CHECK(r == SVMS_RESULT_INVALID_ARGUMENT);
+    RunAction(s, "recording.start", "{\"path\": 3}", &r);
+    CHECK(r == SVMS_RESULT_INVALID_ARGUMENT);
+    RunAction(s, "reset_voices", "[1]", &r);
+    CHECK(r == SVMS_RESULT_INVALID_ARGUMENT);
+    char tiny[2];
+    uint32_t bytes = sizeof(tiny);
+    CHECK(SVMS_Run(s, "channel_programs", nullptr, tiny, &bytes) ==
+          SVMS_RESULT_BUFFER_TOO_SMALL && bytes > 2u);
+    CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+
+    // Offline sessions have no engine actions.
+    const SVMS_Session offline = OpenOffline("");
+    if (!offline) return;
+    RunAction(offline, "reset_voices", nullptr, &r);
+    CHECK(r == SVMS_RESULT_UNSUPPORTED);
+    CHECK(SVMS_Close(offline) == SVMS_RESULT_OK);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -497,6 +576,8 @@ int main(int argc, char** argv) {
         SettingsOnOfflineSession();
     } else if (mode == "metrics") {
         MetricsOnSharedEngine(dll);
+    } else if (mode == "actions") {
+        ActionsOnSharedEngine();
     } else if (mode == "schema") {
         GetSchemaThroughDll();
     } else {
