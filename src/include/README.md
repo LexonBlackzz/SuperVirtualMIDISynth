@@ -142,7 +142,7 @@ included.
 
 ## Example
 
-This is `src/tests/ApiExample.c`, which the build compiles:
+This is `src/include/example.c`, which the build compiles:
 
 ```c
 /* Open the shared engine, play a note, change a setting, read a metric and

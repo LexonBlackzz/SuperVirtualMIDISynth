@@ -1522,7 +1522,7 @@ if(SVMS_BUILD_TESTS)
 
     # The README example: built with everything so it cannot fall behind the
     # header. Not run: it would drive the machine's own engine.
-    add_executable(svms_api_example_c tests/ApiExample.c)
+    add_executable(svms_api_example_c include/example.c)
     target_include_directories(svms_api_example_c PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_executable(svms_api_tests tests/ApiTests.cpp)
     target_include_directories(svms_api_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
