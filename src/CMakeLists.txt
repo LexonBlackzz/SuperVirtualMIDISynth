@@ -1512,6 +1512,10 @@ if(SVMS_BUILD_TESTS)
                      "$<TARGET_FILE:svmsapi>")
     set_tests_properties(svms_v3_native_api PROPERTIES SKIP_RETURN_CODE 77)
 
+    # The README example: built with everything so it cannot fall behind the
+    # header. Not run: it would drive the machine's own engine.
+    add_executable(svms_api_example_c tests/ApiExample.c)
+    target_include_directories(svms_api_example_c PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_executable(svms_api_tests tests/ApiTests.cpp)
     target_include_directories(svms_api_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_dependencies(svms_api_tests svmsapi)

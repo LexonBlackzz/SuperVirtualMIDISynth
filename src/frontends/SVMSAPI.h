@@ -262,7 +262,10 @@ static DWORD64 timeGetTime64(void) {
  *  (SVMS_RESULT_RESTART_REQUIRED). SVMS_Save writes the config file.
  *  SVMS_GetMetrics returns every number SVMS reports as one JSON object,
  *  SVMS_GetMetric one of them. SVMS_Run runs a named action with JSON
- *  arguments and result ("restart", {"mode":"hard"}). SVMS_GetSchema
+ *  arguments and result. "restart" applies the waiting settings: soft (the
+ *  default) rebuilds the engine inside the host and refuses, naming the keys,
+ *  when one needs {"mode":"hard"}; event calls return SVMS_RESULT_BUSY while
+ *  it runs. SVMS_GetSchema
  *  describes every setting, metric and action with labels, so a client can
  *  show controls it was never written for.
  *
