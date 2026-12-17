@@ -7,6 +7,7 @@
 
 #include "frontends/SVMSAPI.h"
 
+#include "include/svmsapi.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -237,6 +238,109 @@ void GetSchemaThroughDll() {
     CHECK(SVMS_GetSchema(0, nullptr, nullptr, nullptr) == SVMS_RESULT_INVALID_ARGUMENT);
 }
 
+// ---- settings on the shared engine ----------------------------------------
+
+std::string GetText(SVMS_Session s, const char* key) {
+    char buffer[4096] = {};
+    uint32_t bytes = sizeof(buffer);
+    if (SVMS_Get(s, key, buffer, &bytes) != SVMS_RESULT_OK) return "<error>";
+    return buffer;
+}
+
+std::string ReadFileText(const std::string& path) {
+    std::string text;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        char chunk[4096];
+        size_t n;
+        while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) text.append(chunk, n);
+        std::fclose(f);
+    }
+    return text;
+}
+
+// The live mixing state as the engine applied it, read through the old table.
+float LegacyMasterVolume(HMODULE dll) {
+    const auto getInterface = reinterpret_cast<decltype(&SVMS_GetInterface)>(
+        GetProcAddress(dll, "SVMS_GetInterface"));
+    SVMS_Interface table{};
+    if (!getInterface ||
+        getInterface(SVMS_ABI_VERSION_1, sizeof(table), &table) != SVMS_RESULT_OK)
+        return -1.0f;
+    SVMS_Session legacy = 0;
+    if (table.create_session(nullptr, &legacy) != SVMS_RESULT_OK) return -1.0f;
+    SVMS_LiveParams live{};
+    live.struct_size = sizeof(live);
+    live.struct_version = SVMS_STRUCT_VERSION_1;
+    float volume = -1.0f;
+    // Applied at the next audio block: give the fake device a moment.
+    for (int i = 0; i < 100 && volume != 0.25f; ++i) {
+        if (table.get_live_params(legacy, &live) == SVMS_RESULT_OK) volume = live.master_volume;
+        if (volume != 0.25f) Sleep(10);
+    }
+    table.destroy_session(legacy);
+    return volume;
+}
+
+void SettingsOnSharedEngine(HMODULE dll) {
+    SVMS_Session s = 0;
+    CHECK(SVMS_Open(SVMS_OPEN_SHARED, nullptr, &s) == SVMS_RESULT_OK);
+    if (!s) return;
+
+    // SetLiveKeyApplies
+    CHECK(SVMS_Set(s, "synth.master_volume", "0.25") == SVMS_RESULT_OK);
+    CHECK(GetText(s, "synth.master_volume") == "0.25");
+    CHECK(LegacyMasterVolume(dll) == 0.25f);
+    CHECK(SVMS_Set(s, "reverb.mix", "0.5") == SVMS_RESULT_OK);
+    CHECK(GetText(s, "reverb.mix") == "0.5");
+    CHECK(SVMS_Set(s, "synth.max_voices", "512") == SVMS_RESULT_OK);
+    CHECK(GetText(s, "synth.max_voices") == "512");
+
+    // SetRestartKeyIsPending
+    CHECK(SVMS_Set(s, "synth.render_threads", "3") == SVMS_RESULT_RESTART_REQUIRED);
+    CHECK(GetText(s, "synth.render_threads") == "3");
+
+    // WrongCoreRefused: the scratch config runs v3.
+    const std::string before = GetText(s, "voices.quarter_rate_tails");
+    CHECK(SVMS_Set(s, "voices.quarter_rate_tails", "true") == SVMS_RESULT_UNSUPPORTED);
+    CHECK(GetText(s, "voices.quarter_rate_tails") == before);
+
+    // BadValuesRejected
+    CHECK(SVMS_Set(s, "reverb.mix", "\"loud\"") == SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(SVMS_Set(s, "reverb.mix", "2.0") == SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(SVMS_Set(s, "limiter.algorithm", "\"loudest\"") == SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(SVMS_Set(s, "synth.lean_voices", "1") == SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(GetText(s, "reverb.mix") == "0.5");
+    CHECK(SVMS_Set(s, "future.key", "1") == SVMS_RESULT_UNSUPPORTED);
+    CHECK(SVMS_Set(s, "reverb.mix", "{nope") == SVMS_RESULT_INVALID_ARGUMENT);
+    char tiny[2];
+    uint32_t bytes = sizeof(tiny);
+    CHECK(SVMS_Get(s, "synth.core", tiny, &bytes) == SVMS_RESULT_BUFFER_TOO_SMALL &&
+          bytes == 5u);
+    CHECK(SVMS_Get(s, "future.key", tiny, &bytes) == SVMS_RESULT_UNSUPPORTED);
+
+    // Another session on the same engine sees the same values.
+    SVMS_Session other = 0;
+    CHECK(SVMS_Open(SVMS_OPEN_SHARED, nullptr, &other) == SVMS_RESULT_OK);
+    CHECK(GetText(other, "reverb.mix") == "0.5");
+    CHECK(SVMS_Close(other) == SVMS_RESULT_OK);
+
+    // SaveWritesFile: the file keeps keys this SVMS does not know.
+    std::string text = ReadFileText(g_config);
+    text.insert(text.find('{') + 1, "\"future\": {\"key\": 7}, ");
+    WriteFile(g_config, text);
+    CHECK(SVMS_Save(s) == SVMS_RESULT_OK);
+    const nlohmann::json saved = nlohmann::json::parse(ReadFileText(g_config), nullptr, false);
+    CHECK(saved.is_object());
+    if (saved.is_object()) {
+        CHECK(saved["reverb"]["mix"] == 0.5);
+        CHECK(saved["synth"]["render_threads"] == 3);
+        CHECK(saved["future"]["key"] == 7);
+        CHECK(saved["synth"].contains("soundfont"));
+    }
+    CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+    CHECK(SVMS_Set(s, "reverb.mix", "0.1") == SVMS_RESULT_NOT_INITIALIZED);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -259,6 +363,8 @@ int main(int argc, char** argv) {
         OpenCloseShared();
         OfflineRenderMakesSound();
         UnknownOpenKeyIgnored();
+    } else if (mode == "settings") {
+        SettingsOnSharedEngine(dll);
     } else if (mode == "schema") {
         GetSchemaThroughDll();
     } else {

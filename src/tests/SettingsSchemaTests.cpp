@@ -79,7 +79,7 @@ void SchemaRowsAreSane(const json& defaults) {
             std::vector<svms::RuntimeLinkCommandV2> commands;
             // An empty list over an empty list changes nothing: no commands.
             const bool mayBeEmpty = row.type == svms::SettingType::List && def.empty();
-            if (!row.encode(def, defaults, base, commands) ||
+            if (!row.encode(row.key, def, defaults, base, commands) ||
                 (commands.empty() && !mayBeEmpty))
                 Fail("live row cannot encode its default " + key);
         }

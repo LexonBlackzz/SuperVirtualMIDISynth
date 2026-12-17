@@ -602,6 +602,8 @@ public:
     svms::RLResult ExecuteRuntimeCommand(const svms::RuntimeLinkCommandV2& cmd,
                                          char* resultText);
 #endif
+    // The configuration the engine started with, plus what live commands changed.
+    const EngineConfig& RunningConfig() const { return engineConfig_; }
     // Fills SVMS_TelemetryV2 from the live engine census (SVMS_CAP_TELEMETRY_V2).
     void CopyTelemetryCensus(SVMS_TelemetryV2* out) const;
     // Per-callback trace (SVMS_CAP_CALLBACK_TRACE). The ring is allocated on

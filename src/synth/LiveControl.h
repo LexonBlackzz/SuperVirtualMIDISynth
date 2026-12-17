@@ -63,6 +63,28 @@ inline void RequestRuntimeVoiceLimit(uint32_t limit) noexcept {
     g_runtimeRequestedVoiceLimit.store(limit, std::memory_order_release);
 }
 
+// A live voice limit for the whole engine, split over the shards. Returns 0
+// when requested, 1 when the value is invalid, 2 when it needs a bigger pool
+// than the engine started with (a restart); *why says which.
+inline int RequestRuntimeVoiceCap(uint32_t requested, const char** why) noexcept {
+    const uint32_t shards = g_runtimeShardCount.load(std::memory_order_relaxed);
+    const uint32_t cores = shards == 0u ? 1u : shards;
+    const uint32_t capacity = RuntimeVoicePoolCapacity() * cores;
+    if (requested == 0u) {
+        *why = "voice cap must be at least 1";
+        return 1;
+    }
+    if (capacity != 0u && requested > capacity &&
+        !g_runtimeVoicesUnbounded.load(std::memory_order_relaxed)) {
+        *why = "voice cap exceeds the startup pool";
+        return 2;
+    }
+    const uint32_t perCore = requested / cores;
+    RequestRuntimeVoiceLimit(perCore == 0u ? 1u : perCore);
+    *why = "";
+    return 0;
+}
+
 inline uint32_t RequestedRuntimeVoiceLimit() noexcept {
     return g_runtimeRequestedVoiceLimit.load(std::memory_order_acquire);
 }

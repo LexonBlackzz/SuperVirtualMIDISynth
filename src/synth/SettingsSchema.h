@@ -21,10 +21,11 @@ enum class SettingType : uint8_t { Bool, Int, Float, Enum, String, List, Object 
 
 enum CoreMask : uint8_t { kCoreV3 = 1, kCoreV4 = 2, kCoreBoth = 3 };
 
-// Builds the commands that apply `value` live. `base` arrives with the live
-// mixing state filled in (for ApplyLiveConfig rows); `settings` is the whole
-// current settings document, for rows whose command carries sibling keys.
-using SettingEncoder = bool (*)(const nlohmann::json& value,
+// Builds the commands that set `key` to `value` live. `base` arrives with the
+// live mixing state filled in (for ApplyLiveConfig rows); `settings` is the
+// whole settings document before the change, for rows whose command carries
+// sibling keys or edits a list entry by entry.
+using SettingEncoder = bool (*)(const char* key, const nlohmann::json& value,
                                 const nlohmann::json& settings,
                                 const RuntimeLinkCommandV2& base,
                                 std::vector<RuntimeLinkCommandV2>& out);
@@ -65,6 +66,9 @@ const ActionRow* AllActions(size_t* count);
 const SettingRow* FindSettingRow(const std::string& key);
 const MetricRow* FindMetricRow(const std::string& id);
 const ActionRow* FindActionRow(const std::string& name);
+
+// Whether `value` has the row's type and lies in its range or options.
+bool SettingValueFits(const SettingRow& row, const nlohmann::json& value);
 
 // {"version", "settings":[...], "metrics":[...], "actions":[...]}; rows newer
 // than maxVersion ("0.14.0") are left out, nullptr/"" keeps everything.

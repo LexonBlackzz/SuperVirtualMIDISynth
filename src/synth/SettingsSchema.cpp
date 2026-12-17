@@ -34,7 +34,7 @@ uint32_t AsUint(const json& v) {
 }
 
 template <RT Type>
-bool Param(const json& v, const json&, const RuntimeLinkCommandV2& base,
+bool Param(const char*, const json& v, const json&, const RuntimeLinkCommandV2& base,
            std::vector<RuntimeLinkCommandV2>& out) {
     RuntimeLinkCommandV2 cmd = Command(base, Type);
     cmd.param = AsUint(v);
@@ -44,7 +44,7 @@ bool Param(const json& v, const json&, const RuntimeLinkCommandV2& base,
 
 // Live mixing state: one field of the ApplyLiveConfig payload.
 template <uint32_t Group, class Field, Field RuntimeLiveStateV2::*Member>
-bool Live(const json& v, const json&, const RuntimeLinkCommandV2& base,
+bool Live(const char*, const json& v, const json&, const RuntimeLinkCommandV2& base,
           std::vector<RuntimeLinkCommandV2>& out) {
     RuntimeLinkCommandV2 cmd = Command(base, RT::ApplyLiveConfig);
     cmd.groupMask = Group;
@@ -54,7 +54,7 @@ bool Live(const json& v, const json&, const RuntimeLinkCommandV2& base,
     return true;
 }
 
-bool LimiterAlgorithmLive(const json& v, const json&, const RuntimeLinkCommandV2& base,
+bool LimiterAlgorithmLive(const char*, const json& v, const json&, const RuntimeLinkCommandV2& base,
                           std::vector<RuntimeLinkCommandV2>& out) {
     RuntimeLinkCommandV2 cmd = Command(base, RT::ApplyLiveConfig);
     cmd.groupMask = RLGroupLimiter;
@@ -63,7 +63,7 @@ bool LimiterAlgorithmLive(const json& v, const json&, const RuntimeLinkCommandV2
     return true;
 }
 
-bool RetireFloor(const json& v, const json&, const RuntimeLinkCommandV2& base,
+bool RetireFloor(const char*, const json& v, const json&, const RuntimeLinkCommandV2& base,
                  std::vector<RuntimeLinkCommandV2>& out) {
     RuntimeLinkCommandV2 cmd = Command(base, RT::SetVoiceRetireFloor);
     const float threshold = v.get<float>();
@@ -73,8 +73,10 @@ bool RetireFloor(const json& v, const json&, const RuntimeLinkCommandV2& base,
 }
 
 // Decimation rides one command: mode | cull blocks << 8.
-bool Decimation(const json&, const json& s, const RuntimeLinkCommandV2& base,
+bool Decimation(const char* key, const json& v, const json& before, const RuntimeLinkCommandV2& base,
                 std::vector<RuntimeLinkCommandV2>& out) {
+    json s = before;
+    SetValueAtKey(s, key, v);
     RuntimeLinkCommandV2 cmd = Command(base, RT::SetDecimation);
     const bool on = ValueAtKey(s, "quality.decimation").get<bool>();
     const bool byLevel = ValueAtKey(s, "quality.decimation_by_level").get<bool>();
@@ -84,8 +86,10 @@ bool Decimation(const json&, const json& s, const RuntimeLinkCommandV2& base,
     return true;
 }
 
-bool ChannelLimiter(const json&, const json& s, const RuntimeLinkCommandV2& base,
+bool ChannelLimiter(const char* key, const json& v, const json& before, const RuntimeLinkCommandV2& base,
                     std::vector<RuntimeLinkCommandV2>& out) {
+    json s = before;
+    SetValueAtKey(s, key, v);
     RuntimeLinkCommandV2 cmd = Command(base, RT::SetChannelLimiter);
     char text[96];
     std::snprintf(text, sizeof(text), "%u;%.9g;%.9g",
@@ -98,8 +102,10 @@ bool ChannelLimiter(const json&, const json& s, const RuntimeLinkCommandV2& base
 }
 
 // The audio output restarts in place from "key=value" lines.
-bool AudioOutput(const json&, const json& s, const RuntimeLinkCommandV2& base,
+bool AudioOutput(const char* key, const json& v, const json& before, const RuntimeLinkCommandV2& base,
                  std::vector<RuntimeLinkCommandV2>& out) {
+    json s = before;
+    SetValueAtKey(s, key, v);
     RuntimeLinkCommandV2 cmd = Command(base, RT::SetAudioOutput);
     const std::string backend = ValueAtKey(s, "audio.backend").get<std::string>();
     std::string text = "backend=" + std::string(backend == "asio" ? "asio" : "wasapi-shared") +
@@ -115,7 +121,7 @@ bool AudioOutput(const json&, const json& s, const RuntimeLinkCommandV2& base,
     return true;
 }
 
-bool SoundFontPath(const json& v, const json&, const RuntimeLinkCommandV2& base,
+bool SoundFontPath(const char*, const json& v, const json&, const RuntimeLinkCommandV2& base,
                    std::vector<RuntimeLinkCommandV2>& out) {
     RuntimeLinkCommandV2 cmd = Command(base, RT::ReloadSoundFont);
     const std::string path = v.get<std::string>();
@@ -127,7 +133,7 @@ bool SoundFontPath(const json& v, const json&, const RuntimeLinkCommandV2& base,
 
 // The stack is edited entry by entry; entries past the new end are removed
 // from the back so the indices of the rest stay put.
-bool SoundFontStack(const json& v, const json& s, const RuntimeLinkCommandV2& base,
+bool SoundFontStack(const char*, const json& v, const json& s, const RuntimeLinkCommandV2& base,
                     std::vector<RuntimeLinkCommandV2>& out) {
     const json old = ValueAtKey(s, "synth.soundfonts");
     const size_t oldCount = old.is_array() ? old.size() : 0u;
@@ -147,7 +153,7 @@ bool SoundFontStack(const json& v, const json& s, const RuntimeLinkCommandV2& ba
     return true;
 }
 
-bool ChannelFonts(const json& v, const json&, const RuntimeLinkCommandV2& base,
+bool ChannelFonts(const char*, const json& v, const json&, const RuntimeLinkCommandV2& base,
                   std::vector<RuntimeLinkCommandV2>& out) {
     if (v.size() != 16u) return false;
     for (uint32_t ch = 0; ch < 16u; ++ch) {
@@ -367,6 +373,36 @@ const ActionRow* FindActionRow(const std::string& name) {
     for (size_t i = 0; i < n; ++i)
         if (name == rows[i].name) return &rows[i];
     return nullptr;
+}
+
+bool SettingValueFits(const SettingRow& row, const json& v) {
+    switch (row.type) {
+    case SettingType::Bool: return v.is_boolean();
+    case SettingType::Int:
+        return v.is_number_integer() && v.get<double>() >= row.min &&
+               v.get<double>() <= row.max;
+    case SettingType::Float:
+        return v.is_number() && v.get<double>() >= row.min && v.get<double>() <= row.max;
+    case SettingType::String: return v.is_string();
+    case SettingType::List: return v.is_array();
+    case SettingType::Object: return v.is_object();
+    case SettingType::Enum: {
+        const std::string text = std::string("|") + row.options;
+        for (size_t at = 0; at < text.size();) {
+            const size_t start = at + 1;
+            const size_t eq = text.find('=', start);
+            const std::string value = text.substr(start, eq - start);
+            const bool numeric = !value.empty() && value[0] >= '0' && value[0] <= '9';
+            if (numeric ? v.is_number_integer() && v.dump() == value
+                        : v.is_string() && v.get<std::string>() == value)
+                return true;
+            at = text.find('|', start);
+            if (at == std::string::npos) break;
+        }
+        return false;
+    }
+    }
+    return false;
 }
 
 int CompareVersions(const char* a, const char* b) {

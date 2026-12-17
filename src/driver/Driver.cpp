@@ -1,6 +1,7 @@
 // Driver core: singleton, init/shutdown, audio device lifecycle.
 
 #include "driver/DriverInternal.h"
+#include "driver/DriverSettings.h"
 
 namespace svms {
 
@@ -904,6 +905,7 @@ bool Driver::Initialize() {
 
 void Driver::Shutdown() {
 #if !defined(SVMS_XP_COMPAT)
+    if (this == g_driver) ForgetEngineSettings();
     // First: no restart may build a new output while the engine goes down.
     if (audioControlThread_.joinable()) {
         {

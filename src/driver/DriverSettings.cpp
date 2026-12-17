@@ -1,0 +1,133 @@
+#include "driver/DriverInternal.h"
+
+#if !defined(SVMS_XP_COMPAT)
+
+#include "driver/DriverSettings.h"
+#include "driver/LiveParamsConvert.h"
+#include "synth/SettingsSchema.h"
+
+#include <nlohmann/json.hpp>
+
+#include <set>
+
+namespace svms {
+namespace {
+
+using json = nlohmann::json;
+
+// One engine per process, so one settings document. It starts as the
+// configuration the engine runs with; restart keys keep their new value here
+// until the engine restarts.
+std::mutex g_settingsMutex;
+bool g_seeded = false;
+json g_settings;
+std::set<std::string> g_unsaved;
+std::set<std::string> g_pendingRestart;
+
+void Seed(const Driver& driver) {
+    if (g_seeded) return;
+    g_settings = json::parse(MakeConfigJsonText(driver.RunningConfig()));
+    g_unsaved.clear();
+    g_pendingRestart.clear();
+    g_seeded = true;
+}
+
+RLResult RunCommand(Driver& driver, const RuntimeLinkCommandV2& cmd) {
+    // The voice limit is checked and requested beside the handler, as the
+    // runtime link does it.
+    if (cmd.type == static_cast<uint32_t>(RLCommandType::ApplyLiveConfig) &&
+        (cmd.groupMask & RLGroupVoices) != 0u) {
+        const char* why = "";
+        const int cap = RequestRuntimeVoiceCap(cmd.live.maxVoices, &why);
+        return cap == 0 ? RLResult::Ok
+             : cap == 1 ? RLResult::InvalidArgument : RLResult::RestartRequired;
+    }
+    char text[kRuntimeLinkResultTextCapacity] = {};
+    return driver.ExecuteRuntimeCommand(cmd, text);
+}
+
+} // namespace
+
+uint32_t EngineGetSetting(const std::string& key, std::string& valueJson) {
+    if (!FindSettingRow(key)) return SVMS_RESULT_UNSUPPORTED;
+    Driver* driver = g_driver;
+    if (!driver) return SVMS_RESULT_NOT_INITIALIZED;
+    std::lock_guard<std::mutex> guard(g_settingsMutex);
+    Seed(*driver);
+    valueJson = ValueAtKey(g_settings, key).dump();
+    return SVMS_RESULT_OK;
+}
+
+uint32_t EngineSetSetting(const std::string& key, const std::string& valueJson) {
+    const json value = json::parse(valueJson, nullptr, false);
+    if (value.is_discarded()) return SVMS_RESULT_INVALID_ARGUMENT;
+    const SettingRow* row = FindSettingRow(key);
+    if (!row) return SVMS_RESULT_UNSUPPORTED;
+    if (!SettingValueFits(*row, value)) return SVMS_RESULT_INVALID_ARGUMENT;
+    {
+        // Lists and objects are checked entry by entry by the config reader.
+        json document = json::object();
+        SetValueAtKey(document, key, value);
+        EngineConfig scratch = EngineConfig::Default();
+        if (!ApplyConfigJsonText(document.dump(), scratch)) return SVMS_RESULT_INVALID_ARGUMENT;
+    }
+    Driver* driver = g_driver;
+    if (!driver) return SVMS_RESULT_NOT_INITIALIZED;
+    std::lock_guard<std::mutex> guard(g_settingsMutex);
+    Seed(*driver);
+    const uint8_t core = driver->RunningConfig().v4Core ? kCoreV4 : kCoreV3;
+    if ((row->cores & core) == 0u) return SVMS_RESULT_UNSUPPORTED;
+    if (ValueAtKey(g_settings, key) == value)
+        return g_pendingRestart.count(key) ? SVMS_RESULT_RESTART_REQUIRED : SVMS_RESULT_OK;
+
+    RLResult result = RLResult::RestartRequired;
+    if (row->encode) {
+        RuntimeLinkCommandV2 base{};
+        SVMS_LiveParams live{};
+        live.struct_size = sizeof(live);
+        live.struct_version = SVMS_STRUCT_VERSION_1;
+        driver->GetLiveParams(&live);
+        LiveFromApi(live, base.live);
+        std::vector<RuntimeLinkCommandV2> commands;
+        if (!row->encode(row->key, value, g_settings, base, commands))
+            return SVMS_RESULT_INVALID_ARGUMENT;
+        result = RLResult::Ok;
+        for (const RuntimeLinkCommandV2& cmd : commands) {
+            const RLResult one = RunCommand(*driver, cmd);
+            if (one == RLResult::Ok) continue;
+            result = one;
+            if (one != RLResult::RestartRequired) break;
+        }
+    }
+    if (result != RLResult::Ok && result != RLResult::RestartRequired)
+        return ApiResultFromRL(result);
+    SetValueAtKey(g_settings, key, value);
+    g_unsaved.insert(key);
+    if (result == RLResult::RestartRequired) g_pendingRestart.insert(key);
+    return ApiResultFromRL(result);
+}
+
+uint32_t EngineSaveSettings() {
+    std::lock_guard<std::mutex> guard(g_settingsMutex);
+    if (!g_seeded) return g_driver ? SVMS_RESULT_OK : SVMS_RESULT_NOT_INITIALIZED;
+    if (g_unsaved.empty()) return SVMS_RESULT_OK;
+    json patch = json::object();
+    for (const std::string& key : g_unsaved)
+        SetValueAtKey(patch, key, ValueAtKey(g_settings, key));
+    const std::string text = patch.dump();
+    if (!PatchV3ConfigJson(text.data(), text.size())) return SVMS_RESULT_INTERNAL_ERROR;
+    g_unsaved.clear();
+    return SVMS_RESULT_OK;
+}
+
+void ForgetEngineSettings() {
+    std::lock_guard<std::mutex> guard(g_settingsMutex);
+    g_seeded = false;
+    g_settings = json();
+    g_unsaved.clear();
+    g_pendingRestart.clear();
+}
+
+} // namespace svms
+
+#endif // !defined(SVMS_XP_COMPAT)

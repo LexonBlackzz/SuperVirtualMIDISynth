@@ -187,23 +187,12 @@ private:
             // VoiceManager observes at a render boundary.
             if (local.type == static_cast<uint32_t>(RLCommandType::ApplyLiveConfig) &&
                 (local.groupMask & RLGroupVoices) != 0u) {
-                const uint32_t shards = (std::max)(1u, g_runtimeShardCount.load(std::memory_order_relaxed));
-                const uint32_t requested = local.live.maxVoices;
-                const uint32_t capacity = RuntimeVoicePoolCapacity() * shards;
-                if (requested == 0u) {
-                    result = RLResult::InvalidArgument;
-                    strncpy_s(resultText, kRuntimeLinkResultTextCapacity,
-                              "voice cap must be at least 1", _TRUNCATE);
+                const char* why = "";
+                const int cap = RequestRuntimeVoiceCap(local.live.maxVoices, &why);
+                if (cap != 0) {
+                    result = cap == 1 ? RLResult::InvalidArgument : RLResult::RestartRequired;
+                    strncpy_s(resultText, kRuntimeLinkResultTextCapacity, why, _TRUNCATE);
                     skipHandler = true;
-                } else if (capacity != 0u && requested > capacity &&
-                           !g_runtimeVoicesUnbounded.load(std::memory_order_relaxed)) {
-                    result = RLResult::RestartRequired;
-                    std::snprintf(resultText, kRuntimeLinkResultTextCapacity,
-                                  "voice cap %u exceeds startup pool %u",
-                                  requested, capacity);
-                    skipHandler = true;
-                } else {
-                    RequestRuntimeVoiceLimit((std::max)(1u, requested / shards));
                 }
             }
 

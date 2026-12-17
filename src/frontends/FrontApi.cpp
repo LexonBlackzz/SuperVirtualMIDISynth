@@ -8,6 +8,7 @@
 
 #include "synth/Config.h"
 #include "synth/SettingsSchema.h"
+#include "driver/DriverSettings.h"
 
 #define SVMSAPI_NO_CLIENT_BINDERS
 #include "frontends/SVMSAPI.h"
@@ -383,6 +384,44 @@ SVMS_Result SVMS_CALL SVMS_GetClock(SVMS_Session handle, uint64_t* nowNs) {
     }
     if (!session->table.get_monotonic_clock) return SVMS_RESULT_UNSUPPORTED;
     return session->table.get_monotonic_clock(nowNs);
+}
+
+// Settings: shared sessions speak for the process engine.
+SVMS_Result SVMS_CALL SVMS_Get(SVMS_Session handle, const char* key, char* outJson,
+                               uint32_t* inoutBytes) {
+    const auto session = FindApiSession(handle);
+    if (!session) return SVMS_RESULT_NOT_INITIALIZED;
+    if (!key || !inoutBytes) return SVMS_RESULT_INVALID_ARGUMENT;
+#if !defined(SVMS_XP_COMPAT)
+    if (session->kind == SVMS_OPEN_SHARED) {
+        std::string text;
+        const uint32_t result = svms::EngineGetSetting(key, text);
+        if (result != SVMS_RESULT_OK) return static_cast<SVMS_Result>(result);
+        return svms::api::CopyText(text, outJson, inoutBytes);
+    }
+#endif
+    return SVMS_RESULT_UNSUPPORTED;
+}
+
+SVMS_Result SVMS_CALL SVMS_Set(SVMS_Session handle, const char* key, const char* valueJson) {
+    const auto session = FindApiSession(handle);
+    if (!session) return SVMS_RESULT_NOT_INITIALIZED;
+    if (!key || !valueJson) return SVMS_RESULT_INVALID_ARGUMENT;
+#if !defined(SVMS_XP_COMPAT)
+    if (session->kind == SVMS_OPEN_SHARED)
+        return static_cast<SVMS_Result>(svms::EngineSetSetting(key, valueJson));
+#endif
+    return SVMS_RESULT_UNSUPPORTED;
+}
+
+SVMS_Result SVMS_CALL SVMS_Save(SVMS_Session handle) {
+    const auto session = FindApiSession(handle);
+    if (!session) return SVMS_RESULT_NOT_INITIALIZED;
+#if !defined(SVMS_XP_COMPAT)
+    if (session->kind == SVMS_OPEN_SHARED)
+        return static_cast<SVMS_Result>(svms::EngineSaveSettings());
+#endif
+    return SVMS_RESULT_UNSUPPORTED;
 }
 
 // The schema is the engine's own table: session 0 asks without opening one.
