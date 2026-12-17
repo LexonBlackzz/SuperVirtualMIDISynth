@@ -7,6 +7,8 @@
 
 #include "frontends/SVMSAPI.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -148,7 +150,7 @@ float Peak(const std::vector<float>& v) {
     return peak;
 }
 
-// ---- Task 1: sessions and events -------------------------------------------
+// ---- sessions and events --------------------------------------------------
 
 void OpenCloseShared() {
     SVMS_Session s = 0;
@@ -207,6 +209,34 @@ void UnknownOpenKeyIgnored() {
     CHECK(SVMS_Open(99u, nullptr, &bad) == SVMS_RESULT_INVALID_ARGUMENT);
 }
 
+// ---- the schema ---------------------------------------------------------
+
+void GetSchemaThroughDll() {
+    uint32_t bytes = 0;
+    CHECK(SVMS_GetSchema(0, nullptr, nullptr, &bytes) == SVMS_RESULT_BUFFER_TOO_SMALL);
+    CHECK(bytes > 1000u);
+    std::string text(bytes, '\0');
+    CHECK(SVMS_GetSchema(0, nullptr, &text[0], &bytes) == SVMS_RESULT_OK);
+    const nlohmann::json schema = nlohmann::json::parse(text.c_str(), nullptr, false);
+    CHECK(schema.is_object() && schema["settings"].is_array());
+    bool sawCore = false;
+    for (const auto& row : schema["settings"]) {
+        if (row["id"] != "synth.core") continue;
+        sawCore = true;
+        CHECK(row["cores"] == nlohmann::json::array({"v3", "v4"}));
+        CHECK(row["type"] == "enum" && row["live"] == false);
+    }
+    CHECK(sawCore);
+    bytes = static_cast<uint32_t>(text.size());
+    CHECK(SVMS_GetSchema(0, "0.1.0", &text[0], &bytes) == SVMS_RESULT_OK);
+    const nlohmann::json old = nlohmann::json::parse(text.c_str(), nullptr, false);
+    CHECK(old.is_object() && old["settings"].empty());
+    // A session handle that is not open is refused; 0 means "the engine".
+    CHECK(SVMS_GetSchema(0xDEADBEEFull, nullptr, nullptr, &bytes) ==
+          SVMS_RESULT_NOT_INITIALIZED);
+    CHECK(SVMS_GetSchema(0, nullptr, nullptr, nullptr) == SVMS_RESULT_INVALID_ARGUMENT);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -229,6 +259,8 @@ int main(int argc, char** argv) {
         OpenCloseShared();
         OfflineRenderMakesSound();
         UnknownOpenKeyIgnored();
+    } else if (mode == "schema") {
+        GetSchemaThroughDll();
     } else {
         std::printf("FAIL: unknown mode %s\n", mode.c_str());
         return 1;

@@ -7,6 +7,7 @@
 // them to frame offsets when the caller renders.
 
 #include "synth/Config.h"
+#include "synth/SettingsSchema.h"
 
 #define SVMSAPI_NO_CLIENT_BINDERS
 #include "frontends/SVMSAPI.h"
@@ -382,6 +383,14 @@ SVMS_Result SVMS_CALL SVMS_GetClock(SVMS_Session handle, uint64_t* nowNs) {
     }
     if (!session->table.get_monotonic_clock) return SVMS_RESULT_UNSUPPORTED;
     return session->table.get_monotonic_clock(nowNs);
+}
+
+// The schema is the engine's own table: session 0 asks without opening one.
+SVMS_Result SVMS_CALL SVMS_GetSchema(SVMS_Session handle, const char* maxVersion,
+                                     char* outJson, uint32_t* inoutBytes) {
+    if (!inoutBytes) return SVMS_RESULT_INVALID_ARGUMENT;
+    if (handle != 0 && !FindApiSession(handle)) return SVMS_RESULT_NOT_INITIALIZED;
+    return svms::api::CopyText(svms::SchemaJson(maxVersion), outJson, inoutBytes);
 }
 
 } // extern "C"

@@ -683,6 +683,7 @@ set(SVMS_API_CALL_EXPORTS
         SVMS_Open SVMS_Close SVMS_ListHosts SVMS_Render
         SVMS_SendShort SVMS_SendShortBatch SVMS_SendTimedBatch SVMS_SendSysEx
         SVMS_SendMidiStream SVMS_Reset SVMS_Panic SVMS_GetClock
+        SVMS_GetSchema
 )
 
 # Driver translation units; each starts with driver/DriverInternal.h.
@@ -707,6 +708,7 @@ endif()
 
 set(SOURCES
     synth/Config.cpp
+    synth/SettingsSchema.cpp
     synth/SoundFont.cpp
     synth/SfzLoader.cpp
     ${SVMS_DRIVER_SOURCES}
@@ -1512,11 +1514,21 @@ if(SVMS_BUILD_TESTS)
     add_executable(svms_api_tests tests/ApiTests.cpp)
     target_include_directories(svms_api_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_dependencies(svms_api_tests svmsapi)
-    foreach(mode basic)
+    target_include_directories(svms_api_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+    foreach(mode basic schema)
         add_test(NAME svms_api_${mode}
                  COMMAND svms_api_tests "$<TARGET_FILE:svmsapi>" ${mode})
         set_tests_properties(svms_api_${mode} PROPERTIES TIMEOUT 120)
     endforeach()
+    if(NOT SVMS_XP_COMPAT)
+        add_executable(svms_settings_schema_tests tests/SettingsSchemaTests.cpp
+            synth/SettingsSchema.cpp)
+        target_include_directories(svms_settings_schema_tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+        target_link_libraries(svms_settings_schema_tests PRIVATE svms_core)
+        add_test(NAME svms_settings_schema COMMAND svms_settings_schema_tests)
+    endif()
 
     if(NOT SVMS_XP_COMPAT)
         add_executable(svms_v3_audio_restart_tests tests/AudioRestartTests.cpp)
