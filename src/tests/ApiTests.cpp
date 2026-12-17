@@ -260,8 +260,10 @@ std::string ReadFileText(const std::string& path) {
     return text;
 }
 
-// The live mixing state as the engine applied it, read through the old table.
-float LegacyMasterVolume(HMODULE dll) {
+// The live mixing state through the old table, the way the configurator
+// reads and writes it. `set` < 0 only reads; the read waits (the change lands
+// at the next audio block) until the volume is `expect`.
+float LegacyMasterVolume(HMODULE dll, float expect, float set = -1.0f) {
     const auto getInterface = reinterpret_cast<decltype(&SVMS_GetInterface)>(
         GetProcAddress(dll, "SVMS_GetInterface"));
     SVMS_Interface table{};
@@ -273,11 +275,14 @@ float LegacyMasterVolume(HMODULE dll) {
     SVMS_LiveParams live{};
     live.struct_size = sizeof(live);
     live.struct_version = SVMS_STRUCT_VERSION_1;
+    if (set >= 0.0f && table.get_live_params(legacy, &live) == SVMS_RESULT_OK) {
+        live.master_volume = set;
+        table.set_live_params(legacy, SVMS_LIVE_GROUP_MASTER, &live);
+    }
     float volume = -1.0f;
-    // Applied at the next audio block: give the fake device a moment.
-    for (int i = 0; i < 100 && volume != 0.25f; ++i) {
+    for (int i = 0; i < 100 && volume != expect; ++i) {
         if (table.get_live_params(legacy, &live) == SVMS_RESULT_OK) volume = live.master_volume;
-        if (volume != 0.25f) Sleep(10);
+        if (volume != expect) Sleep(10);
     }
     table.destroy_session(legacy);
     return volume;
@@ -291,7 +296,7 @@ void SettingsOnSharedEngine(HMODULE dll) {
     // SetLiveKeyApplies
     CHECK(SVMS_Set(s, "synth.master_volume", "0.25") == SVMS_RESULT_OK);
     CHECK(GetText(s, "synth.master_volume") == "0.25");
-    CHECK(LegacyMasterVolume(dll) == 0.25f);
+    CHECK(LegacyMasterVolume(dll, 0.25f) == 0.25f);
     CHECK(SVMS_Set(s, "reverb.mix", "0.5") == SVMS_RESULT_OK);
     CHECK(GetText(s, "reverb.mix") == "0.5");
     CHECK(SVMS_Set(s, "synth.max_voices", "512") == SVMS_RESULT_OK);
@@ -640,6 +645,24 @@ void RestartOnSharedEngine(HMODULE dll) {
     CHECK(GetText(s, "synth.large_pages") == "true");
     send(0x7F3C90u);
     CHECK(ActiveVoicesSoon(s) > 0.0);
+
+    // LiveSettingSurvivesRestart: what plays now comes back after a restart.
+    CHECK(SVMS_Set(s, "synth.master_volume", "0.25") == SVMS_RESULT_OK);
+    RunAction(s, "restart", "{\"mode\": \"hard\"}", &r);
+    CHECK(r == SVMS_RESULT_OK);
+    CHECK(LegacyMasterVolume(dll, 0.25f) == 0.25f);
+
+    // SetAfterOutsideChange: the configurator moved the value meanwhile.
+    CHECK(LegacyMasterVolume(dll, 0.5f, 0.5f) == 0.5f);
+    CHECK(SVMS_Set(s, "synth.master_volume", "0.25") == SVMS_RESULT_OK);
+    CHECK(LegacyMasterVolume(dll, 0.25f) == 0.25f);
+
+    // RunWithoutBuffer: the action runs once and its own result comes back.
+    CHECK(SVMS_Set(s, "synth.render_threads", "3") == SVMS_RESULT_RESTART_REQUIRED);
+    uint32_t bytes = 0;
+    CHECK(SVMS_Run(s, "restart", nullptr, nullptr, &bytes) == SVMS_RESULT_OK && bytes > 0u);
+    out = RunAction(s, "restart", nullptr, &r);
+    CHECK(r == SVMS_RESULT_OK && out.is_object() && out["applied"].empty());
 
     // Restart arguments
     RunAction(s, "restart", "{\"mode\": 2}", &r);

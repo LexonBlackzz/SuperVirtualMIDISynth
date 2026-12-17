@@ -814,6 +814,19 @@ public:
         volatile RuntimeLinkDocumentV1* d =
             reinterpret_cast<RuntimeLinkDocumentV1*>(mapping_ + offset);
         char* data = reinterpret_cast<char*>(mapping_ + offset) + sizeof(RuntimeLinkDocumentV1);
+        // A client that gave up (or died) may have left a request the host
+        // still works on; its answer would land on top of ours.
+        for (const uint32_t start = GetTickCount();
+             d->requestId != 0u && (d->processedId != d->requestId ||
+                                    d->processedToken != d->requestToken);) {
+            if (HostProcessGone() ||
+                static_cast<int32_t>(GetTickCount() - start) >= static_cast<int32_t>(timeoutMs)) {
+                const bool gone = HostProcessGone();
+                ReleaseMutex(hMutex_);
+                return gone ? DocumentStatus::HostGone : DocumentStatus::Busy;
+            }
+            Sleep(1);
+        }
         const uint32_t requestId = requestCounter_++;
         d->op = op;
         std::memset(const_cast<char*>(d->name), 0, sizeof(RuntimeLinkDocumentV1::name));

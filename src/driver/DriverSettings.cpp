@@ -72,17 +72,22 @@ uint32_t EngineRestart(bool hard, std::vector<std::string>& applied,
                        std::vector<std::string>& needHard) {
     applied.clear();
     needHard.clear();
+    // Closed first: a Set landing after the snapshot would be lost.
+    if (!CloseEngineGate()) return SVMS_RESULT_BUSY;
     std::vector<std::string> pending, unsaved;
-    json changes = json::object();
+    json document;
     json unsavedValues = json::object();
     {
         std::lock_guard<std::mutex> guard(g_settingsMutex);
         Driver* driver = g_driver;
-        if (!driver) return SVMS_RESULT_NOT_INITIALIZED;
+        if (!driver) {
+            OpenEngineGate();
+            return SVMS_RESULT_NOT_INITIALIZED;
+        }
         Seed(*driver);
+        document = g_settings;
         for (const std::string& key : g_pendingRestart) {
             pending.push_back(key);
-            SetValueAtKey(changes, key, ValueAtKey(g_settings, key));
             if (NeedsHardRestart(key)) needHard.push_back(key);
         }
         for (const std::string& key : g_unsaved) {
@@ -90,10 +95,11 @@ uint32_t EngineRestart(bool hard, std::vector<std::string>& applied,
             SetValueAtKey(unsavedValues, key, ValueAtKey(g_settings, key));
         }
     }
-    if (!hard && !needHard.empty()) return SVMS_RESULT_RESTART_REQUIRED;
-    if (!hard && pending.empty()) return SVMS_RESULT_OK;
+    if ((!hard && !needHard.empty()) || (!hard && pending.empty())) {
+        OpenEngineGate();
+        return needHard.empty() ? SVMS_RESULT_OK : SVMS_RESULT_RESTART_REQUIRED;
+    }
 
-    if (!CloseEngineGate()) return SVMS_RESULT_BUSY;
     // A front end closing the engine holds this lock while it waits for the
     // RuntimeLink thread, which may be the one asking for this restart.
     bool locked = false;
@@ -109,9 +115,11 @@ uint32_t EngineRestart(bool hard, std::vector<std::string>& applied,
     if (!driver || !driver->initialized) {
         result = SVMS_RESULT_NOT_INITIALIZED;
     } else {
+        // The whole document, not only the waiting keys: live values set
+        // since the start play on after the restart.
         const EngineConfig before = driver->RunningConfig();
         EngineConfig next = before;
-        if (!ApplyConfigJsonText(changes.dump(), next)) {
+        if (!ApplyConfigJsonText(document.dump(), next)) {
             result = SVMS_RESULT_INVALID_ARGUMENT;
         } else {
             LOG("Engine restart (%s): %zu key(s)", hard ? "hard" : "soft", pending.size());
@@ -181,7 +189,9 @@ uint32_t EngineSetSetting(const std::string& key, const std::string& valueJson) 
     Seed(*driver);
     const uint8_t core = driver->RunningConfig().v4Core ? kCoreV4 : kCoreV3;
     if ((row->cores & core) == 0u) return SVMS_RESULT_UNSUPPORTED;
-    if (ValueAtKey(g_settings, key) == value)
+    // A live value may have moved elsewhere (the configurator) since this
+    // document saw it, so only restart keys skip a repeat.
+    if (!row->encode && ValueAtKey(g_settings, key) == value)
         return g_pendingRestart.count(key) ? SVMS_RESULT_RESTART_REQUIRED : SVMS_RESULT_OK;
 
     RLResult result = RLResult::RestartRequired;

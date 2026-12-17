@@ -13,6 +13,7 @@
 // No in-process restart on the XP build: the gate is never there.
 #define SVMS_ENGINE_ENTER_OR_RETURN(value) ((void)0)
 #define SVMS_ENGINE_ENTER_WAIT() ((void)0)
+namespace svms { struct EngineStepOut {}; }
 #else
 
 #include <atomic>
@@ -73,6 +74,32 @@ public:
 private:
     EngineGateSlot& slot_;
     bool open_ = false;
+};
+
+// Leaves the gate for a scope inside a front-end call, then comes back in
+// (waiting out a restart). Shutting the engine down joins the link thread,
+// which may be the one restarting: inside the gate that would wait forever.
+class EngineStepOut {
+public:
+    EngineStepOut() : slot_(ThisThreadGateSlot()),
+                      depth_(slot_.depth.load(std::memory_order_relaxed)) {
+        slot_.depth.store(0u, std::memory_order_release);
+    }
+    ~EngineStepOut() {
+        for (;;) {
+            slot_.depth.store(depth_, std::memory_order_relaxed);
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            if (depth_ == 0u || !g_engineGateClosed.load(std::memory_order_relaxed)) return;
+            slot_.depth.store(0u, std::memory_order_release);
+            while (g_engineGateClosed.load(std::memory_order_acquire)) Sleep(1);
+        }
+    }
+    EngineStepOut(const EngineStepOut&) = delete;
+    EngineStepOut& operator=(const EngineStepOut&) = delete;
+
+private:
+    EngineGateSlot& slot_;
+    const uint32_t depth_;
 };
 
 // Closes the gate and waits until no other thread is inside. False (gate

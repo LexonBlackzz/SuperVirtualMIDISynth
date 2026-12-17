@@ -908,6 +908,19 @@ SVMS_Result SVMS_CALL SVMS_GetMetric(SVMS_Session handle, const char* id, double
     return SVMS_RESULT_OK;
 }
 
+// An action runs on every call, so a NULL buffer does not ask for the size
+// first: the action runs, its own result comes back, and *inoutBytes says how
+// big its output was.
+static SVMS_Result RunOutput(const std::string& text, SVMS_Result r, char* outJson,
+                             uint32_t* inoutBytes) {
+    if (!outJson) {
+        *inoutBytes = static_cast<uint32_t>(text.size() + 1u);
+        return r;
+    }
+    const SVMS_Result copied = svms::api::CopyText(text, outJson, inoutBytes);
+    return copied == SVMS_RESULT_OK ? r : copied;
+}
+
 SVMS_Result SVMS_CALL SVMS_Run(SVMS_Session handle, const char* name, const char* argsJson,
                                char* outJson, uint32_t* inoutBytes) {
     const auto session = FindApiSession(handle);
@@ -918,8 +931,7 @@ SVMS_Result SVMS_CALL SVMS_Run(SVMS_Session handle, const char* name, const char
         const SVMS_Result r = svms::api::RemoteCall(*session, svms::api::RemoteOp::Run, name,
                                                     argsJson ? argsJson : "", text);
         if (r != SVMS_RESULT_OK && r != SVMS_RESULT_RESTART_REQUIRED) return r;
-        const SVMS_Result copied = svms::api::CopyText(text, outJson, inoutBytes);
-        return copied == SVMS_RESULT_OK ? r : copied;
+        return RunOutput(text, r, outJson, inoutBytes);
     }
     const nlohmann::json args = argsJson && *argsJson
         ? nlohmann::json::parse(argsJson, nullptr, false) : nlohmann::json::object();
@@ -927,9 +939,8 @@ SVMS_Result SVMS_CALL SVMS_Run(SVMS_Session handle, const char* name, const char
     nlohmann::json out;
     const SVMS_Result r = svms::api::RunAction(*session, name, args, out);
     if (r != SVMS_RESULT_OK && r != SVMS_RESULT_RESTART_REQUIRED) return r;
-    const SVMS_Result copied = svms::api::CopyText(
-        out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), outJson, inoutBytes);
-    return copied == SVMS_RESULT_OK ? r : copied;
+    return RunOutput(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), r,
+                     outJson, inoutBytes);
 }
 
 // The schema is the engine's own table: session 0 asks without opening one.

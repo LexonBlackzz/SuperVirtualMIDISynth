@@ -271,7 +271,9 @@ static DWORD64 timeGetTime64(void) {
  *
  *  Text output: pass the buffer and its size in *inout_bytes; NULL asks for
  *  the size. A short buffer returns SVMS_RESULT_BUFFER_TOO_SMALL with the
- *  needed size (including the terminating NUL).
+ *  needed size (including the terminating NUL). SVMS_Run runs the action on
+ *  every call: with NULL it runs, returns the action's result and the output
+ *  size; 64 KiB holds any action's output.
  *
  *  Compatibility: an unknown key, metric or action returns
  *  SVMS_RESULT_UNSUPPORTED. Keys never change meaning and exports are never

@@ -34,6 +34,7 @@ void MaybeShutdownDriver() {
         g_nativeOwners.load(std::memory_order_acquire) != 0u ||
         g_kdmapiInitialized.load(std::memory_order_acquire))
         return;
+    svms::EngineStepOut stepOut;
     EnterCriticalSection(&g_frontendLock);
     if (g_winmmOwners.load(std::memory_order_acquire) == 0u &&
         g_nativeOwners.load(std::memory_order_acquire) == 0u &&

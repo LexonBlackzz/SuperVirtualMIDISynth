@@ -98,6 +98,9 @@ two calls, so give the buffer some room and retry on `BUFFER_TOO_SMALL`.
 `SVMS_Run(session, name, args_json, out_json, &bytes)` runs a named action
 with JSON arguments and returns a JSON result: `"reset_voices"`,
 `"reload_soundfont"`, `"recording.start"` and the others the schema lists.
+Every call runs the action, so there is no size query: with a NULL buffer it
+runs, returns the action's result and sets `bytes` to the output size. A
+64 KiB buffer holds any action's output.
 
 `"restart"` applies the settings that wait for a restart and returns
 `{"applied": [keys], "need_hard": [keys]}`:
@@ -133,8 +136,9 @@ host, which may know more than the client.
 ## Text buffers
 
 Pass the buffer and its size in `*inout_bytes`; a NULL buffer asks for the
-size. A short buffer returns `SVMS_RESULT_BUFFER_TOO_SMALL` with the size
-needed, terminating NUL included.
+size (`SVMS_Run` is the exception, see Actions). A short buffer returns
+`SVMS_RESULT_BUFFER_TOO_SMALL` with the size needed, terminating NUL
+included.
 
 ## Example
 

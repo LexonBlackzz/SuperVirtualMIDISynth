@@ -1493,6 +1493,14 @@ if(SVMS_BUILD_TESTS)
     add_test(NAME svms_v3_telemetry_abi_smoke
              COMMAND svms_v3_telemetry_abi_smoke "$<TARGET_FILE:svmsynth>")
 
+    add_executable(svms_v3_runtime_link_document tests/RuntimeLinkDocumentTests.cpp)
+    target_compile_definitions(svms_v3_runtime_link_document PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+    target_include_directories(svms_v3_runtime_link_document PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME svms_v3_runtime_link_document COMMAND svms_v3_runtime_link_document)
+    set_tests_properties(svms_v3_runtime_link_document PROPERTIES RUN_SERIAL TRUE)
+
     add_executable(svms_v3_runtime_link_abi_smoke
         tests/RuntimeLinkABISmoke.cpp)
     target_compile_definitions(svms_v3_runtime_link_abi_smoke PRIVATE
