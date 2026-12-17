@@ -118,7 +118,58 @@ SVMS_Result OpenOffline(const json& options, ApiSession& session) {
     }
     session.sampleRate = cfg.sampleRate;
     session.maxBlockFrames = config.max_block_frames;
-    session.settings = std::move(nested);
+    session.settings = json::parse(MakeConfigJsonText(cfg));
+    return SVMS_RESULT_OK;
+}
+
+SVMS_Result GetSessionSetting(ApiSession& session, const std::string& key, std::string& out) {
+    if (!FindSettingRow(key)) return SVMS_RESULT_UNSUPPORTED;
+    std::lock_guard<std::mutex> guard(session.mutex);
+    out = ValueAtKey(session.settings, key).dump();
+    return SVMS_RESULT_OK;
+}
+
+// An offline session swaps its SoundFont stack and channel pins between
+// renders; every other key waits for the session's restart.
+SVMS_Result SetSessionSetting(ApiSession& session, const std::string& key,
+                              const std::string& text) {
+    const json value = json::parse(text, nullptr, false);
+    if (value.is_discarded()) return SVMS_RESULT_INVALID_ARGUMENT;
+    const SettingRow* row = FindSettingRow(key);
+    if (!row) return SVMS_RESULT_UNSUPPORTED;
+    if (!SettingValueFits(*row, value)) return SVMS_RESULT_INVALID_ARGUMENT;
+    std::lock_guard<std::mutex> guard(session.mutex);
+    json next = session.settings;
+    SetValueAtKey(next, key, value);
+    EngineConfig cfg = EngineConfig::Default();
+    if (!ApplyConfigJsonText(next.dump(), cfg)) return SVMS_RESULT_INVALID_ARGUMENT;
+    if (ValueAtKey(session.settings, key) == value)
+        return session.pendingRestart.count(key) ? SVMS_RESULT_RESTART_REQUIRED
+                                                 : SVMS_RESULT_OK;
+    if (key == "synth.soundfont" || key == "synth.soundfonts") {
+        const std::vector<std::wstring> fonts = ResolveV3SoundFontPaths(cfg);
+        if (fonts.empty()) return SVMS_RESULT_LOAD_FAILED;
+        if (!session.table.set_offline_soundfonts) return SVMS_RESULT_UNSUPPORTED;
+        std::vector<std::string> paths;
+        for (const std::wstring& font : fonts) paths.push_back(WideToUtf8Path(font));
+        std::vector<const char*> list;
+        for (const std::string& path : paths) list.push_back(path.c_str());
+        if (session.table.set_offline_soundfonts(session.inner, list.data(),
+                static_cast<uint32_t>(list.size())) != SVMS_RESULT_OK)
+            return SVMS_RESULT_LOAD_FAILED;
+    } else if (key == "synth.soundfont_channels") {
+        if (!session.table.set_offline_channel_soundfont) return SVMS_RESULT_UNSUPPORTED;
+        for (uint32_t ch = 0; ch < 16u; ++ch) {
+            const SVMS_Result r = session.table.set_offline_channel_soundfont(
+                session.inner, ch, cfg.soundFontChannels[ch]);
+            if (r != SVMS_RESULT_OK) return r;
+        }
+    } else {
+        session.settings = std::move(next);
+        session.pendingRestart.insert(key);
+        return SVMS_RESULT_RESTART_REQUIRED;
+    }
+    session.settings = std::move(next);
     return SVMS_RESULT_OK;
 }
 
@@ -392,21 +443,24 @@ SVMS_Result SVMS_CALL SVMS_Get(SVMS_Session handle, const char* key, char* outJs
     const auto session = FindApiSession(handle);
     if (!session) return SVMS_RESULT_NOT_INITIALIZED;
     if (!key || !inoutBytes) return SVMS_RESULT_INVALID_ARGUMENT;
+    std::string text;
+    SVMS_Result result = SVMS_RESULT_UNSUPPORTED;
+    if (session->kind == SVMS_OPEN_OFFLINE)
+        result = svms::api::GetSessionSetting(*session, key, text);
 #if !defined(SVMS_XP_COMPAT)
-    if (session->kind == SVMS_OPEN_SHARED) {
-        std::string text;
-        const uint32_t result = svms::EngineGetSetting(key, text);
-        if (result != SVMS_RESULT_OK) return static_cast<SVMS_Result>(result);
-        return svms::api::CopyText(text, outJson, inoutBytes);
-    }
+    if (session->kind == SVMS_OPEN_SHARED)
+        result = static_cast<SVMS_Result>(svms::EngineGetSetting(key, text));
 #endif
-    return SVMS_RESULT_UNSUPPORTED;
+    if (result != SVMS_RESULT_OK) return result;
+    return svms::api::CopyText(text, outJson, inoutBytes);
 }
 
 SVMS_Result SVMS_CALL SVMS_Set(SVMS_Session handle, const char* key, const char* valueJson) {
     const auto session = FindApiSession(handle);
     if (!session) return SVMS_RESULT_NOT_INITIALIZED;
     if (!key || !valueJson) return SVMS_RESULT_INVALID_ARGUMENT;
+    if (session->kind == SVMS_OPEN_OFFLINE)
+        return svms::api::SetSessionSetting(*session, key, valueJson);
 #if !defined(SVMS_XP_COMPAT)
     if (session->kind == SVMS_OPEN_SHARED)
         return static_cast<SVMS_Result>(svms::EngineSetSetting(key, valueJson));

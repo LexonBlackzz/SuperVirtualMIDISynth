@@ -12,6 +12,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace svms::api {
@@ -23,6 +25,7 @@ struct ApiSession {
     // Offline sessions: their own settings (nested config.json layout),
     // timed events waiting for SVMS_Render, and the render clock.
     nlohmann::json settings = nlohmann::json::object();
+    std::set<std::string> pendingRestart;  // keys stored for the next restart
     struct Pending {
         uint64_t frame;
         uint32_t message;

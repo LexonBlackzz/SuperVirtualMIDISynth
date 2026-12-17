@@ -341,6 +341,48 @@ void SettingsOnSharedEngine(HMODULE dll) {
     CHECK(SVMS_Set(s, "reverb.mix", "0.1") == SVMS_RESULT_NOT_INITIALIZED);
 }
 
+// ---- settings on an offline session ---------------------------------------
+
+bool RendersANote(SVMS_Session s) {
+    uint64_t now = 0;
+    SVMS_GetClock(s, &now);
+    const SVMS_TimedEvent events[2] = {{now, 0x7F3C90u, 0u}, {now + 100000000u, 0x003C80u, 0u}};
+    if (SVMS_SendTimedBatch(s, events, 2u) != SVMS_RESULT_OK) return false;
+    std::vector<float> left(4800), right(4800);
+    if (SVMS_Render(s, left.data(), right.data(), 4800u) != SVMS_RESULT_OK) return false;
+    std::vector<float> l2(48000), r2(48000);
+    SVMS_Render(s, l2.data(), r2.data(), 48000u);  // let it ring out
+    return Peak(left) > 1e-3f;
+}
+
+void SettingsOnOfflineSession() {
+    const SVMS_Session s = OpenOffline("");
+    if (!s) return;
+    // OfflineSoundFontStackBySet
+    const std::string second = g_dir + "second.sf2";
+    CHECK(CopyFileA(g_sf2.c_str(), second.c_str(), FALSE) != 0);
+    const std::string two = "[\"" + JsonPath(g_sf2) + "\", \"" + JsonPath(second) + "\"]";
+    CHECK(SVMS_Set(s, "synth.soundfonts", two.c_str()) == SVMS_RESULT_OK);
+    CHECK(RendersANote(s));
+    const std::string missing = "[\"" + JsonPath(g_dir + "missing.sf2") + "\"]";
+    CHECK(SVMS_Set(s, "synth.soundfonts", missing.c_str()) == SVMS_RESULT_LOAD_FAILED);
+    CHECK(RendersANote(s));
+    const nlohmann::json stack = nlohmann::json::parse(GetText(s, "synth.soundfonts"), nullptr, false);
+    CHECK(stack.is_array() && stack.size() == 2u);
+    const std::string channels = "[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2]";
+    CHECK(SVMS_Set(s, "synth.soundfont_channels", channels.c_str()) == SVMS_RESULT_OK);
+    CHECK(RendersANote(s));
+    // OfflineRestartKeyPending
+    CHECK(SVMS_Set(s, "synth.max_voices", "64") == SVMS_RESULT_RESTART_REQUIRED);
+    CHECK(GetText(s, "synth.max_voices") == "64");
+    CHECK(GetText(s, "audio.sample_rate") == "48000");
+    CHECK(SVMS_Set(s, "reverb.mix", "2.0") == SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(SVMS_Set(s, "future.key", "1") == SVMS_RESULT_UNSUPPORTED);
+    // OfflineSaveUnsupported
+    CHECK(SVMS_Save(s) == SVMS_RESULT_UNSUPPORTED);
+    CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -365,6 +407,8 @@ int main(int argc, char** argv) {
         UnknownOpenKeyIgnored();
     } else if (mode == "settings") {
         SettingsOnSharedEngine(dll);
+    } else if (mode == "offline") {
+        SettingsOnOfflineSession();
     } else if (mode == "schema") {
         GetSchemaThroughDll();
     } else {
