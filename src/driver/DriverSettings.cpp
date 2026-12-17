@@ -120,6 +120,12 @@ uint32_t EngineSaveSettings() {
     return SVMS_RESULT_OK;
 }
 
+std::string EngineRunningCore() {
+    const Driver* driver = g_driver;
+    if (!driver) return std::string();
+    return driver->RunningConfig().v4Core ? "v4" : "v3";
+}
+
 void ForgetEngineSettings() {
     std::lock_guard<std::mutex> guard(g_settingsMutex);
     g_seeded = false;

@@ -683,7 +683,7 @@ set(SVMS_API_CALL_EXPORTS
         SVMS_Open SVMS_Close SVMS_ListHosts SVMS_Render
         SVMS_SendShort SVMS_SendShortBatch SVMS_SendTimedBatch SVMS_SendSysEx
         SVMS_SendMidiStream SVMS_Reset SVMS_Panic SVMS_GetClock
-        SVMS_Get SVMS_Set SVMS_Save SVMS_GetSchema
+        SVMS_Get SVMS_Set SVMS_Save SVMS_GetMetrics SVMS_GetMetric SVMS_GetSchema
 )
 
 # Driver translation units; each starts with driver/DriverInternal.h.
@@ -1517,7 +1517,7 @@ if(SVMS_BUILD_TESTS)
     add_dependencies(svms_api_tests svmsapi)
     target_include_directories(svms_api_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
-    foreach(mode basic schema settings offline)
+    foreach(mode basic schema settings offline metrics)
         add_test(NAME svms_api_${mode}
                  COMMAND svms_api_tests "$<TARGET_FILE:svmsapi>" ${mode})
         set_tests_properties(svms_api_${mode} PROPERTIES TIMEOUT 120)

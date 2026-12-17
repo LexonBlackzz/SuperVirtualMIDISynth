@@ -1,6 +1,7 @@
 #include "synth/SettingsSchema.h"
 
 #include "driver/RuntimeLinkProtocol.h"
+#include "include/svmsapi.h"
 #include "BuildInfo.h"
 #include "synth/Config.h"
 
@@ -286,9 +287,97 @@ const SettingRow kSettings[] = {
     {"diagnostics.debug_output", "Debug output", "Sends log lines to the debugger output.", "Diagnostics", "", B, NA, NA, "", BOTH, V0, nullptr},
 };
 
-// Filled in by later parts of the API: the metric and action tables.
+// Filled in by a later part of the API: the action table.
 const MetricRow kMetrics[] = {
-    {"", "", "", 0, V0},
+    {"voices.active", "Active voices", "voices", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.active_voices; }, true},
+    {"voices.free", "Free voices", "voices", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.free_voices; }, true},
+    {"voices.max", "Voice limit", "voices", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.max_voices; }, false},
+    {"voices.releasing", "Releasing voices", "voices", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.releasing_voices; }, false},
+    {"voices.effective", "Effective voices", "voices", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.effective_voices; }, false},
+    {"voices.effective_peak", "Effective voices (peak)", "voices", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.effective_voices_peak; }, false},
+    {"voices.steals", "Voice steals", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.voice_steals); }, true},
+    {"voices.configured", "Voices started", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.configured_voices); }, false},
+    {"voices.retired", "Voices retired", "count", V3, V0, [](const SVMS_TelemetryV3& t) -> double { return t.retired_count; }, false},
+    {"voices.retired_immediate", "Voices retired at once", "count", V3, V0, [](const SVMS_TelemetryV3& t) -> double { return t.retired_immediate_count; }, false},
+    {"voices.free_top", "Free-list top", "", V3, V0, [](const SVMS_TelemetryV3& t) -> double { return t.free_top; }, false},
+    {"voices.decimation_step", "Decimation step", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.decimation_step; }, false},
+    {"events.submitted", "Events submitted", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.submitted_events); }, true},
+    {"events.accepted", "Events accepted", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.accepted_events); }, false},
+    {"events.dispatched", "Events played", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.dispatched_events); }, false},
+    {"events.note_ons", "Note-ons", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.note_ons); }, false},
+    {"events.matched_regions", "SoundFont regions matched", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.matched_regions); }, false},
+    {"events.late", "Late events", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.late_events); }, false},
+    {"events.late_clamped", "Late events moved to the block start", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.late_clamped_events); }, false},
+    {"events.dropped", "Events dropped", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.dropped_events); }, false},
+    {"events.shed_note_ons", "Note-ons shed", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.shed_note_ons); }, false},
+    {"events.cc_collapsed", "Controllers collapsed", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.cc_collapsed_events); }, false},
+    {"events.note_merged", "Note-ons merged", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double((uint64_t(t.census.note_merged_events_high) << 32) | t.census.note_merged_events_low); }, false},
+    {"events.stale_note_ons_skipped", "Stale note-ons skipped", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.stale_note_ons_skipped); }, false},
+    {"events.stale_note_offs_compacted", "Stale note-offs compacted", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.stale_note_offs_compacted); }, false},
+    {"events.sequence_gaps", "Sequence gaps", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.sequence_gaps); }, false},
+    {"events.cancelled_submissions", "Cancelled submissions", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.cancelled_submissions); }, false},
+    {"queue.scheduled", "Scheduled events", "events", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.scheduled_events; }, false},
+    {"queue.raw_ingress", "Events waiting for the compiler", "events", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.raw_ingress_count; }, false},
+    {"queue.compiled", "Compiled events waiting", "events", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.compiled_paged_count; }, false},
+    {"queue.backlog", "Scheduler backlog", "events", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.scheduled_backlog_count; }, false},
+    {"cpu.load", "Render load", "%", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.cpu_load_percent; }, false},
+    {"cpu.render_ms", "Render time per block", "ms", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.render_time_ms; }, false},
+    {"cpu.p95", "Render load, 95th percentile", "%", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.callback_p95_percent; }, false},
+    {"cpu.p99", "Render load, 99th percentile", "%", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.callback_p99_percent; }, false},
+    {"cpu.p999", "Render load, 99.9th percentile", "%", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.callback_p999_percent; }, false},
+    {"cpu.scheduler", "Scheduler share", "%", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.scheduler_percent; }, false},
+    {"cpu.event_dispatch", "Event dispatch share", "%", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.event_dispatch_percent; }, false},
+    {"cpu.over_budget_blocks", "Late blocks", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.over_budget_callbacks); }, false},
+    {"cpu.max_consecutive_over_budget", "Late blocks in a row (most)", "blocks", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.max_consecutive_over_budget; }, false},
+    {"audio.sample_rate", "Sample rate", "Hz", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.sample_rate; }, true},
+    {"audio.buffer_frames", "Buffer size", "frames", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.buffer_frames; }, true},
+    {"audio.running", "Audio running", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.audio_running; }, false},
+    {"audio.hresult", "Audio device status", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.audio_hresult; }, false},
+    {"audio.blocks", "Blocks rendered", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return double(t.census.callback_count); }, false},
+    {"output.peak", "Output peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.render_peak; }, false},
+    {"soundfont.loaded", "SoundFont loaded", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.census.soundfont_loaded; }, false},
+    {"limiter.input_peak_l", "Limiter input peak, left", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.limiter_input_peak_l; }, false},
+    {"limiter.input_peak_r", "Limiter input peak, right", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.limiter_input_peak_r; }, false},
+    {"limiter.output_peak_l", "Limiter output peak, left", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.limiter_output_peak_l; }, false},
+    {"limiter.output_peak_r", "Limiter output peak, right", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.limiter_output_peak_r; }, false},
+    {"limiter.gain_reduction_db", "Limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.limiter_gain_reduction_db; }, false},
+    {"channel_limiter.enabled", "Channel limiter on", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_enabled; }, false},
+    {"channel_limiter.0.gr_db", "Channel 1 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[0]; }, false},
+    {"channel_limiter.0.input_peak", "Channel 1 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[0]; }, false},
+    {"channel_limiter.1.gr_db", "Channel 2 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[1]; }, false},
+    {"channel_limiter.1.input_peak", "Channel 2 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[1]; }, false},
+    {"channel_limiter.2.gr_db", "Channel 3 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[2]; }, false},
+    {"channel_limiter.2.input_peak", "Channel 3 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[2]; }, false},
+    {"channel_limiter.3.gr_db", "Channel 4 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[3]; }, false},
+    {"channel_limiter.3.input_peak", "Channel 4 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[3]; }, false},
+    {"channel_limiter.4.gr_db", "Channel 5 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[4]; }, false},
+    {"channel_limiter.4.input_peak", "Channel 5 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[4]; }, false},
+    {"channel_limiter.5.gr_db", "Channel 6 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[5]; }, false},
+    {"channel_limiter.5.input_peak", "Channel 6 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[5]; }, false},
+    {"channel_limiter.6.gr_db", "Channel 7 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[6]; }, false},
+    {"channel_limiter.6.input_peak", "Channel 7 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[6]; }, false},
+    {"channel_limiter.7.gr_db", "Channel 8 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[7]; }, false},
+    {"channel_limiter.7.input_peak", "Channel 8 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[7]; }, false},
+    {"channel_limiter.8.gr_db", "Channel 9 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[8]; }, false},
+    {"channel_limiter.8.input_peak", "Channel 9 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[8]; }, false},
+    {"channel_limiter.9.gr_db", "Channel 10 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[9]; }, false},
+    {"channel_limiter.9.input_peak", "Channel 10 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[9]; }, false},
+    {"channel_limiter.10.gr_db", "Channel 11 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[10]; }, false},
+    {"channel_limiter.10.input_peak", "Channel 11 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[10]; }, false},
+    {"channel_limiter.11.gr_db", "Channel 12 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[11]; }, false},
+    {"channel_limiter.11.input_peak", "Channel 12 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[11]; }, false},
+    {"channel_limiter.12.gr_db", "Channel 13 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[12]; }, false},
+    {"channel_limiter.12.input_peak", "Channel 13 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[12]; }, false},
+    {"channel_limiter.13.gr_db", "Channel 14 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[13]; }, false},
+    {"channel_limiter.13.input_peak", "Channel 14 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[13]; }, false},
+    {"channel_limiter.14.gr_db", "Channel 15 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[14]; }, false},
+    {"channel_limiter.14.input_peak", "Channel 15 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[14]; }, false},
+    {"channel_limiter.15.gr_db", "Channel 16 limiter gain reduction", "dB", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_gain_reduction_db[15]; }, false},
+    {"channel_limiter.15.input_peak", "Channel 16 limiter input peak", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.channel_limiter_input_peak[15]; }, false},
+    {"gpu.mode", "GPU stage mode", "", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.gpu_mode; }, false},
+    {"gpu.share", "GPU share of voices", "%", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.gpu_share_percent; }, false},
+    {"gpu.rows", "GPU voices", "voices", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.gpu_rows; }, false},
+    {"gpu.late_blocks", "Late GPU blocks", "count", BOTH, V0, [](const SVMS_TelemetryV3& t) -> double { return t.gpu_late_blocks; }, false},
 };
 const ActionRow kActions[] = {
     {"", "", "", "", V0},
@@ -342,8 +431,7 @@ const SettingRow* AllSettings(size_t* count) {
 }
 
 const MetricRow* AllMetrics(size_t* count) {
-    const size_t n = sizeof(kMetrics) / sizeof(kMetrics[0]);
-    if (count) *count = kMetrics[n - 1].id[0] ? n : n - 1;
+    if (count) *count = sizeof(kMetrics) / sizeof(kMetrics[0]);
     return kMetrics;
 }
 

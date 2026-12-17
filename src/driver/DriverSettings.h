@@ -14,6 +14,8 @@ uint32_t EngineGetSetting(const std::string& key, std::string& valueJson);
 uint32_t EngineSetSetting(const std::string& key, const std::string& valueJson);
 // Writes the keys set since the last save into config.json; others stay as they are.
 uint32_t EngineSaveSettings();
+// "v3" or "v4": the core the process engine runs; "" when it is not running.
+std::string EngineRunningCore();
 // The engine shut down: the next call reads its settings afresh.
 void ForgetEngineSettings();
 

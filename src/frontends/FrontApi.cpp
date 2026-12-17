@@ -173,6 +173,65 @@ SVMS_Result SetSessionSetting(ApiSession& session, const std::string& key,
     return SVMS_RESULT_OK;
 }
 
+// One telemetry record for any session kind. Offline sessions fill only the
+// counters their engine keeps; `core` is "" when the session cannot tell.
+SVMS_Result ReadTelemetry(ApiSession& session, SVMS_TelemetryV3& t, bool& offline,
+                          std::string& core) {
+    t = SVMS_TelemetryV3{};
+    t.struct_size = sizeof(t);
+    t.struct_version = SVMS_STRUCT_VERSION_1;
+    offline = session.kind == SVMS_OPEN_OFFLINE;
+    if (offline) {
+        if (!session.table.get_offline_telemetry) return SVMS_RESULT_UNSUPPORTED;
+        SVMS_OfflineTelemetry o{};
+        o.struct_size = sizeof(o);
+        o.struct_version = SVMS_STRUCT_VERSION_1;
+        const SVMS_Result r = session.table.get_offline_telemetry(session.inner, &o);
+        if (r != SVMS_RESULT_OK) return r;
+        t.census.active_voices = o.active_voices;
+        t.census.free_voices = o.free_voices;
+        t.census.voice_steals = o.voice_steals;
+        t.census.sample_rate = o.sample_rate;
+        t.census.buffer_frames = o.max_block_frames;
+        t.census.submitted_events = o.submitted_events;
+        core = "v3";
+        return SVMS_RESULT_OK;
+    }
+    if (!session.table.get_telemetry_v3) return SVMS_RESULT_UNSUPPORTED;
+    const SVMS_Result r = session.table.get_telemetry_v3(session.inner, &t);
+    if (r != SVMS_RESULT_OK) return r;
+    core.clear();
+#if !defined(SVMS_XP_COMPAT)
+    if (session.kind == SVMS_OPEN_SHARED) core = EngineRunningCore();
+#endif
+    return SVMS_RESULT_OK;
+}
+
+bool MetricAvailable(const MetricRow& row, bool offline, const std::string& core) {
+    if (offline && !row.offline) return false;
+    if (core.empty()) return true;
+    return (row.cores & (core == "v4" ? kCoreV4 : kCoreV3)) != 0u;
+}
+
+// A comma list of ids; an entry ending in '.' takes every id it starts.
+bool MetricWanted(const char* filter, const std::string& id) {
+    if (!filter || !*filter) return true;
+    const std::string list = filter;
+    size_t start = 0;
+    while (start <= list.size()) {
+        size_t end = list.find(',', start);
+        if (end == std::string::npos) end = list.size();
+        std::string entry = list.substr(start, end - start);
+        entry.erase(0, entry.find_first_not_of(' '));
+        entry.erase(entry.find_last_not_of(' ') + 1);
+        if (!entry.empty() && (entry.back() == '.' ? id.compare(0, entry.size(), entry) == 0
+                                                   : id == entry))
+            return true;
+        start = end + 1;
+    }
+    return false;
+}
+
 SVMS_Result AddOfflineEvents(ApiSession& session, const SVMS_TimedEvent* events,
                              uint32_t count, bool now) {
     std::lock_guard<std::mutex> guard(session.mutex);
@@ -476,6 +535,46 @@ SVMS_Result SVMS_CALL SVMS_Save(SVMS_Session handle) {
         return static_cast<SVMS_Result>(svms::EngineSaveSettings());
 #endif
     return SVMS_RESULT_UNSUPPORTED;
+}
+
+SVMS_Result SVMS_CALL SVMS_GetMetrics(SVMS_Session handle, const char* filter,
+                                      char* outJson, uint32_t* inoutBytes) {
+    const auto session = FindApiSession(handle);
+    if (!session) return SVMS_RESULT_NOT_INITIALIZED;
+    if (!inoutBytes) return SVMS_RESULT_INVALID_ARGUMENT;
+    SVMS_TelemetryV3 t;
+    bool offline = false;
+    std::string core;
+    const SVMS_Result r = svms::api::ReadTelemetry(*session, t, offline, core);
+    if (r != SVMS_RESULT_OK) return r;
+    nlohmann::json metrics = nlohmann::json::object();
+    size_t count = 0;
+    const svms::MetricRow* rows = svms::AllMetrics(&count);
+    for (size_t i = 0; i < count; ++i)
+        if (svms::api::MetricAvailable(rows[i], offline, core) &&
+            svms::api::MetricWanted(filter, rows[i].id))
+            metrics[rows[i].id] = rows[i].read(t);
+    t.soundfont_name[sizeof(t.soundfont_name) - 1] = '\0';
+    const nlohmann::json out{{"core", core}, {"soundfont", std::string(t.soundfont_name)},
+                             {"metrics", std::move(metrics)}};
+    return svms::api::CopyText(out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                               outJson, inoutBytes);
+}
+
+SVMS_Result SVMS_CALL SVMS_GetMetric(SVMS_Session handle, const char* id, double* outValue) {
+    const auto session = FindApiSession(handle);
+    if (!session) return SVMS_RESULT_NOT_INITIALIZED;
+    if (!id || !outValue) return SVMS_RESULT_INVALID_ARGUMENT;
+    const svms::MetricRow* row = svms::FindMetricRow(id);
+    if (!row) return SVMS_RESULT_UNSUPPORTED;
+    SVMS_TelemetryV3 t;
+    bool offline = false;
+    std::string core;
+    const SVMS_Result r = svms::api::ReadTelemetry(*session, t, offline, core);
+    if (r != SVMS_RESULT_OK) return r;
+    if (!svms::api::MetricAvailable(*row, offline, core)) return SVMS_RESULT_UNSUPPORTED;
+    *outValue = row->read(t);
+    return SVMS_RESULT_OK;
 }
 
 // The schema is the engine's own table: session 0 asks without opening one.

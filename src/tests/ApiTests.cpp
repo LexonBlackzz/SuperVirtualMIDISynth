@@ -383,6 +383,92 @@ void SettingsOnOfflineSession() {
     CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
 }
 
+// ---- metrics ---------------------------------------------------------------
+
+bool LegacyTelemetry(HMODULE dll, SVMS_TelemetryV3& out) {
+    const auto getInterface = reinterpret_cast<decltype(&SVMS_GetInterface)>(
+        GetProcAddress(dll, "SVMS_GetInterface"));
+    SVMS_Interface table{};
+    if (!getInterface ||
+        getInterface(SVMS_ABI_VERSION_1, sizeof(table), &table) != SVMS_RESULT_OK)
+        return false;
+    SVMS_Session legacy = 0;
+    if (table.create_session(nullptr, &legacy) != SVMS_RESULT_OK) return false;
+    out = SVMS_TelemetryV3{};
+    out.struct_size = sizeof(out);
+    out.struct_version = SVMS_STRUCT_VERSION_1;
+    const bool ok = table.get_telemetry_v3(legacy, &out) == SVMS_RESULT_OK;
+    table.destroy_session(legacy);
+    return ok;
+}
+
+nlohmann::json Metrics(SVMS_Session s, const char* filter) {
+    uint32_t bytes = 0;
+    if (SVMS_GetMetrics(s, filter, nullptr, &bytes) != SVMS_RESULT_BUFFER_TOO_SMALL)
+        return nullptr;
+    std::string text(bytes, '\0');
+    if (SVMS_GetMetrics(s, filter, &text[0], &bytes) != SVMS_RESULT_OK) return nullptr;
+    return nlohmann::json::parse(text.c_str(), nullptr, false);
+}
+
+void MetricsOnSharedEngine(HMODULE dll) {
+    SVMS_Session s = 0;
+    CHECK(SVMS_Open(SVMS_OPEN_SHARED, nullptr, &s) == SVMS_RESULT_OK);
+    if (!s) return;
+    const uint32_t chord[3] = {0x7F3C90u, 0x7F4090u, 0x7F4390u};
+    CHECK(SVMS_SendShortBatch(s, chord, 3u) == SVMS_RESULT_OK);
+    Sleep(300);
+
+    // MetricsMatchLegacyTelemetry: held looping notes keep the count still.
+    SVMS_TelemetryV3 legacy{};
+    CHECK(LegacyTelemetry(dll, legacy));
+    double active = -1.0, maxVoices = -1.0;
+    CHECK(SVMS_GetMetric(s, "voices.active", &active) == SVMS_RESULT_OK);
+    CHECK(SVMS_GetMetric(s, "voices.max", &maxVoices) == SVMS_RESULT_OK);
+    CHECK(active == legacy.census.active_voices);
+    CHECK(active >= 3.0);
+    CHECK(maxVoices == legacy.max_voices);
+
+    // MetricsFilterPrefix
+    const nlohmann::json voices = Metrics(s, "voices.,cpu.load");
+    CHECK(voices.is_object() && voices["metrics"].is_object() && !voices["metrics"].empty());
+    if (voices.is_object()) {
+        CHECK(voices["core"] == "v3");
+        for (auto it = voices["metrics"].begin(); it != voices["metrics"].end(); ++it)
+            CHECK(it.key().rfind("voices.", 0) == 0 || it.key() == "cpu.load");
+        CHECK(voices["metrics"].contains("cpu.load"));
+    }
+
+    // SchemaListsEveryEmittedMetric
+    uint32_t bytes = 0;
+    SVMS_GetSchema(0, nullptr, nullptr, &bytes);
+    std::string text(bytes, '\0');
+    CHECK(SVMS_GetSchema(0, nullptr, &text[0], &bytes) == SVMS_RESULT_OK);
+    const nlohmann::json schema = nlohmann::json::parse(text.c_str(), nullptr, false);
+    std::vector<std::string> known;
+    if (schema.is_object())
+        for (const auto& row : schema["metrics"]) known.push_back(row["id"]);
+    const nlohmann::json all = Metrics(s, nullptr);
+    CHECK(all.is_object() && all["metrics"].size() > 20u);
+    if (all.is_object())
+        for (auto it = all["metrics"].begin(); it != all["metrics"].end(); ++it)
+            CHECK(std::find(known.begin(), known.end(), it.key()) != known.end());
+
+    // UnknownMetricUnsupported
+    double v = 0.0;
+    CHECK(SVMS_GetMetric(s, "future.metric", &v) == SVMS_RESULT_UNSUPPORTED);
+    CHECK(SVMS_GetMetric(s, "voices.active", nullptr) == SVMS_RESULT_INVALID_ARGUMENT);
+    CHECK(SVMS_Panic(s) == SVMS_RESULT_OK);
+    CHECK(SVMS_Close(s) == SVMS_RESULT_OK);
+
+    // Offline sessions report what their engine counts.
+    const SVMS_Session offline = OpenOffline("");
+    if (!offline) return;
+    CHECK(SVMS_GetMetric(offline, "audio.sample_rate", &v) == SVMS_RESULT_OK && v == 48000.0);
+    CHECK(SVMS_GetMetric(offline, "cpu.load", &v) == SVMS_RESULT_UNSUPPORTED);
+    CHECK(SVMS_Close(offline) == SVMS_RESULT_OK);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -409,6 +495,8 @@ int main(int argc, char** argv) {
         SettingsOnSharedEngine(dll);
     } else if (mode == "offline") {
         SettingsOnOfflineSession();
+    } else if (mode == "metrics") {
+        MetricsOnSharedEngine(dll);
     } else if (mode == "schema") {
         GetSchemaThroughDll();
     } else {

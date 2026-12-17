@@ -16,6 +16,9 @@
 namespace svms {
 
 struct RuntimeLinkCommandV2;
+} // namespace svms
+struct SVMS_TelemetryV3;
+namespace svms {
 
 enum class SettingType : uint8_t { Bool, Int, Float, Enum, String, List, Object };
 
@@ -44,12 +47,16 @@ struct SettingRow {
     SettingEncoder encode;     // nullptr = applies at the next restart
 };
 
+// A metric is read from the engine's telemetry record, so its number is the
+// one the older telemetry calls report.
 struct MetricRow {
     const char* id;
     const char* label;
     const char* unit;
     uint8_t cores;
     const char* since;
+    double (*read)(const SVMS_TelemetryV3& t);
+    bool offline;              // offline sessions fill it too
 };
 
 struct ActionRow {
