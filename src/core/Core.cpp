@@ -21,6 +21,7 @@
 #include "render/Envelope.h"
 #include "render/PhaseRotation.h"
 #include "render/RenderCap.h"
+#include "render/VoiceFilter.h"
 #include "synth/ChannelCache.h"
 #include "synth/Tuning.h"
 
@@ -314,6 +315,70 @@ struct Core::Impl {
             it->second = sum > 0.0 ? float(std::sqrt(diff / sum) / (2.0 * 3.14159265358979323846)) : 0.0f;
         }
         in.bright = it->second;
+    }
+    // A filtered voice takes a low-rate tail with its low-pass rebuilt for the
+    // lower rate.  Built at launch (the serial plan), read by the render jobs;
+    // never shrinks, so indices stay valid.  Voice::lowFilter holds the index
+    // and, in its top two bits, the rate the voice's z1/z2 (and fa0/fb1/fb2)
+    // are at: 0 full, 1 half, 2 quarter.
+    static constexpr uint32_t kRateShift = 30u, kLowFilterIndex = (1u << kRateShift) - 1u;
+    static constexpr uint32_t kMaxWarm = 512u;   // a filter that rings longer keeps the full rate
+    struct LowFilter {
+        float a0[3], b1[3], b2[3];   // [0] full, [1] half, [2] quarter rate
+        uint32_t warm[3];            // inputs that settle the state (to 1e-4) at that rate
+        bool ok;
+    };
+    std::vector<LowFilter> lowFilters;
+    std::unordered_map<uint32_t, uint32_t> lowFilterAt;
+    uint32_t LowFilterFor(int16_t fc, int16_t q) {
+        const auto [it, fresh] = lowFilterAt.try_emplace(uint32_t(uint16_t(fc)) << 16 | uint16_t(q), uint32_t(lowFilters.size()));
+        if (fresh) {
+            LowFilter lf{};
+            lf.ok = lowFilters.size() < kLowFilterIndex;
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                const PreparedVoiceFilter p = PrepareVoiceLowPass(uint8_t(FilterType::LowPass2Pole), fc, q, cfg.sampleRate >> i);
+                lf.a0[i] = p.a0; lf.b1[i] = p.b1; lf.b2[i] = p.b2;
+                // The slowest pole of z^2 + b1 z + b2 sets how long the state remembers.
+                const double b1 = p.b1, b2 = p.b2, disc = b1 * b1 - 4.0 * b2;
+                const double radius = disc < 0.0 ? std::sqrt(b2) : (std::fabs(b1) + std::sqrt(disc)) * 0.5;
+                const double n = radius > 0.0 && radius < 1.0 ? std::ceil(std::log(1e-4) / std::log(radius)) : 1e9;
+                lf.warm[i] = uint32_t((std::min)(n, 1e9)) + 2u;
+                lf.ok = lf.ok && p.enabled && lf.warm[i] <= kMaxWarm;
+            }
+            lowFilters.push_back(lf);
+        }
+        return it->second;
+    }
+    // Moves a filtered voice to rate `to` (0 full, 1 half, 2 quarter): its
+    // coefficients for that rate, and the state that rate's filter would have
+    // after the inputs just before the cursor (the low-pass reads the
+    // interpolated sample before the envelope, so they are known).  The run
+    // starts from the state a constant first input would leave and is long
+    // enough for that start to fade.  Looking back never wraps a loop.
+    void MoveFilter(Voice& v, uint32_t to) const {
+        const LowFilter& lf = lowFilters[v.lowFilter & kLowFilterIndex];
+        const float a0 = lf.a0[to], b1 = lf.b1[to], b2 = lf.b2[to];
+        const float* src = Samples(v) + v.start;
+        const uint64_t step = uint64_t(double(v.step) * double(1u << to) * 4294967296.0);
+        const uint32_t n = lf.warm[to], last = v.end ? v.end - 1u : 0u;
+        auto input = [&](uint32_t k) {
+            const uint64_t back = step * k;
+            const uint64_t p = v.pos > back ? v.pos - back : 0u;
+            const uint32_t i = (std::min)(uint32_t(p >> 32), last), j = (std::min)(i + 1u, last);
+            const float w = float(uint32_t(p) >> 8) * (1.0f / 16777216.0f);
+            return src[i] + (src[j] - src[i]) * w;
+        };
+        const float x0 = input(n);
+        float z1 = (1.0f - a0) * x0, z2 = (a0 - b2) * x0;
+        for (uint32_t k = n; k >= 1u; --k) {
+            const float x = input(k);
+            const float y = x * a0 + z1;
+            z1 = x * (2.0f * a0) + z2 - b1 * y;
+            z2 = x * a0 - b2 * y;
+        }
+        v.z1 = z1; v.z2 = z2;
+        v.fa0 = a0; v.fb1 = b1; v.fb2 = b2;
+        v.lowFilter = (v.lowFilter & kLowFilterIndex) | to << kRateShift;
     }
     const float* Samples(const Voice& v) const { return (v.flags & kUnrolled) ? unroll.data() : storeData; }
     void Unroll(VoiceInit& in) {
@@ -727,11 +792,13 @@ struct Core::Impl {
         v.gainR = in.gainR;
         v.fa0 = in.fa0; v.fb1 = in.fb1; v.fb2 = in.fb2;
         v.bright = in.bright;
+        v.lowFilter = UINT32_MAX;
         v.channel = channel;
         v.key = key;
         v.velocity = velocity;
         v.flags = uint8_t((in.filter && !(performance && in.openFilter) ? kFilter : 0u) | (in.loopMode == 3u ? kReleaseKillsLoop : 0u) |
                           (in.unrolled ? kUnrolled : 0u) | (in.sharpFilter ? kSharpFilter : 0u));
+        if ((v.flags & kFilter) && lowRateMax > 0.0f) v.lowFilter = LowFilterFor(in.fc, in.q);
         if (in.delay) { v.stage = kDelay; v.left = in.delay; } else EnterStage(v, kAttack);
         if (v.end < 2u || v.start + end > (in.unrolled ? unroll.size() : size_t(fonts.frames)))
             v.end = 0u;  // invalid: retires at once
@@ -1105,15 +1172,20 @@ struct Core::Impl {
         // this block renders every other frame (half rate: twice the step,
         // the squared release decay) or every fourth (quarter rate) into the
         // job's low-rate planes; the job upsamples them once.  Nothing above
-        // 12 kHz (half) or 6 kHz (quarter) survives in the tail.
+        // 12 kHz (half) or 6 kHz (quarter) survives in the tail.  A filtered
+        // voice runs its low-pass rebuilt for the lower rate (MoveFilter) and
+        // stays at that rate until it renders at full rate again.
+        const bool filtered = (v.flags & kFilter) != 0u;
         if (halfL && start == 0u && release == kNone && end >= stretchFrames && list.empty() &&
-            !r && !muted && !busL && (stretchFrames & 1u) == 0u && !(v.flags & kFilter) &&
+            !r && !muted && !busL && (stretchFrames & 1u) == 0u &&
+            (!filtered || (v.lowFilter != UINT32_MAX && lowFilters[v.lowFilter & kLowFilterIndex].ok)) &&
             !(vibStep != 0.0f && vibCents > 0.0f && st.depth > 0.0f) &&
             v.stage == kRelease && (v.relLeft == UINT32_MAX || v.relLeft >= 4u) &&
             v.bright * v.step <= 2.0f * lowRateMax) {
             const bool quarter = quarterL && (stretchFrames & 3u) == 0u && (v.relLeft == UINT32_MAX || v.relLeft >= 8u) &&
                                  v.bright * v.step <= lowRateMax;
             const uint32_t f = quarter ? 4u : 2u;
+            if (filtered && (v.lowFilter >> kRateShift) != (quarter ? 2u : 1u)) MoveFilter(v, quarter ? 2u : 1u);
             RunArgs h;
             h.samples = Samples(v);
             h.floor = floorGain;
@@ -1148,6 +1220,7 @@ struct Core::Impl {
             v.level = v.gain * (v.gainL * st.mixL + v.gainR * st.mixR);
             return true;
         }
+        if (v.lowFilter != UINT32_MAX && (v.lowFilter >> kRateShift)) MoveFilter(v, 0u);
         RunArgs a;
         a.samples = Samples(v);
         a.hilbert = r ? fonts.hilbert : nullptr;

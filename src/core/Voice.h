@@ -28,6 +28,7 @@ struct VoiceInit {
     bool openFilter = false;                   // cutoff >= kOpenFilterCents, little resonance
     bool sharpFilter = false;                  // too sharp for the chunked filter
     float bright = 0.0f;                       // RMS frequency of the sample, cycles per sample frame (low-rate tails)
+    int16_t fc = 0, q = 0;                     // the low-pass's cutoff (cents) and resonance (cB) when `filter`
 };
 
 // Performance mode drops a low-pass this open: its cutoff is at least about
@@ -57,6 +58,7 @@ struct alignas(64) Voice {
     float level;                   // steal score, refreshed every block
     uint8_t stage, loop, channel, flags, key, velocity;
     float bright;                  // VoiceInit::bright; after the bytes the GPU reads
+    uint32_t lowFilter;            // the filter at half and quarter rate (Core), UINT32_MAX = none
 };
 static_assert(sizeof(Voice) <= 128, "the hot voice record stays within two cache lines");
 

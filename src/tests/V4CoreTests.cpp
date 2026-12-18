@@ -545,6 +545,72 @@ static void HalfRateTailsStayClose() {
         }
 }
 
+// Filtered voices take low-rate tails with the low-pass rebuilt for the lower
+// rate.  The tail keeps its level, its error stays near the unfiltered tail's
+// (the lower rate shifts the filter's phase a little), and the first low-rate
+// block has no blip: the state is rebuilt from the inputs, not converted.  A
+// volume change mid-tail renders one block at full rate (the way back) and
+// then returns to the low rate; neither move blips.
+static void FilteredTailsStayClose() {
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::AVX2}) {
+        auto run = [&](int16_t fc, bool tails, CoreStats& st) {
+            TestFont font(16384, true);                  // 480 Hz sine at key 60
+            font.data->regions[0].releaseVolEnv = 0;     // 1 s release
+            if (fc) {
+                font.data->regions[0].filterType = uint8_t(FilterType::LowPass2Pole);
+                font.data->regions[0].initialFilterFc = fc;
+            }
+            CoreConfig c = Config(16u, b);
+            c.performance = true;
+            c.halfRateTails = c.quarterRateTails = tails;
+            c.lowRateMaxHz = 4000.0f;
+            Core core;
+            CHECK(core.Init(c, font.fonts));
+            const Out o = Play(core, {On(60u, 0u), Off(60u, 512u), CC(7u, 90u, 8300u)}, 65536u, 1024u);
+            st = core.Stats();
+            return o;
+        };
+        float worst[3] = {};
+        const int16_t fcs[3] = {0, 8232, 9908};
+        for (int k = 0; k < 3; ++k) {
+            CoreStats e, t;
+            const Out a = run(fcs[k], false, e), o = run(fcs[k], true, t);
+            CHECK(t.quarterRateBlocks > 20u && t.halfRateBlocks == 0u);
+            float peak = 0.0f;
+            for (float x : a.l) peak = std::max(peak, std::fabs(x));
+            worst[k] = MaxDiff(a, o) / peak;
+            // Error relative to the level per block: the moves (blocks 1, 8
+            // and 9) are no worse than the steady blocks next to them.
+            float rel[12];
+            for (int w = 0; w < 12; ++w) {
+                float e = 0.0f, pk = 0.0f;
+                for (uint32_t i = 1024u * w; i < 1024u * (w + 1); ++i) {
+                    e = std::max(e, std::fabs(a.l[i] - o.l[i]));
+                    pk = std::max(pk, std::fabs(a.l[i]));
+                }
+                rel[w] = e / pk;
+            }
+            const float steady = std::max(rel[2], std::max(rel[7], rel[10]));
+            for (int w : {1, 8, 9}) {
+                if (rel[w] > 1.2f * steady) std::fprintf(stderr, "  fc %d block %d: %.2e vs %.2e\n", fcs[k], w, rel[w], steady);
+                CHECK(rel[w] <= 1.2f * steady);
+            }
+            for (uint32_t from = 2048u; from < 40960u; from += 4096u) {
+                double ea = 0.0, eo = 0.0;
+                for (uint32_t i = from; i < from + 4096u; ++i) {
+                    ea += double(a.l[i]) * a.l[i];
+                    eo += double(o.l[i]) * o.l[i];
+                }
+                const double db = 10.0 * std::log10(eo / ea);
+                if (std::fabs(db) > 0.5) std::fprintf(stderr, "  fc %d tail at %u: %.2f dB\n", fcs[k], from, db);
+                CHECK(std::fabs(db) <= 0.5);
+            }
+        }
+        std::fprintf(stderr, "  low-rate tail error / peak: none %.2e, 1 kHz %.2e, 2.6 kHz %.2e\n", worst[0], worst[1], worst[2]);
+        CHECK(worst[1] <= 3.0f * worst[0] && worst[2] <= 3.0f * worst[0]);
+    }
+}
+
 // Open filters (performance mode): a low-pass at 13500 cents is dropped, so
 // the voice renders exactly as one without a filter; a closed one stays, and
 // quality mode keeps both.
@@ -954,6 +1020,7 @@ int main() {
         {"CountsVoiceStates", CountsVoiceStates},
         {"RepeatedControllersAreFree", RepeatedControllersAreFree},
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},
+        {"FilteredTailsStayClose", FilteredTailsStayClose},
         {"OpenFiltersSkipInPerformance", OpenFiltersSkipInPerformance},
         {"VelocityMovesCutoff", VelocityMovesCutoff},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
@@ -968,7 +1035,7 @@ int main() {
         g_gpu = true;
         for (auto& t : tests) {
             // Half-rate tails are a CPU shortcut: the GPU renders every voice at full rate.
-            if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose) continue;
+            if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose || t.fn == FilteredTailsStayClose) continue;
             const int before = g_failures;
             t.fn();
             std::printf("%s %s [gpu]\n", g_failures == before ? "ok  " : "FAIL", t.name);
