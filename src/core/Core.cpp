@@ -35,6 +35,8 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -229,6 +231,79 @@ private:
 
 }  // namespace
 
+// Pre-shrunk copies of a sample store for low-rate voices: q[0][j] is the
+// store low-passed and taken at 2j, q[1][j] at 4j (windowed sinc, cutoff 0.45
+// of the new Nyquist).  A low-rate voice reads every second or fourth frame,
+// which still touches every cache line of the full store; the copies are 2x
+// and 4x smaller.  Taps stop at [lo, hi).
+struct ShrunkStore { std::vector<float> q[2]; };
+static std::vector<float> MakeShrinkTaps(int factor) {
+    const int half = 8 * factor;
+    const double fc = 0.45 / factor, pi = 3.14159265358979;
+    std::vector<double> d;
+    double sum = 0.0;
+    for (int k = -half; k <= half; ++k) {
+        const double x = 2.0 * fc * k, sinc = k == 0 ? 1.0 : std::sin(pi * x) / (pi * x);
+        const double w = 0.42 + 0.5 * std::cos(pi * k / (half + 1)) + 0.08 * std::cos(2.0 * pi * k / (half + 1));
+        d.push_back(2.0 * fc * sinc * w);
+        sum += d.back();
+    }
+    std::vector<float> t;
+    for (double v : d) t.push_back(float(v / sum));
+    return t;
+}
+static const std::vector<float>& ShrinkTaps(uint32_t f) {
+    static const std::vector<float> t2 = MakeShrinkTaps(2), t4 = MakeShrinkTaps(4);
+    return f == 4u ? t4 : t2;
+}
+static void ShrinkRange(const float* x, size_t lo, size_t hi, uint32_t f, size_t j0, size_t j1, float* q) {
+    const std::vector<float>& t = ShrinkTaps(f);
+    const ptrdiff_t half = ptrdiff_t(t.size() / 2u);
+    for (size_t j = j0; j < j1; ++j) {
+        const ptrdiff_t c = ptrdiff_t(j * f);
+        float acc = 0.0f;
+        if (c - half >= ptrdiff_t(lo) && c + half < ptrdiff_t(hi)) {
+            const float* p = x + (c - half);
+            for (size_t k = 0u; k < t.size(); ++k) acc += t[k] * p[k];
+        } else {
+            for (ptrdiff_t k = -half; k <= half; ++k) {
+                const ptrdiff_t i = (std::min)((std::max)(c + k, ptrdiff_t(lo)), ptrdiff_t(hi) - 1);
+                acc += t[size_t(k + half)] * x[i];
+            }
+        }
+        q[j] = acc;
+    }
+}
+// Both copies of [lo, hi) into q (indexed by absolute position / f).
+static void ShrinkInto(const float* x, size_t lo, size_t hi, std::vector<float>* q, bool threads) {
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t f = 2u << i;
+        const size_t j0 = (lo + f - 1u) / f, j1 = (hi + f - 1u) / f;
+        if (q[i].size() < j1 + 8u) q[i].resize(j1 + 8u, 0.0f);
+        float* out = q[i].data();
+        const size_t n = j1 > j0 ? j1 - j0 : 0u;
+        const unsigned workers = threads && n > (1u << 20) ? (std::max)(1u, std::thread::hardware_concurrency()) : 1u;
+        std::vector<std::thread> pool;
+        for (unsigned w = 0u; w < workers; ++w) {
+            const size_t a = j0 + n * w / workers, b = j0 + n * (w + 1u) / workers;
+            if (workers == 1u) ShrinkRange(x, lo, hi, f, a, b, out);
+            else pool.emplace_back([=] { ShrinkRange(x, lo, hi, f, a, b, out); });
+        }
+        for (std::thread& t : pool) t.join();
+    }
+}
+static std::shared_ptr<const ShrunkStore> SharedShrunk(const int16_t* key, const float* x, uint32_t frames) {
+    static std::mutex mu;
+    static std::map<std::pair<const int16_t*, uint32_t>, std::weak_ptr<const ShrunkStore>> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    std::weak_ptr<const ShrunkStore>& slot = cache[{key, frames}];
+    if (std::shared_ptr<const ShrunkStore> p = slot.lock()) return p;
+    auto s = std::make_shared<ShrunkStore>();
+    try { ShrinkInto(x, 0u, frames, s->q, true); } catch (...) { return nullptr; }
+    slot = s;
+    return s;
+}
+
 static bool ToFloat(const CoreFonts& f, std::vector<float>& out) {
     try {
         out.assign(size_t(f.frames) + 8u, 0.0f);
@@ -279,6 +354,8 @@ struct Core::Impl {
     // the first time a note uses it; rotating voices keep the plain store
     // (their companion store has no unrolled copy).
     std::vector<float> unroll;
+    std::shared_ptr<const ShrunkStore> shrunk;   // copies of storeData (spike)
+    std::vector<float> unrollShrunk[2];          // copies of unroll (spike)
     struct Unrolled { uint32_t loopEnd = 0u, end = 0u, at = 0u, copies = 0u; };
     std::unordered_map<uint64_t, Unrolled> unrolled;
     // 31-EDO (melodic channels): key k plays pitch k x 12/31 semitones.  The
@@ -382,6 +459,61 @@ struct Core::Impl {
         v.lowFilter = (v.lowFilter & kLowFilterIndex) | to << kRateShift;
     }
     const float* Samples(const Voice& v) const { return (v.flags & kUnrolled) ? unroll.data() : storeData; }
+    // The pre-shrunk copy a voice at rate 1/f may read, or null.
+    const float* ShrunkSamples(const Voice& v, uint32_t f) const {
+        const size_t i = f == 4u ? 1u : 0u;
+        if (v.flags & kUnrolled) {
+            const std::vector<float>& q = unrollShrunk[i];
+            return q.size() >= (unroll.size() + f - 1u) / f + 8u ? q.data() : nullptr;
+        }
+        return shrunk ? shrunk->q[i].data() : nullptr;
+    }
+    // A low-rate run (v.step already f times the step) that reads the shrunk
+    // copy for every stretch that cannot reach a loop wrap or the sample end,
+    // and the full store around those.
+    uint32_t RunShrunk(Voice& v, const RunArgs& h, uint32_t n, uint32_t f) {
+        const float* q = cfg.shrunkSamples ? ShrunkSamples(v, f) : nullptr;
+        if (!q) return run(v, h, n);
+        const uint32_t shift = f == 4u ? 2u : 1u;
+        const uint64_t stepLow = uint64_t(double(v.step) * 4294967296.0);
+        if (stepLow == 0u) return run(v, h, n);
+        uint32_t done = 0u;
+        while (done < n && v.stage != kDone) {
+            RunArgs a = h;
+            a.outL += done;
+            a.outR += done;
+            const uint64_t limit = uint64_t(v.loop ? v.loopEnd : v.end);
+            const uint64_t margin = 2u * f + 4u;
+            const uint64_t safe = limit > margin ? (limit - margin) << 32 : 0u;
+            const uint64_t room = safe > v.pos ? (safe - v.pos) / stepLow : 0u;
+            const uint32_t m = uint32_t((std::min)(room, uint64_t(n - done)));
+            if (m >= 8u) {
+                const uint64_t pos = v.pos;
+                const uint32_t start = v.start, end = v.end, ls = v.loopStart, le = v.loopEnd;
+                const uint8_t loop = v.loop;
+                const float step = v.step;
+                v.pos = ((uint64_t(start) << 32) + pos) >> shift;
+                v.start = 0u;
+                v.end = uint32_t((uint64_t(start) + end) >> shift);
+                v.loop = 0u;
+                v.loopStart = v.loopEnd = 0u;
+                v.step = step / float(f);
+                a.samples = q;
+                const uint32_t got = run(v, a, m);
+                v.start = start; v.end = end; v.loopStart = ls; v.loopEnd = le; v.loop = loop; v.step = step;
+                v.pos = pos + uint64_t(got) * stepLow;
+                done += got;
+                if (got < m) break;
+            } else {
+                // Across the wrap or up to the end on the full store.
+                const uint32_t k = (std::min)(n - done, m + 4u);
+                const uint32_t got = run(v, a, k);
+                done += got;
+                if (got < k) break;
+            }
+        }
+        return done;
+    }
     void Unroll(VoiceInit& in) {
         if (!cfg.unrollLoops || cfg.rotationMode != 0u || in.loopMode != 1u || in.loopStart < in.start || in.loopEnd > in.end ||
             in.loopEnd <= in.loopStart + 1u || in.end > fonts.frames)
@@ -401,6 +533,10 @@ struct Core::Impl {
             for (uint32_t k = 0u; k < copies; ++k) std::copy(src + head, src + head + len, dst + head + size_t(k) * len);
             std::copy(src + head + len, src + head + len + tail, dst + head + size_t(len) * copies);
             u = Unrolled{in.loopEnd, in.end, uint32_t(at), copies};
+            if (cfg.shrunkSamples) {
+                try { ShrinkInto(unroll.data(), at, at + total, unrollShrunk, false); }
+                catch (...) { for (auto& q : unrollShrunk) std::vector<float>().swap(q); }
+            }
         }
         in.start = u.at;
         in.loopStart = u.at + head;
@@ -1218,7 +1354,7 @@ struct Core::Impl {
                 v.left = leftLow;
             }
             const uint32_t n = stretchFrames / f;
-            const uint32_t got = run(v, h, n);
+            const uint32_t got = RunShrunk(v, h, n, f);
             // The upsampler needs the two low-rate samples past the block to
             // end the block where the next one starts; a throwaway copy of the
             // voice renders them (without them the edge clicks once a block).
@@ -1706,6 +1842,7 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     if (fonts.floatSamples) m.storeData = fonts.floatSamples;
     else if (ToFloat(fonts, m.store)) m.storeData = m.store.data();
     else return false;
+    if (m.cfg.shrunkSamples) m.shrunk = SharedShrunk(fonts.samples, m.storeData, fonts.frames);
     m.live = config.live;
     m.floorGain = VoiceRetireThreshold();
     m.fastReleaseFrames = MakeReleaseSamples(kMinReleaseSeconds, m.cfg.sampleRate);
@@ -1817,6 +1954,8 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
             m.unrolled.clear();
             m.brightness.clear();
             std::vector<float>().swap(m.unroll);
+            m.shrunk.reset();   // spike: a font swap drops the copies
+            for (auto& q : m.unrollShrunk) std::vector<float>().swap(q);
             if (m.gpu && !m.gpu->SetSamples(m.fonts.samples, m.fonts.frames)) {
                 m.GpuLost();
                 m.gpuError = "the sample store does not fit on the GPU";
