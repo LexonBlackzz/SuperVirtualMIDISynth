@@ -757,6 +757,7 @@ bool Driver::Initialize() {
         c.keyMerge = cfg.keyMerge;
         c.halfRateTails = cfg.halfRateTails;
         c.quarterRateTails = cfg.quarterRateTails;
+        c.lowRateHeld = cfg.lowRateHeld;
         c.lowRateMaxHz = float(cfg.lowRateMaxHz);
         c.tuningEdo = cfg.tuningEdo;
         c.live = *configSnapshot;

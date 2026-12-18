@@ -645,6 +645,15 @@ void DrawPerformancePageV4(ConfigDocument& doc) {
         ui::EndRow();
     }
     {
+        const ChipDef c[] = {{"Saves CPU", ChipKind::Cpu}, {"Dark held notes lose highs", ChipKind::Bad}};
+        ui::BeginRow("lowRateHeld", "Low-rate held notes",
+                     "Dark notes still held render at the tail rate too, once their attack is over. "
+                     "Needs half- or quarter-rate tails. Applies on restart.",
+                     toggle, c, 2);
+        if (ui::Toggle("##lowrateheld", &w.lowRateHeld, 0.08f)) doc.MarkDirty();
+        ui::EndRow();
+    }
+    {
         const ImVec2 size(258.0f * ui::Scale(), 28.0f * ui::Scale());
         ui::BeginRow("lowRateHz", "Brightest low-rate tail (Hz)",
                      "Only tails whose sound sits at or below this go to quarter rate (twice it: half rate); "

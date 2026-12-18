@@ -245,6 +245,7 @@ const SettingRow kSettings[] = {
     {"voices.key_merge", "Key merging", "Voices on one key share work (Performance mode).", "Performance", "", B, NA, NA, "", V4, V0, nullptr},
     {"voices.half_rate_tails", "Half-rate tails", "Dark release tails render at half rate (Performance mode).", "Performance", "", B, NA, NA, "", V4, V0, nullptr},
     {"voices.quarter_rate_tails", "Quarter-rate tails", "Dark release tails render at quarter rate (Performance mode).", "Performance", "", B, NA, NA, "", V4, V0, nullptr},
+    {"voices.low_rate_held", "Low-rate held notes", "Dark held notes render at half or quarter rate too (Performance mode, with low-rate tails).", "Performance", "", B, NA, NA, "", V4, V0, nullptr},
     {"voices.low_rate_max_hz", "Low-rate brightness limit", "Only tails no brighter than this drop rate.", "Performance", "Hz", I, 100, 22050, "", V4, V0, nullptr},
     {"voices.launch_staging", "Launch staging", "Stages note launches before the render.", "Performance", "", B, NA, NA, "", V3, V0, nullptr},
     {"voices.launch_staging_auto", "Automatic launch staging", "Turns launch staging on for large voice pools.", "Performance", "", B, NA, NA, "", V3, V0, nullptr},

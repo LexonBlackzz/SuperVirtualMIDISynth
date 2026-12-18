@@ -471,6 +471,7 @@ json MakeDefaultJson(const EngineConfig& cfg) {
             {"key_merge", cfg.keyMerge},
             {"half_rate_tails", cfg.halfRateTails},
             {"quarter_rate_tails", cfg.quarterRateTails},
+            {"low_rate_held", cfg.lowRateHeld},
             {"low_rate_max_hz", cfg.lowRateMaxHz},
             {"launch_staging", cfg.launchStaging},
             {"launch_staging_auto", cfg.launchStagingAuto},
@@ -1136,6 +1137,8 @@ void ApplyJson(const json& root, EngineConfig& cfg) {
             AppendWarning(cfg.configWarning, "voices.half_rate_tails");
         if (!ReadBool(*it, "quarter_rate_tails", cfg.quarterRateTails))
             AppendWarning(cfg.configWarning, "voices.quarter_rate_tails");
+        if (!ReadBool(*it, "low_rate_held", cfg.lowRateHeld))
+            AppendWarning(cfg.configWarning, "voices.low_rate_held");
         if (!ReadValue(*it, "low_rate_max_hz", cfg.lowRateMaxHz, 100u, 22050u))
             AppendWarning(cfg.configWarning, "voices.low_rate_max_hz");
         if (!ReadBool(*it, "launch_staging", cfg.launchStaging))
@@ -1356,6 +1359,7 @@ EngineConfig EngineConfig::Default() {
     cfg.keyMerge = false;
     cfg.halfRateTails = false;
     cfg.quarterRateTails = false;
+    cfg.lowRateHeld = false;
     cfg.lowRateMaxHz = 4000u;
     cfg.launchStaging = false;    // forced staging is opt-in
     cfg.launchStagingAuto = true; // large pools stage on their own

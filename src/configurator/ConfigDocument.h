@@ -153,6 +153,7 @@ struct ConfigValues {
     bool keyMerge = false;
     bool halfRateTails = false;
     bool quarterRateTails = false;
+    bool lowRateHeld = false;
     uint32_t lowRateMaxHz = 4000u;
     // Experimental: pick steal victims from a bounded sample of voices instead
     // of the quietest one (needs restart).

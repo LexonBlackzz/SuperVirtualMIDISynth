@@ -174,6 +174,8 @@ struct EngineConfig {
     bool halfRateTails;
     // The same at quarter rate (nothing above 6 kHz); wins over half rate.
     bool quarterRateTails;
+    // Held notes (decay, sustain) take the tail rate too once past their onset.
+    bool lowRateHeld;
     // Only tails whose sound (RMS frequency as played) is at most this go to
     // quarter rate, twice it to half rate; brighter tails stay exact.
     uint32_t lowRateMaxHz;

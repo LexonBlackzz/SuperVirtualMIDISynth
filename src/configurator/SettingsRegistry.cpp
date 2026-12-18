@@ -67,6 +67,7 @@ const SettingDef kSettings[] = {
     {"correct", "v4 rendering (Quality / Performance)", P, "Performance \xE2\x80\xBA Mode (v4)", "v4 mode quality performance correctness exact", nullptr, nullptr, false, D(&V::correctnessMode)},
     {"halfRate", "Half-rate tails (v4)", P, "Performance \xE2\x80\xBA Mode (v4)", "v4 half rate tails release fade cpu performance", nullptr, nullptr, true, D(&V::halfRateTails)},
     {"quarterRate", "Quarter-rate tails (v4)", P, "Performance \xE2\x80\xBA Mode (v4)", "v4 quarter rate tails release fade cpu performance", nullptr, nullptr, true, D(&V::quarterRateTails)},
+    {"lowRateHeld", "Low-rate held notes (v4)", P, "Performance \xE2\x80\xBA Mode (v4)", "v4 half quarter rate held notes sustain decay cpu performance", nullptr, nullptr, true, D(&V::lowRateHeld)},
     {"lowRateHz", "Low-rate tails: brightest tail (v4)", P, "Performance \xE2\x80\xBA Mode (v4)", "v4 half quarter rate tails bright dark hz threshold limit", nullptr, nullptr, true, D(&V::lowRateMaxHz)},
     {"keyMerge", "Key merging (v4)", P, "Performance \xE2\x80\xBA Mode (v4)", "v4 key merge repeat notes join performance fuller", nullptr, nullptr, true, D(&V::keyMerge)},
     {"decim", "Voice decimation", P, "Performance \xE2\x80\xBA Shortcuts that cost a little sound", "decimation mute quiet cpu", nullptr, nullptr, false, D(&V::decimation)},
