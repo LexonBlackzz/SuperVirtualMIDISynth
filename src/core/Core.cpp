@@ -1175,15 +1175,15 @@ struct Core::Impl {
         // job's low-rate planes; the job upsamples them once.  Nothing above
         // 12 kHz (half) or 6 kHz (quarter) survives in the tail.  With
         // voices.low_rate_held, held notes in decay or sustain take the same
-        // rate once they have played kHeldOnsetFrames of their sample (an
-        // instant SF2 attack starts a note in its decay, and the onset is
-        // where the highs are); a decay runs its slope to the f-th power over
-        // frames-left / f, like the release.  A filtered voice runs its
+        // rate once past their onset (kPastOnset: an instant SF2 attack
+        // starts a note in its decay, and the onset is where the highs are);
+        // a decay runs its slope to the f-th power over frames-left / f, like
+        // the release.  A filtered voice runs its
         // low-pass rebuilt for the lower rate (MoveFilter) and stays at that
         // rate until it renders at full rate again.
         const bool filtered = (v.flags & kFilter) != 0u;
         const bool lowStage = v.stage == kRelease ||
-                              (cfg.lowRateHeld && (v.stage == kDecay || v.stage == kSustain) && (v.pos >> 32) >= kHeldOnsetFrames);
+                              (cfg.lowRateHeld && (v.stage == kDecay || v.stage == kSustain) && (v.flags & kPastOnset));
         // Frames the stage still counts down (UINT32_MAX: none).
         const uint32_t stageLeft = v.stage == kRelease ? v.relLeft : v.stage == kDecay ? v.left : UINT32_MAX;
         if (halfL && start == 0u && release == kNone && end >= stretchFrames && list.empty() &&
@@ -1208,6 +1208,9 @@ struct Core::Impl {
             v.step = step * float(f);
             v.releaseDecay = quarter ? (decay * decay) * (decay * decay) : decay * decay;
             v.relLeft = relLow;
+            // The vibrato LFO runs on (as on the full-rate path) so a mod
+            // wheel raised later finds it where it would be.
+            if (vibStep != 0.0f && vibCents > 0.0f) AdvanceLfo(vibPhase, vibDelay, vibStep, stretchFrames);
             const float slope = v.decaySlope;
             const uint32_t left = v.left, leftLow = left / f;
             if (v.stage == kDecay) {
@@ -1354,6 +1357,7 @@ struct Core::Impl {
             const bool touched = stamp[s] == block;
             VoiceCold& c = cold[s];
             VoiceRotationState* r = c.rotation != kNone ? &rot[c.rotation] : nullptr;
+            const uint64_t pos0 = hot[s].pos;
             const bool alive = RenderItem(hot[s], touched ? startFrame[s] : 0u,
                                           touched ? startOrdinal[s] : 0u,
                                           touched ? releaseFrame[s] : kNone,
@@ -1361,6 +1365,9 @@ struct Core::Impl {
                                           c.vibDelay, c.vibCents, c.vibStep, r,
                                           touched && mute[s], outL, outR, busL, busR);
             if (!alive) { gone.push_back(s); continue; }
+            // Past its onset once the sample has played kHeldOnsetFrames or
+            // wrapped at its loop (the position alone falls back on a wrap).
+            if ((hot[s].pos >> 32) >= kHeldOnsetFrames || hot[s].pos < pos0) hot[s].flags |= kPastOnset;
             const Voice& v = hot[s];
             rank[s] = Rank(v);
             nReleasing += v.stage == kRelease;

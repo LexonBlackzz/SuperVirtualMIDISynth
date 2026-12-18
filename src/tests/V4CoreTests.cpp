@@ -618,10 +618,10 @@ static void FilteredTailsStayClose() {
 // exact, and the switch
 // changes nothing without low-rate tails or in Quality mode.
 static void HeldNotesGoLowRate() {
-    struct Case { bool performance = true, quarter = true, held = false; int16_t fc = 0; };
+    struct Case { bool performance = true, quarter = true, held = false; int16_t fc = 0; int16_t vib = 0; };
     for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::AVX2}) {
         auto run = [&](const Case& k, std::vector<RenderEvent> ev, CoreStats* st = nullptr) {
-            TestFont font(16384, true);                  // 480 Hz sine at key 60
+            TestFont font(16384, true, k.vib);           // 480 Hz sine at key 60
             SFSampleRegion& r = font.data->regions[0];
             r.decayVolEnv = 0;                           // 1 s decay
             r.sustainVolEnv = 200;                       // to -20 dB
@@ -674,7 +674,9 @@ static void HeldNotesGoLowRate() {
         held.held = true;
         CoreStats st, stHeld;
         const Out a = run(tails, note, &st), o = run(held, note, &stHeld);
-        CHECK(stHeld.quarterRateBlocks > st.quarterRateBlocks + 20u);
+        // Every block from the first past the onset to the one before the
+        // note-off (2..38) stays low-rate, though the sample loops.
+        CHECK(stHeld.quarterRateBlocks >= st.quarterRateBlocks + 37u);
         levelsMatch(a, o, 2048u, 61440u);
         // The onset stays exact: an instant attack starts the note in its
         // decay, and its first 2048 frames still render at full rate.
@@ -711,6 +713,19 @@ static void HeldNotesGoLowRate() {
         const Out fa = run(ft, note), fo = run(fh, note);
         levelsMatch(fa, fo, 2048u, 61440u);
         noBlip(fa, fo, {1, 2, 3, 39});
+        // The vibrato LFO runs on while the note is low-rate: raising the mod
+        // wheel later finds it where the full-rate render has it.
+        Case vt = tails, vh = held;
+        vt.vib = vh.vib = 100;
+        const std::vector<RenderEvent> wheel = {On(60u, 0u), CC(1u, 127u, 20000u), Off(60u, 40000u)};
+        const Out va = run(vt, wheel), vo = run(vh, wheel);
+        float vd = 0.0f, vp = 0.0f;
+        for (uint32_t i = 21504u; i < 30000u; ++i) {
+            vd = std::max(vd, std::fabs(va.l[i] - vo.l[i]));
+            vp = std::max(vp, std::fabs(va.l[i]));
+        }
+        if (vd > 0.1f * vp) std::fprintf(stderr, "  held vibrato after the wheel: %.3f of peak\n", vd / vp);
+        CHECK(vd <= 0.1f * vp);
         // Without low-rate tails, or in Quality mode, the switch does nothing.
         Case off, offHeld, quality, qualityHeld;
         off.quarter = offHeld.quarter = false;

@@ -67,6 +67,7 @@ enum VoiceFlags : uint8_t {
     kReleaseKillsLoop = 16u,      // SF2 sample mode 3: stop looping on release
     kUnrolled = 32u,              // reads the unrolled-loop store
     kSharpFilter = 64u,           // filters frame by frame (VoiceInit::sharpFilter)
+    kPastOnset = 128u,            // has played its onset (low-rate held notes, Core)
 };
 
 struct VoiceCold {
