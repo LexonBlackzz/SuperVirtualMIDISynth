@@ -758,6 +758,9 @@ bool Driver::Initialize() {
         c.halfRateTails = cfg.halfRateTails;
         c.quarterRateTails = cfg.quarterRateTails;
         c.lowRateHeld = cfg.lowRateHeld;
+        c.lowRateFiltered = cfg.lowRateFiltered;
+        c.shrunkSamples = cfg.shrunkSamples;
+        c.stealCut = cfg.stealCut;
         c.lowRateMaxHz = float(cfg.lowRateMaxHz);
         c.tuningEdo = cfg.tuningEdo;
         c.live = *configSnapshot;

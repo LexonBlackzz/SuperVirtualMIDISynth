@@ -197,6 +197,9 @@ ConfigValues ConfigDocument::Defaults() {
     d.halfRateTails = false;
     d.quarterRateTails = false;
     d.lowRateHeld = false;
+    d.lowRateFiltered = true;
+    d.shrunkSamples = false;
+    d.stealCut = false;
     d.lowRateMaxHz = 4000u;
     d.sampledSteal = false;
     d.launchStaging = false;
@@ -512,6 +515,9 @@ void ConfigDocument::FromJson(const json& root) {
         ReadBool(*it, "half_rate_tails", working_.halfRateTails);
         ReadBool(*it, "quarter_rate_tails", working_.quarterRateTails);
         ReadBool(*it, "low_rate_held", working_.lowRateHeld);
+        ReadBool(*it, "low_rate_filtered", working_.lowRateFiltered);
+        ReadBool(*it, "shrunk_samples", working_.shrunkSamples);
+        ReadBool(*it, "steal_cut", working_.stealCut);
         ReadNum(*it, "low_rate_max_hz", working_.lowRateMaxHz, 100u, 22050u);
         ReadBool(*it, "sampled_steal", working_.sampledSteal);
         ReadBool(*it, "launch_staging", working_.launchStaging);
@@ -670,6 +676,9 @@ nlohmann::json ConfigDocument::ToJson() const {
     root["voices"]["half_rate_tails"] = working_.halfRateTails;
     root["voices"]["quarter_rate_tails"] = working_.quarterRateTails;
     root["voices"]["low_rate_held"] = working_.lowRateHeld;
+    root["voices"]["low_rate_filtered"] = working_.lowRateFiltered;
+    root["voices"]["shrunk_samples"] = working_.shrunkSamples;
+    root["voices"]["steal_cut"] = working_.stealCut;
     root["voices"]["low_rate_max_hz"] = working_.lowRateMaxHz;
     root["voices"]["sampled_steal"] = working_.sampledSteal;
     root["voices"]["launch_staging"] = working_.launchStaging;
@@ -905,6 +914,9 @@ bool ConfigValuesEqual(const ConfigValues& a, const ConfigValues& b) {
         && a.halfRateTails == b.halfRateTails
         && a.quarterRateTails == b.quarterRateTails
         && a.lowRateHeld == b.lowRateHeld
+        && a.lowRateFiltered == b.lowRateFiltered
+        && a.shrunkSamples == b.shrunkSamples
+        && a.stealCut == b.stealCut
         && a.lowRateMaxHz == b.lowRateMaxHz
         && a.sampledSteal == b.sampledSteal
         && a.launchStaging == b.launchStaging

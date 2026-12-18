@@ -617,6 +617,80 @@ static void FilteredTailsStayClose() {
 // rate does not blip (plain, filtered and pedal-held notes), the onset stays
 // exact, and the switch
 // changes nothing without low-rate tails or in Quality mode.
+// voices.shrunk_samples: a released note at three pitches (a loop the core
+// unrolls, and the plain store) reads the shrunk copies at quarter rate and
+// keeps the level of the plain low-rate tail; off, or in Quality mode, the
+// switch changes nothing.
+static void ShrunkSamplesStayClose() {
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::AVX2})
+    for (bool unroll : {true, false})
+    for (uint8_t key : {48u, 60u, 72u}) {
+        auto run = [&](bool perf, bool shrunk, CoreStats* st = nullptr) {
+            TestFont font(16384, true);              // 480 Hz sine at key 60
+            font.data->regions[0].releaseVolEnv = 0; // 1 s release
+            CoreConfig c = Config(16u, b);
+            c.performance = perf;
+            c.quarterRateTails = true;
+            c.shrunkSamples = shrunk;
+            c.unrollLoops = unroll;
+            c.lowRateMaxHz = 4000.0f;
+            Core core;
+            CHECK(core.Init(c, font.fonts));
+            const Out o = Play(core, {On(key, 0u), Off(key, 2048u)}, 49152u, 1024u);
+            if (st) *st = core.Stats();
+            return o;
+        };
+        CoreStats plain, sh;
+        const Out a = run(true, false, &plain), o = run(true, true, &sh);
+        // At quarter rate key 48 plays the sample at half speed: no shrunk copy
+        // keeps all the treble its tail can carry, so it reads the full store.
+        if (key == 48u) CHECK(sh.shrunkBlocks == 0u);
+        else CHECK(sh.shrunkBlocks > 20u);
+        CHECK(sh.quarterRateBlocks == plain.quarterRateBlocks);
+        for (uint32_t w = 4096u; w < 40960u; w += 4096u) {
+            double ea = 0.0, eo = 0.0;
+            for (uint32_t i = w; i < w + 4096u; ++i) {
+                ea += double(a.l[i]) * a.l[i];
+                eo += double(o.l[i]) * o.l[i];
+            }
+            const double db = 10.0 * std::log10(eo / ea);
+            if (std::fabs(db) > 0.2) std::fprintf(stderr, "  shrunk key %u window %u: %.2f dB\n", key, w, db);
+            CHECK(std::fabs(db) <= 0.2);
+        }
+        CHECK(MaxDiff(run(false, true), run(false, false)) == 0.0f);
+    }
+}
+
+// voices.steal_cut: with one voice, a louder note steals 500 frames into the
+// second block; the stolen note is silent for the whole block and the new
+// note plays exactly as it would after the old one's fade.  Quality mode ignores the switch.
+static void StealCutDropsTheVictim() {
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::AVX2}) {
+        auto run = [&](bool perf, bool cut) {
+            TestFont font(16384, true);
+            CoreConfig c = Config(1u, b);
+            c.performance = perf;
+            c.stealCut = cut;
+            Core core;
+            CHECK(core.Init(c, font.fonts));
+            return Play(core, {On(60u, 0u), On(64u, 1524u, 0u, 127u)}, 8192u, 1024u);
+        };
+        const Out ghost = run(true, false), cut = run(true, true);
+        float before = 0.0f, ghostBefore = 0.0f;
+        for (uint32_t i = 1024u; i < 1524u; ++i) {
+            before = std::max(before, std::fabs(cut.l[i]));
+            ghostBefore = std::max(ghostBefore, std::fabs(ghost.l[i]));
+        }
+        CHECK(before == 0.0f);
+        CHECK(ghostBefore > 0.01f);
+        float after = 0.0f;
+        // Past the 64-frame ghost fade the two renders hold the same voice.
+        for (uint32_t i = 1524u + 64u; i < 8192u; ++i) after = std::max(after, std::fabs(cut.l[i] - ghost.l[i]));
+        CHECK(after == 0.0f);
+        CHECK(MaxDiff(run(false, true), run(false, false)) == 0.0f);
+    }
+}
+
 static void HeldNotesGoLowRate() {
     struct Case { bool performance = true, quarter = true, held = false; int16_t fc = 0; int16_t vib = 0; };
     for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::AVX2}) {
@@ -1148,6 +1222,8 @@ int main() {
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},
         {"FilteredTailsStayClose", FilteredTailsStayClose},
         {"HeldNotesGoLowRate", HeldNotesGoLowRate},
+        {"ShrunkSamplesStayClose", ShrunkSamplesStayClose},
+        {"StealCutDropsTheVictim", StealCutDropsTheVictim},
         {"OpenFiltersSkipInPerformance", OpenFiltersSkipInPerformance},
         {"VelocityMovesCutoff", VelocityMovesCutoff},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
@@ -1163,7 +1239,7 @@ int main() {
         for (auto& t : tests) {
             // Half-rate tails are a CPU shortcut: the GPU renders every voice at full rate.
             if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose || t.fn == FilteredTailsStayClose ||
-                t.fn == HeldNotesGoLowRate) continue;
+                t.fn == HeldNotesGoLowRate || t.fn == ShrunkSamplesStayClose || t.fn == StealCutDropsTheVictim) continue;
             const int before = g_failures;
             t.fn();
             std::printf("%s %s [gpu]\n", g_failures == before ? "ok  " : "FAIL", t.name);

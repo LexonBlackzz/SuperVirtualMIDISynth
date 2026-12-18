@@ -310,6 +310,8 @@ void SettingsOnSharedEngine(HMODULE dll) {
     const std::string before = GetText(s, "voices.quarter_rate_tails");
     CHECK(SVMS_Set(s, "voices.quarter_rate_tails", "true") == SVMS_RESULT_UNSUPPORTED);
     CHECK(GetText(s, "voices.quarter_rate_tails") == before);
+    CHECK(SVMS_Set(s, "voices.shrunk_samples", "true") == SVMS_RESULT_UNSUPPORTED);
+    CHECK(SVMS_Set(s, "voices.steal_cut", "true") == SVMS_RESULT_UNSUPPORTED);
 
     // BadValuesRejected
     CHECK(SVMS_Set(s, "reverb.mix", "\"loud\"") == SVMS_RESULT_INVALID_ARGUMENT);

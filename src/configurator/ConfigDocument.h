@@ -154,6 +154,9 @@ struct ConfigValues {
     bool halfRateTails = false;
     bool quarterRateTails = false;
     bool lowRateHeld = false;
+    bool lowRateFiltered = true;
+    bool shrunkSamples = false;
+    bool stealCut = false;
     uint32_t lowRateMaxHz = 4000u;
     // Experimental: pick steal victims from a bounded sample of voices instead
     // of the quietest one (needs restart).

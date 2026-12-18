@@ -52,8 +52,9 @@ struct CoreConfig {
     bool keyMerge = false;                     // voices.key_merge (performance mode only)
     bool halfRateTails = false;                // voices.half_rate_tails (performance mode only)
     bool quarterRateTails = false;             // voices.quarter_rate_tails: tails at quarter rate (performance mode only)
-    bool shrunkSamples = false;                // spike: low-rate voices read pre-shrunk sample copies
-    bool stealCut = false;                     // spike: a stolen voice stops at the block start, no ghost
+    bool lowRateFiltered = true;               // voices.low_rate_filtered: filtered voices take low-rate tails too
+    bool shrunkSamples = false;                // voices.shrunk_samples: low-rate voices read pre-shrunk sample copies
+    bool stealCut = false;                     // voices.steal_cut: a stolen voice stops at the block start (performance mode only)
     bool lowRateHeld = false;                  // voices.low_rate_held: decay/sustain at the tail rate too (needs a tail rate)
     // Only tails whose sound is dark enough go to a low rate: RMS frequency
     // (as played, after pitch) at most this for quarter rate, twice it for half.
@@ -82,6 +83,7 @@ struct CoreStats {
     uint32_t capacity = 0u;                    // slots allocated now (<= the limit)
     uint64_t halfRateBlocks = 0u;              // half-rate tails: voice-blocks rendered at half rate
     uint64_t quarterRateBlocks = 0u;           // deep tails: voice-blocks rendered at quarter rate
+    uint64_t shrunkBlocks = 0u;                // low-rate voice-blocks that read a shrunk sample copy
     uint64_t merged = 0u;                      // key merging: note-ons joined to a recent one
     uint32_t releasing = 0u, held = 0u;        // last block: voices releasing / held by a pedal
     bool gpu = false;                          // voices render on the GPU

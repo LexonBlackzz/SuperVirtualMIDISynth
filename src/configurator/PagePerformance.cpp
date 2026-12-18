@@ -654,6 +654,34 @@ void DrawPerformancePageV4(ConfigDocument& doc) {
         ui::EndRow();
     }
     {
+        const ChipDef c[] = {{"Saves CPU", ChipKind::Cpu}, {"Filtered tails dull a little", ChipKind::Bad}};
+        ui::BeginRow("lowRateFiltered", "Low-rate filtered tails",
+                     "Voices with a low-pass filter take the half- or quarter-rate tails too, their filter rebuilt "
+                     "for the lower rate. Needs half- or quarter-rate tails. Applies on restart.",
+                     toggle, c, 2);
+        if (ui::Toggle("##lowratefiltered", &w.lowRateFiltered, 0.08f)) doc.MarkDirty();
+        ui::EndRow();
+    }
+    {
+        const ChipDef c[] = {{"Saves CPU", ChipKind::Cpu}, {"Uses more memory", ChipKind::Bad}};
+        ui::BeginRow("shrunkSamples", "Shrunk samples",
+                     "Low-rate voices read half- and quarter-size copies of the samples, built when the SoundFont "
+                     "loads (about 75% more sample memory). Much less memory traffic at high voice counts. "
+                     "Needs half- or quarter-rate tails. Applies on restart.",
+                     toggle, c, 2);
+        if (ui::Toggle("##shrunksamples", &w.shrunkSamples, 0.08f)) doc.MarkDirty();
+        ui::EndRow();
+    }
+    {
+        const ChipDef c[] = {{"Saves CPU", ChipKind::Cpu}, {"Stolen notes end abruptly", ChipKind::Bad}};
+        ui::BeginRow("stealCut", "Cut stolen voices",
+                     "A stolen voice goes silent at the start of its block instead of playing to the steal and "
+                     "fading out. Note timing is unchanged. Applies on restart.",
+                     toggle, c, 2);
+        if (ui::Toggle("##stealcut", &w.stealCut, 0.08f)) doc.MarkDirty();
+        ui::EndRow();
+    }
+    {
         const ImVec2 size(258.0f * ui::Scale(), 28.0f * ui::Scale());
         ui::BeginRow("lowRateHz", "Brightest low-rate tail (Hz)",
                      "Only tails whose sound sits at or below this go to quarter rate (twice it: half rate); "

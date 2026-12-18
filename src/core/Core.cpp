@@ -354,8 +354,8 @@ struct Core::Impl {
     // the first time a note uses it; rotating voices keep the plain store
     // (their companion store has no unrolled copy).
     std::vector<float> unroll;
-    std::shared_ptr<const ShrunkStore> shrunk;   // copies of storeData (spike)
-    std::vector<float> unrollShrunk[2];          // copies of unroll (spike)
+    std::shared_ptr<const ShrunkStore> shrunk, pendingShrunk;   // copies of storeData (voices.shrunk_samples)
+    std::vector<float> unrollShrunk[2];                          // copies of unroll
     struct Unrolled { uint32_t loopEnd = 0u, end = 0u, at = 0u, copies = 0u; };
     std::unordered_map<uint64_t, Unrolled> unrolled;
     // 31-EDO (melodic channels): key k plays pitch k x 12/31 semitones.  The
@@ -464,7 +464,7 @@ struct Core::Impl {
         const size_t i = f == 4u ? 1u : 0u;
         if (v.flags & kUnrolled) {
             const std::vector<float>& q = unrollShrunk[i];
-            return q.size() >= (unroll.size() + f - 1u) / f + 8u ? q.data() : nullptr;
+            return q.size() >= (unroll.size() - 8u + f - 1u) / f + 8u ? q.data() : nullptr;   // unroll ends in 8 padding frames
         }
         return shrunk ? shrunk->q[i].data() : nullptr;
     }
@@ -481,6 +481,7 @@ struct Core::Impl {
         const float* q = cfg.shrunkSamples && g > 1u ? ShrunkSamples(v, g) : nullptr;
         if (!q) return run(v, h, n);
         f = g;
+        ++shrunkCount;
         const uint32_t shift = f == 4u ? 2u : 1u;
         const uint64_t stepLow = uint64_t(double(v.step) * 4294967296.0);
         if (stepLow == 0u) return run(v, h, n);
@@ -901,6 +902,8 @@ struct Core::Impl {
             if (s == kNone) return kNone;
         }
         ++stats.steals;
+        // voices.steal_cut: the victim goes silent at the block start instead
+        // of playing to the steal frame and fading (no ghost to render).
         if (!(cfg.stealCut && cfg.performance)) Ghostify(s, frame, false);
         UnlinkAll(s);
         return s;
@@ -942,7 +945,7 @@ struct Core::Impl {
         v.velocity = velocity;
         v.flags = uint8_t((in.filter && !(performance && in.openFilter) ? kFilter : 0u) | (in.loopMode == 3u ? kReleaseKillsLoop : 0u) |
                           (in.unrolled ? kUnrolled : 0u) | (in.sharpFilter ? kSharpFilter : 0u));
-        if ((v.flags & kFilter) && lowRateMax > 0.0f) v.lowFilter = LowFilterFor(in.fc, in.q);
+        if ((v.flags & kFilter) && cfg.lowRateFiltered && lowRateMax > 0.0f) v.lowFilter = LowFilterFor(in.fc, in.q);
         if (in.delay) { v.stage = kDelay; v.left = in.delay; } else EnterStage(v, kAttack);
         if (v.end < 2u || v.start + end > (in.unrolled ? unroll.size() : size_t(fonts.frames)))
             v.end = 0u;  // invalid: retires at once
@@ -1456,16 +1459,16 @@ struct Core::Impl {
     }
 
     std::atomic<uint64_t> voiceSamples{0u}, segments{0u};
-    static inline thread_local uint64_t counted = 0u, segs = 0u, halfCount = 0u, quarterCount = 0u;
+    static inline thread_local uint64_t counted = 0u, segs = 0u, halfCount = 0u, quarterCount = 0u, shrunkCount = 0u;
     static inline thread_local float* halfL = nullptr;
     static inline thread_local float* halfR = nullptr;
     static inline thread_local float* quarterL = nullptr;
     static inline thread_local float* quarterR = nullptr;
     static inline thread_local std::vector<float> halfStore;
-    std::atomic<uint64_t> halfVoiceBlocks{0u}, quarterVoiceBlocks{0u};
+    std::atomic<uint64_t> halfVoiceBlocks{0u}, quarterVoiceBlocks{0u}, shrunkVoiceBlocks{0u};
     std::atomic<uint32_t> releasing{0u}, held{0u};   // this block's voices, for diagnostics
     void RenderJob(uint32_t job, float* outL, float* outR, float* const* busL, float* const* busR) {
-        counted = segs = halfCount = quarterCount = 0u;
+        counted = segs = halfCount = quarterCount = shrunkCount = 0u;
         const uint32_t half = stretchFrames / 2u, quarter = stretchFrames / 4u;
         halfL = halfR = quarterL = quarterR = nullptr;
         if (performance && (cfg.halfRateTails || cfg.quarterRateTails) && !busL) {
@@ -1522,6 +1525,7 @@ struct Core::Impl {
         if (quarterL && quarterCount) Upsample<4u>(quarterL, quarter, outL), Upsample<4u>(quarterR, quarter, outR);
         halfVoiceBlocks += halfCount;
         quarterVoiceBlocks += quarterCount;
+        shrunkVoiceBlocks += shrunkCount;
         voiceSamples += counted;
         segments += segs;
     }
@@ -1908,6 +1912,11 @@ void Core::SetFonts(const CoreFonts& fonts) {
     // Converted here, on the caller's thread, so the swap at the next block
     // only moves the result.  Out of memory: the swap does not happen.
     if (!fonts.floatSamples && !ToFloat(fonts, impl_->pendingStore)) return;
+    // The shrunk copies are built here too (shared with the other cores on
+    // the same store); without them the new font reads the full store.
+    impl_->pendingShrunk = impl_->cfg.shrunkSamples
+        ? SharedShrunk(fonts.samples, fonts.floatSamples ? fonts.floatSamples : impl_->pendingStore.data(), fonts.frames)
+        : nullptr;
     impl_->pendingFonts = fonts;
     impl_->fontsPending = true;
 }
@@ -1961,7 +1970,7 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
             m.unrolled.clear();
             m.brightness.clear();
             std::vector<float>().swap(m.unroll);
-            m.shrunk.reset();   // spike: a font swap drops the copies
+            m.shrunk = std::move(m.pendingShrunk);
             for (auto& q : m.unrollShrunk) std::vector<float>().swap(q);
             if (m.gpu && !m.gpu->SetSamples(m.fonts.samples, m.fonts.frames)) {
                 m.GpuLost();
@@ -2016,6 +2025,7 @@ CoreStats Core::Stats() const {
     s.voiceSamples = impl_->voiceSamples.load();
     s.halfRateBlocks = impl_->halfVoiceBlocks.load();
     s.quarterRateBlocks = impl_->quarterVoiceBlocks.load();
+    s.shrunkBlocks = impl_->shrunkVoiceBlocks.load();
     s.segments = impl_->segments.load();
     s.releasing = impl_->releasing.load();
     s.held = impl_->held.load();

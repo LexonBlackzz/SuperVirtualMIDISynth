@@ -176,6 +176,12 @@ struct EngineConfig {
     bool quarterRateTails;
     // Held notes (decay, sustain) take the tail rate too once past their onset.
     bool lowRateHeld;
+    // Filtered voices take the low-rate tails too (their filter rebuilt).
+    bool lowRateFiltered;
+    // Low-rate voices read pre-shrunk copies of the samples (more memory).
+    bool shrunkSamples;
+    // A stolen voice stops at the block start instead of fading out.
+    bool stealCut;
     // Only tails whose sound (RMS frequency as played) is at most this go to
     // quarter rate, twice it to half rate; brighter tails stay exact.
     uint32_t lowRateMaxHz;
