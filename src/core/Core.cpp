@@ -232,14 +232,14 @@ private:
 }  // namespace
 
 // Pre-shrunk copies of a sample store for low-rate voices: q[0][j] is the
-// store low-passed and taken at 2j, q[1][j] at 4j (windowed sinc, cutoff 0.45
-// of the new Nyquist).  A low-rate voice reads every second or fourth frame,
+// store low-passed and taken at 2j, q[1][j] at 4j (windowed sinc, cutoff
+// 0.95 of the new Nyquist).  A low-rate voice reads every second or fourth frame,
 // which still touches every cache line of the full store; the copies are 2x
 // and 4x smaller.  Taps stop at [lo, hi).
 struct ShrunkStore { std::vector<float> q[2]; };
 static std::vector<float> MakeShrinkTaps(int factor) {
-    const int half = 8 * factor;
-    const double fc = 0.45 / factor, pi = 3.14159265358979;
+    const int half = 16 * factor;
+    const double fc = 0.475 / factor, pi = 3.14159265358979;
     std::vector<double> d;
     double sum = 0.0;
     for (int k = -half; k <= half; ++k) {
@@ -472,8 +472,15 @@ struct Core::Impl {
     // copy for every stretch that cannot reach a loop wrap or the sample end,
     // and the full store around those.
     uint32_t RunShrunk(Voice& v, const RunArgs& h, uint32_t n, uint32_t f) {
-        const float* q = cfg.shrunkSamples ? ShrunkSamples(v, f) : nullptr;
+        // The copy g keeps source content up to 0.475 / g cycles per frame;
+        // the low-rate output carries up to 0.5 / stride.  A voice played
+        // below its sample's pitch (stride under g / 0.95) takes the next
+        // smaller shrink, so its tail keeps all the treble the low rate can.
+        uint32_t g = f;
+        while (g > 1u && float(g) > 0.95f * v.step) g >>= 1u;
+        const float* q = cfg.shrunkSamples && g > 1u ? ShrunkSamples(v, g) : nullptr;
         if (!q) return run(v, h, n);
+        f = g;
         const uint32_t shift = f == 4u ? 2u : 1u;
         const uint64_t stepLow = uint64_t(double(v.step) * 4294967296.0);
         if (stepLow == 0u) return run(v, h, n);
