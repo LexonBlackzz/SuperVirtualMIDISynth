@@ -52,6 +52,7 @@ struct CoreConfig {
     bool keyMerge = false;                     // voices.key_merge (performance mode only)
     bool halfRateTails = false;                // voices.half_rate_tails (performance mode only)
     bool quarterRateTails = false;             // voices.quarter_rate_tails: tails at quarter rate (performance mode only)
+    bool lowRateHeld = false;                  // voices.low_rate_held: decay/sustain at the tail rate too (needs a tail rate)
     // Only tails whose sound is dark enough go to a low rate: RMS frequency
     // (as played, after pitch) at most this for quarter rate, twice it for half.
     float lowRateMaxHz = 4000.0f;               // voices.low_rate_max_hz

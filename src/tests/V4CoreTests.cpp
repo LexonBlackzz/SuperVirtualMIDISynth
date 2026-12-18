@@ -611,6 +611,117 @@ static void FilteredTailsStayClose() {
     }
 }
 
+// voices.low_rate_held: dark notes still held (decay, sustain) render at the
+// tail rate too.  Levels stay within 0.5 dB, the decay reaches sustain in the
+// same block, the note-off still lands on its exact frame, entering the low
+// rate does not blip (plain, filtered and pedal-held notes), the onset stays
+// exact, and the switch
+// changes nothing without low-rate tails or in Quality mode.
+static void HeldNotesGoLowRate() {
+    struct Case { bool performance = true, quarter = true, held = false; int16_t fc = 0; };
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::AVX2}) {
+        auto run = [&](const Case& k, std::vector<RenderEvent> ev, CoreStats* st = nullptr) {
+            TestFont font(16384, true);                  // 480 Hz sine at key 60
+            SFSampleRegion& r = font.data->regions[0];
+            r.decayVolEnv = 0;                           // 1 s decay
+            r.sustainVolEnv = 200;                       // to -20 dB
+            r.releaseVolEnv = 0;                         // 1 s release
+            if (k.fc) { r.filterType = uint8_t(FilterType::LowPass2Pole); r.initialFilterFc = k.fc; }
+            CoreConfig c = Config(16u, b);
+            c.performance = k.performance;
+            c.quarterRateTails = k.quarter;
+            c.lowRateHeld = k.held;
+            c.lowRateMaxHz = 4000.0f;
+            Core core;
+            CHECK(core.Init(c, font.fonts));
+            const Out o = Play(core, ev, 65536u, 1024u);
+            if (st) *st = core.Stats();
+            return o;
+        };
+        auto levelsMatch = [&](const Out& a, const Out& o, uint32_t from, uint32_t to) {
+            for (uint32_t w = from; w < to; w += 4096u) {
+                double ea = 0.0, eo = 0.0;
+                for (uint32_t i = w; i < w + 4096u; ++i) {
+                    ea += double(a.l[i]) * a.l[i];
+                    eo += double(o.l[i]) * o.l[i];
+                }
+                const double db = 10.0 * std::log10(eo / ea);
+                if (std::fabs(db) > 0.5) std::fprintf(stderr, "  held window %u: %.2f dB\n", w, db);
+                CHECK(std::fabs(db) <= 0.5);
+            }
+        };
+        // Error relative to the level per 1024-frame block.
+        auto rel = [&](const Out& a, const Out& o, int w) {
+            float e = 0.0f, pk = 0.0f;
+            for (uint32_t i = 1024u * w; i < 1024u * (w + 1); ++i) {
+                e = std::max(e, std::fabs(a.l[i] - o.l[i]));
+                pk = std::max(pk, std::fabs(a.l[i]));
+            }
+            return e / pk;
+        };
+        // The steady error swings with the tone's phase against the low-rate
+        // grid (a period of about 22 blocks here), so compare with its peak.
+        auto noBlip = [&](const Out& a, const Out& o, std::initializer_list<int> moves) {
+            float steady = 0.0f;
+            for (int w = 10; w < 38; ++w) steady = std::max(steady, rel(a, o, w));
+            for (int w : moves) {
+                if (rel(a, o, w) > 1.2f * steady) std::fprintf(stderr, "  held block %d: %.2e vs %.2e\n", w, rel(a, o, w), steady);
+                CHECK(rel(a, o, w) <= 1.2f * steady);
+            }
+        };
+        const std::vector<RenderEvent> note = {On(60u, 0u), Off(60u, 40000u)};
+        Case tails, held;
+        held.held = true;
+        CoreStats st, stHeld;
+        const Out a = run(tails, note, &st), o = run(held, note, &stHeld);
+        CHECK(stHeld.quarterRateBlocks > st.quarterRateBlocks + 20u);
+        levelsMatch(a, o, 2048u, 61440u);
+        // The onset stays exact: an instant attack starts the note in its
+        // decay, and its first 2048 frames still render at full rate.
+        float onset = 0.0f;
+        for (uint32_t i = 0; i < 2048u; ++i) onset = std::max(onset, std::fabs(a.l[i] - o.l[i]));
+        CHECK(onset == 0.0f);
+        noBlip(a, o, {1, 2, 3, 39});
+        // The decay reaches sustain in the same block: the first block whose
+        // peak is within 1% of the sustained peak (block 35).
+        auto settled = [&](const Out& x) {
+            auto peak = [&](int w) {
+                float p = 0.0f;
+                for (uint32_t i = 1024u * w; i < 1024u * (w + 1); ++i) p = std::max(p, std::fabs(x.l[i]));
+                return p;
+            };
+            const float s = peak(35);
+            for (int w = 1; w < 35; ++w) if (peak(w) <= 1.01f * s) return w;
+            return 35;
+        };
+        CHECK(settled(a) == settled(o));
+        // The note-off lands on its exact frame: moving it moves the output
+        // from that frame on and not before.
+        const Out later = run(held, {On(60u, 0u), Off(60u, 40064u)});
+        float before = 0.0f, after = 0.0f;
+        for (uint32_t i = 0; i < 40000u; ++i) before = std::max(before, std::fabs(o.l[i] - later.l[i]));
+        for (uint32_t i = 40000u; i < 40064u; ++i) after = std::max(after, std::fabs(o.l[i] - later.l[i]));
+        CHECK(before == 0.0f && after > 0.0f);
+        // Held by the pedal after its note-off.
+        const std::vector<RenderEvent> pedal = {On(60u, 0u), CC(64u, 127u, 512u), Off(60u, 2048u), CC(64u, 0u, 30000u)};
+        levelsMatch(run(tails, pedal), run(held, pedal), 4096u, 28672u);
+        // Filtered.
+        Case ft = tails, fh = held;
+        ft.fc = fh.fc = 8232;
+        const Out fa = run(ft, note), fo = run(fh, note);
+        levelsMatch(fa, fo, 2048u, 61440u);
+        noBlip(fa, fo, {1, 2, 3, 39});
+        // Without low-rate tails, or in Quality mode, the switch does nothing.
+        Case off, offHeld, quality, qualityHeld;
+        off.quarter = offHeld.quarter = false;
+        offHeld.held = true;
+        quality.performance = qualityHeld.performance = false;
+        qualityHeld.held = true;
+        CHECK(MaxDiff(run(off, note), run(offHeld, note)) == 0.0f);
+        CHECK(MaxDiff(run(quality, note), run(qualityHeld, note)) == 0.0f);
+    }
+}
+
 // Open filters (performance mode): a low-pass at 13500 cents is dropped, so
 // the voice renders exactly as one without a filter; a closed one stays, and
 // quality mode keeps both.
@@ -1021,6 +1132,7 @@ int main() {
         {"RepeatedControllersAreFree", RepeatedControllersAreFree},
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},
         {"FilteredTailsStayClose", FilteredTailsStayClose},
+        {"HeldNotesGoLowRate", HeldNotesGoLowRate},
         {"OpenFiltersSkipInPerformance", OpenFiltersSkipInPerformance},
         {"VelocityMovesCutoff", VelocityMovesCutoff},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
@@ -1035,7 +1147,8 @@ int main() {
         g_gpu = true;
         for (auto& t : tests) {
             // Half-rate tails are a CPU shortcut: the GPU renders every voice at full rate.
-            if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose || t.fn == FilteredTailsStayClose) continue;
+            if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose || t.fn == FilteredTailsStayClose ||
+                t.fn == HeldNotesGoLowRate) continue;
             const int before = g_failures;
             t.fn();
             std::printf("%s %s [gpu]\n", g_failures == before ? "ok  " : "FAIL", t.name);

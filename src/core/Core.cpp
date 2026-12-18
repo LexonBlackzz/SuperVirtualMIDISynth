@@ -321,6 +321,7 @@ struct Core::Impl {
     // never shrinks, so indices stay valid.  Voice::lowFilter holds the index
     // and, in its top two bits, the rate the voice's z1/z2 (and fa0/fb1/fb2)
     // are at: 0 full, 1 half, 2 quarter.
+    static constexpr uint32_t kHeldOnsetFrames = 2048u;   // sample frames a held note plays before it may drop rate
     static constexpr uint32_t kRateShift = 30u, kLowFilterIndex = (1u << kRateShift) - 1u;
     static constexpr uint32_t kMaxWarm = 512u;   // a filter that rings longer keeps the full rate
     struct LowFilter {
@@ -1172,17 +1173,26 @@ struct Core::Impl {
         // this block renders every other frame (half rate: twice the step,
         // the squared release decay) or every fourth (quarter rate) into the
         // job's low-rate planes; the job upsamples them once.  Nothing above
-        // 12 kHz (half) or 6 kHz (quarter) survives in the tail.  A filtered
-        // voice runs its low-pass rebuilt for the lower rate (MoveFilter) and
-        // stays at that rate until it renders at full rate again.
+        // 12 kHz (half) or 6 kHz (quarter) survives in the tail.  With
+        // voices.low_rate_held, held notes in decay or sustain take the same
+        // rate once they have played kHeldOnsetFrames of their sample (an
+        // instant SF2 attack starts a note in its decay, and the onset is
+        // where the highs are); a decay runs its slope to the f-th power over
+        // frames-left / f, like the release.  A filtered voice runs its
+        // low-pass rebuilt for the lower rate (MoveFilter) and stays at that
+        // rate until it renders at full rate again.
         const bool filtered = (v.flags & kFilter) != 0u;
+        const bool lowStage = v.stage == kRelease ||
+                              (cfg.lowRateHeld && (v.stage == kDecay || v.stage == kSustain) && (v.pos >> 32) >= kHeldOnsetFrames);
+        // Frames the stage still counts down (UINT32_MAX: none).
+        const uint32_t stageLeft = v.stage == kRelease ? v.relLeft : v.stage == kDecay ? v.left : UINT32_MAX;
         if (halfL && start == 0u && release == kNone && end >= stretchFrames && list.empty() &&
             !r && !muted && !busL && (stretchFrames & 1u) == 0u &&
             (!filtered || (v.lowFilter != UINT32_MAX && lowFilters[v.lowFilter & kLowFilterIndex].ok)) &&
             !(vibStep != 0.0f && vibCents > 0.0f && st.depth > 0.0f) &&
-            v.stage == kRelease && (v.relLeft == UINT32_MAX || v.relLeft >= 4u) &&
+            lowStage && (stageLeft == UINT32_MAX || stageLeft >= 4u) &&
             v.bright * v.step <= 2.0f * lowRateMax) {
-            const bool quarter = quarterL && (stretchFrames & 3u) == 0u && (v.relLeft == UINT32_MAX || v.relLeft >= 8u) &&
+            const bool quarter = quarterL && (stretchFrames & 3u) == 0u && (stageLeft == UINT32_MAX || stageLeft >= 8u) &&
                                  v.bright * v.step <= lowRateMax;
             const uint32_t f = quarter ? 4u : 2u;
             if (filtered && (v.lowFilter >> kRateShift) != (quarter ? 2u : 1u)) MoveFilter(v, quarter ? 2u : 1u);
@@ -1198,6 +1208,12 @@ struct Core::Impl {
             v.step = step * float(f);
             v.releaseDecay = quarter ? (decay * decay) * (decay * decay) : decay * decay;
             v.relLeft = relLow;
+            const float slope = v.decaySlope;
+            const uint32_t left = v.left, leftLow = left / f;
+            if (v.stage == kDecay) {
+                v.decaySlope = quarter ? (slope * slope) * (slope * slope) : slope * slope;
+                v.left = leftLow;
+            }
             const uint32_t n = stretchFrames / f;
             const uint32_t got = run(v, h, n);
             // The upsampler needs the two low-rate samples past the block to
@@ -1212,6 +1228,8 @@ struct Core::Impl {
             }
             v.step = step;
             v.releaseDecay = decay;
+            v.decaySlope = slope;
+            if (v.stage == kDecay) v.left = left - f * (leftLow - v.left);
             if (rel != UINT32_MAX && v.stage != kDone) v.relLeft = rel - f * (relLow - v.relLeft);
             counted += got;
             ++segs;
