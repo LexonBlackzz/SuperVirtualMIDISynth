@@ -758,7 +758,7 @@ struct Core::Impl {
             if (s == kNone) return kNone;
         }
         ++stats.steals;
-        Ghostify(s, frame, false);
+        if (!(cfg.stealCut && cfg.performance)) Ghostify(s, frame, false);
         UnlinkAll(s);
         return s;
     }
