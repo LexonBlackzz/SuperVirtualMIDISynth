@@ -99,9 +99,7 @@ public:
                 // Asked for per session (or process-wide by SVMS_CORE=v4), never
                 // from the user's config: sessions that pin SoundFonts to channels
                 // or filter by program stay on v3.
-                const char* coreEnv = std::getenv("SVMS_CORE");
-                if ((config->flags & SVMS_OFFLINE_FLAG_V4_CORE) != 0u ||
-                    (coreEnv && std::strcmp(coreEnv, "v4") == 0)) {
+                if (UsesV4(*config)) {
                     // The v4 core renders and a
                     // one-voice StandaloneSynth holds the SoundFonts and runs the
                     // reverb / mono / limiter chain after it.
@@ -500,6 +498,18 @@ private:
     }
 #endif
 
+    // The v4 core, asked for per session or process-wide by SVMS_CORE=v4.
+    static bool UsesV4(const SVMS_OfflineSessionConfig& config) {
+#if defined(SVMS_XP_COMPAT)
+        (void)config;
+        return false;
+#else
+        const char* coreEnv = std::getenv("SVMS_CORE");
+        return (config.flags & SVMS_OFFLINE_FLAG_V4_CORE) != 0u ||
+               (coreEnv && std::strcmp(coreEnv, "v4") == 0);
+#endif
+    }
+
     static bool ValidateConfig(const SVMS_OfflineSessionConfig& config) {
         if (config.struct_size < sizeof(SVMS_OfflineSessionConfig) ||
             config.struct_version != SVMS_STRUCT_VERSION_1 ||
@@ -507,7 +517,9 @@ private:
              config.session_kind != SVMS_SESSION_SILENT_ANALYSIS) ||
             (config.flags & ~SVMS_OFFLINE_FLAG_V4_CORE) != 0u || config.sample_rate < 8000u ||
             config.sample_rate > 384000u || config.max_voices == 0u ||
-            uint64_t(config.max_voices) > uint64_t(kMaxPolyphony) * (std::max)(1u, config.shards) ||  // split across shards
+            // v3 splits its pool across shards; v4 has no ceiling but the caller's.
+            (!UsesV4(config) &&
+             uint64_t(config.max_voices) > uint64_t(kMaxPolyphony) * (std::max)(1u, config.shards)) ||
             config.render_threads > 64u || config.shards > 64u ||
             config.max_block_frames < 16u ||
             config.max_block_frames > 1048576u ||

@@ -49,14 +49,15 @@ struct Run {
 constexpr uint32_t kBlock = 512u, kNoteAt = 100u;
 
 // A4 at frame 100 of the first block; block 4 resets; block 5 renders silence.
-bool Play(const SVMS_Interface& api, const std::string& sfz, bool v4, Run& run) {
+bool Play(const SVMS_Interface& api, const std::string& sfz, bool v4, Run& run,
+          uint32_t voices = 64u) {
     SVMS_OfflineSessionConfig config{};
     config.struct_size = sizeof(config);
     config.struct_version = SVMS_STRUCT_VERSION_1;
     config.session_kind = SVMS_SESSION_OFFLINE_RENDER;
     config.flags = v4 ? SVMS_OFFLINE_FLAG_V4_CORE : 0u;
     config.sample_rate = 44100u;
-    config.max_voices = 64u;
+    config.max_voices = voices;
     config.render_threads = 1u;
     config.max_block_frames = kBlock;
     config.render_backend = SVMS_RENDER_BACKEND_SCALAR;
@@ -120,6 +121,12 @@ int main(int argc, char** argv) {
     Run v3, v4;
     Check(Play(api, sfz, false, v3), "v3 session renders");
     Check(Play(api, sfz, true, v4), "v4 session renders");
+
+    // v4 takes a pool far past v3's ceiling; v3 still refuses it.
+    Run big;
+    Check(Play(api, sfz, true, big, 1000000u), "v4 session with a million voices");
+    Run refused;
+    Check(!Play(api, sfz, false, refused, 1000000u), "v3 session refuses a million voices");
 
     Check(v4.before == 0.0f, "v4: silent before the note-on frame");
     Check(v4.after > 0.01f, "v4: the note sounds");
