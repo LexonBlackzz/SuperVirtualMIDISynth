@@ -1579,6 +1579,14 @@ if(SVMS_BUILD_TESTS)
         tests/RemoteClientSmoke.cpp)
     target_compile_definitions(svms_v3_remote_client_smoke PRIVATE
         NOMINMAX WIN32_LEAN_AND_MEAN)
+    add_executable(svms_v4_offline_smoke tests/OfflineV4Smoke.cpp)
+    target_include_directories(svms_v4_offline_smoke PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_dependencies(svms_v4_offline_smoke svmsapi)
+    add_test(NAME svms_v4_offline
+             COMMAND svms_v4_offline_smoke "$<TARGET_FILE:svmsapi>")
+    set_tests_properties(svms_v4_offline PROPERTIES TIMEOUT 120)
+
     target_include_directories(svms_v3_remote_client_smoke PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}")
     if(SVMS_XP_COMPAT)

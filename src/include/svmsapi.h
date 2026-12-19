@@ -206,6 +206,12 @@ typedef struct SVMS_OfflineSessionConfig {
     uint32_t reserved[2];
 } SVMS_OfflineSessionConfig;
 
+/* SVMS_OfflineSessionConfig::flags. Render with the v4 core instead of v3 (a runtime
+   without it rejects the flag). It has no per-channel SoundFont pins or bank/program
+   filters yet: those calls return SVMS_RESULT_UNSUPPORTED. The environment value
+   SVMS_CORE=v4 does the same for every session of the process. */
+#define SVMS_OFFLINE_FLAG_V4_CORE 0x1u
+
 // frame_offset is exact within the current render call. Records must be
 // nondecreasing by frame_offset; equal-frame records retain array order.
 typedef struct SVMS_OfflineEvent {

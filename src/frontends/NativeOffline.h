@@ -3,12 +3,16 @@
 
 #include "synth/StandaloneSynth.h"
 #include "synth/ShardCores.h"
+#if !defined(SVMS_XP_COMPAT)
+#include "core/Core.h"
+#endif
 #include "include/svmsapi.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <memory>
@@ -90,6 +94,49 @@ public:
                     return SVMS_RESULT_INVALID_ARGUMENT;
                 }
                 std::string error;
+#if !defined(SVMS_XP_COMPAT)
+                const EngineConfig engineConfig = EngineConfig::Load();
+                // Asked for per session (or process-wide by SVMS_CORE=v4), never
+                // from the user's config: sessions that pin SoundFonts to channels
+                // or filter by program stay on v3.
+                const char* coreEnv = std::getenv("SVMS_CORE");
+                if ((config->flags & SVMS_OFFLINE_FLAG_V4_CORE) != 0u ||
+                    (coreEnv && std::strcmp(coreEnv, "v4") == 0)) {
+                    // The v4 core renders and a
+                    // one-voice StandaloneSynth holds the SoundFonts and runs the
+                    // reverb / mono / limiter chain after it.
+                    synthConfig.maxVoices = 1u;
+                    synthConfig.renderThreads = 1u;
+                    synthConfig.gpuApi = 0u;
+                    if (!state->synth.Initialize(synthConfig, error))
+                        return SVMS_RESULT_INTERNAL_ERROR;
+                    core::CoreConfig c;
+                    c.maxVoices = config->max_voices;
+                    c.maxFrames = config->max_block_frames;
+                    c.sampleRate = config->sample_rate;
+                    c.renderThreads = config->render_threads;
+                    c.backend = config->render_backend == SVMS_RENDER_BACKEND_AUTO
+                        ? RenderBackend::Auto : synthConfig.backend;
+                    c.rotationMode = engineConfig.phaseRotationMode;
+                    c.decimation = engineConfig.decimation;
+                    c.performance = !engineConfig.correctnessMode;
+                    c.keyMerge = engineConfig.keyMerge;
+                    c.halfRateTails = engineConfig.halfRateTails;
+                    c.quarterRateTails = engineConfig.quarterRateTails;
+                    c.lowRateHeld = engineConfig.lowRateHeld;
+                    c.lowRateFiltered = engineConfig.lowRateFiltered;
+                    c.shrunkSamples = engineConfig.shrunkSamples;
+                    c.stealCut = engineConfig.stealCut;
+                    c.lowRateMaxHz = float(engineConfig.lowRateMaxHz);
+                    c.tuningEdo = engineConfig.tuningEdo;
+                    c.live.masterVolume = 1.0f;   // the host applies it after
+                    // The v4 GPU stage is Vulkan only; Auto takes the first device.
+                    c.gpu = config->gpu_api == 1u || config->gpu_api == 3u;
+                    state->v4.reset(new (std::nothrow) core::Core());
+                    if (!state->v4 || !state->v4->Init(c, FontsOf(state->synth)))
+                        return SVMS_RESULT_NO_RESOURCES;
+                } else
+#endif
                 if (!state->cores.Init(state->synth, synthConfig, config->shards,
                                        config->max_block_frames, error))
                     return SVMS_RESULT_INTERNAL_ERROR;
@@ -147,6 +194,16 @@ public:
         try {
             std::string error;
             bool ok = true;
+#if !defined(SVMS_XP_COMPAT)
+            if (slot->state->v4) {
+                // Bank/program filters are routes the v4 core does not have yet.
+                if (filters) return SVMS_RESULT_UNSUPPORTED;
+                if (!slot->state->synth.SetSoundFonts(paths, error))
+                    return SVMS_RESULT_INTERNAL_ERROR;
+                slot->state->v4->SetFonts(FontsOf(slot->state->synth));
+                return SVMS_RESULT_OK;
+            }
+#endif
             slot->state->cores.ForEachCore(slot->state->synth,
                 [&](StandaloneSynth& core) {
                     ok = core.SetSoundFonts(paths, error, filters) && ok;
@@ -167,6 +224,9 @@ public:
         if (slot->token != session || !slot->state)
             return SVMS_RESULT_NOT_INITIALIZED;
         if (channel >= 16u) return SVMS_RESULT_INVALID_ARGUMENT;
+#if !defined(SVMS_XP_COMPAT)
+        if (slot->state->v4) return SVMS_RESULT_UNSUPPORTED;
+#endif
         bool ok = true;
         slot->state->cores.ForEachCore(slot->state->synth,
             [&](StandaloneSynth& core) {
@@ -183,6 +243,10 @@ public:
             return SVMS_RESULT_NOT_INITIALIZED;
         slot->state->cores.ForEachCore(slot->state->synth,
             [&](StandaloneSynth& core) { core.ResetAll(slot->state->outputFrame); });
+#if !defined(SVMS_XP_COMPAT)
+        if (slot->state->v4) slot->state->synth.ResetAll(slot->state->outputFrame);   // reverb, limiter
+#endif
+        slot->state->resetPending = true;   // the v4 core resets at the next block's start
         return SVMS_RESULT_OK;
     }
 
@@ -260,6 +324,31 @@ public:
                 state.pendingTailEvents.push_back(ev);
             }
         }
+#if !defined(SVMS_XP_COMPAT)
+        if (state.v4) {
+            // Events parked at the previous block's end, then a pending reset,
+            // come first at offset 0; the caller's events follow in order.
+            std::vector<RenderEvent> head;
+            if (state.resetPending) {
+                RenderEvent reset{};
+                reset.type = RenderEventType::Reset;
+                head.push_back(reset);
+                state.resetPending = false;
+            }
+            for (RenderEvent ev : state.pendingTailEvents) {
+                ev.frameOffset = 0u;
+                head.push_back(ev);
+            }
+            state.pendingTailEvents.clear();
+            state.renderEvents.insert(state.renderEvents.begin(), head.begin(), head.end());
+            if (frameCount) {
+                state.v4->Render(state.renderEvents.data(),
+                                 static_cast<uint32_t>(state.renderEvents.size()),
+                                 outL, outR, frameCount);
+                state.synth.PostProcess(outL, outR, frameCount);
+            }
+        } else
+#endif
         if (state.cores.Active()) {
             state.cores.RenderEvents(
                 state.synth, state.renderEvents.data(),
@@ -271,7 +360,7 @@ public:
                 static_cast<uint32_t>(state.renderEvents.size()),
                 outL, outR, frameCount, state.outputFrame);
         }
-        if (!state.pendingTailEvents.empty()) {
+        if (!state.v4 && !state.pendingTailEvents.empty()) {
             for (uint32_t core = 0u; core < state.cores.Count(); ++core) {
                 StandaloneSynth& synth = state.cores.At(state.synth, core);
                 synth.SetCursor(state.outputFrame + frameCount);
@@ -291,6 +380,9 @@ public:
         if (!slot) return false;
         std::lock_guard<std::mutex> guard(slot->mutex);
         if (slot->token != session || !slot->state) return false;
+#if !defined(SVMS_XP_COMPAT)
+        if (slot->state->v4) return false;   // the v4 core keeps no per-channel count
+#endif
         std::fill(std::begin(out), std::end(out), 0u);
         slot->state->cores.ForEachCore(slot->state->synth,
             [&](StandaloneSynth& core) {
@@ -325,6 +417,14 @@ public:
             state.synth, [](const StandaloneSynth& c) { return c.Free(); }));
         result.voice_steals = static_cast<uint32_t>(state.cores.Sum(
             state.synth, [](const StandaloneSynth& c) { return c.Steals(); }));
+#if !defined(SVMS_XP_COMPAT)
+        if (state.v4) {
+            const core::CoreStats st = state.v4->Stats();
+            result.active_voices = st.active;
+            result.free_voices = 0u;
+            result.voice_steals = static_cast<uint32_t>((std::min<uint64_t>)(st.steals, UINT32_MAX));
+        }
+#endif
         result.sample_rate = state.sampleRate;
         result.max_block_frames = state.maxBlockFrames;
         result.session_kind = state.sessionKind;
@@ -361,6 +461,10 @@ private:
     struct State {
         StandaloneSynth synth;
         ShardCores cores;
+#if !defined(SVMS_XP_COMPAT)
+        std::unique_ptr<core::Core> v4;   // set when synth.core is v4
+#endif
+        bool resetPending = false;
         std::vector<float> scratchLeft;
         std::vector<float> scratchRight;
         std::vector<RenderEvent> renderEvents;
@@ -380,12 +484,28 @@ private:
         std::unique_ptr<State> state;
     };
 
+#if !defined(SVMS_XP_COMPAT)
+    // The host's loaded SoundFont stack, as the v4 core takes it.
+    static core::CoreFonts FontsOf(const StandaloneSynth& host) {
+        core::CoreFonts fonts;
+        fonts.count = (std::min)(host.FontCount(), uint32_t(kMaxSoundFontStackEntries));
+        for (uint32_t i = 0u; i < fonts.count; ++i) {
+            fonts.data[i] = host.Font(i);
+            fonts.sampleBase[i] = host.FontSampleBase(i);
+        }
+        fonts.samples = host.SampleData();
+        fonts.hilbert = host.HilbertData();
+        fonts.frames = host.SampleFrames();
+        return fonts;
+    }
+#endif
+
     static bool ValidateConfig(const SVMS_OfflineSessionConfig& config) {
         if (config.struct_size < sizeof(SVMS_OfflineSessionConfig) ||
             config.struct_version != SVMS_STRUCT_VERSION_1 ||
             (config.session_kind != SVMS_SESSION_OFFLINE_RENDER &&
              config.session_kind != SVMS_SESSION_SILENT_ANALYSIS) ||
-            config.flags != 0u || config.sample_rate < 8000u ||
+            (config.flags & ~SVMS_OFFLINE_FLAG_V4_CORE) != 0u || config.sample_rate < 8000u ||
             config.sample_rate > 384000u || config.max_voices == 0u ||
             uint64_t(config.max_voices) > uint64_t(kMaxPolyphony) * (std::max)(1u, config.shards) ||  // split across shards
             config.render_threads > 64u || config.shards > 64u ||
