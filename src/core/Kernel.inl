@@ -13,7 +13,9 @@ struct Cursor {
     Cursor(uint64_t p, uint64_t step) : pos(p), chunk(step * kW) {
         for (int j = 0; j < kW; ++j) stepK[j] = step * uint64_t(j);
     }
-    template <int N> void Read(const float* const (&src)[N], F (&out)[N]) const { Fetch<N>(src, pos, stepK, out); }
+    static constexpr int kReaches = 1;   // ways to fetch, picked by the step before the chunk loop
+    static int Reach(uint64_t) { return 0; }
+    template <int N, int> void Read(const float* const (&src)[N], F (&out)[N]) const { Fetch<N>(src, pos, stepK, out); }
     void Next() { pos += chunk; }
 };
 #endif
@@ -198,8 +200,9 @@ struct Ladders {
 // voice gets a loop of its own with nothing in it that it does not use, so its
 // state stays in registers.  N is 2 for a stereo pair; Split is a pair panned
 // hard apart, whose halves each mix into their own side only (the other gain
-// is 0).  Same arithmetic in every instance.
-template <int St, bool Plain, int N, bool Split>
+// is 0).  Reach is the cursor's way to fetch.  Same arithmetic in every
+// instance.
+template <int St, bool Plain, int N, bool Split, int Reach>
 inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, ChunkFilter& cf,
                    bool& cfBuilt, uint32_t& frame, uint32_t run) {
     // The voice state lives in locals for the run: the output stores might
@@ -254,13 +257,13 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
             for (int i = 0; i < N; ++i) Prefetch(src[i] + ahead);
             if (N == 2 && phase) {
                 F one[1];
-                cursor.Read<1>({src[0]}, one);
+                cursor.template Read<1, Reach>({src[0]}, one);
                 x[0] = one[0];
-                other.Read<1>({src[N - 1]}, one);
+                other.template Read<1, Reach>({src[N - 1]}, one);
                 other.Next();
                 x[N - 1] = one[0];
             } else {
-                cursor.Read<N>(src, x);
+                cursor.template Read<N, Reach>(src, x);
             }
         }
         pos += chunkStep;
@@ -342,17 +345,75 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
     return finished;
 }
 
-// Picks the instance for the voice's stage.
-template <int N, bool Split>
+// The last frames of a run, too few for a chunk: computes a whole one (the
+// caller checked that it could run), mixes the first `take` frames of it and
+// leaves the voice after `keep` of them.  Unfiltered, unmuted voices only.
+template <int N, int Reach>
+inline bool Part(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, uint32_t n, uint32_t keep, uint32_t take) {
+    const float* src[N];
+    src[0] = a.samples + v.start;
+    if constexpr (N == 2) src[1] = a.samples + a.twin->start;
+    F x[N];
+    const Cursor cursor(v.pos, step);
+    if (N == 2 && a.twinPhase) {
+        F one[1];
+        cursor.template Read<1, Reach>({src[0]}, one);
+        x[0] = one[0];
+        Cursor(v.pos + a.twinPhase, step).template Read<1, Reach>({src[N - 1]}, one);
+        x[N - 1] = one[0];
+    } else {
+        cursor.template Read<N, Reach>(src, x);
+    }
+    F g = Set1(v.gain);
+    switch (v.stage) {
+    case kAttack: g = Min(Set1(v.target), Add(g, Load(k.attackK))); break;
+    case kDecay: g = Max(Set1(v.sustain), Mul(g, Load(k.decayK))); break;
+    case kRelease: g = Mul(g, Load(k.releaseK)); break;
+    default: break;
+    }
+    F l = Mul(Mul(x[0], g), Set1(a.mixL)), r = Mul(Mul(x[0], g), Set1(a.mixR));
+    if constexpr (N == 2) {
+        l = MulAdd(Mul(x[1], g), Set1(a.twinL), l);
+        r = MulAdd(Mul(x[1], g), Set1(a.twinR), r);
+    }
+    alignas(64) float lt[kW], rt[kW], gt[kW];
+    Store(lt, l);
+    Store(rt, r);
+    for (uint32_t j = 0u; j < take; ++j) {
+        a.outL[n + j] += lt[j];
+        a.outR[n + j] += rt[j];
+    }
+    if (keep == 0u) return false;
+    Store(gt, g);
+    v.gain = gt[keep - 1u];
+    v.pos += step * keep;
+    if (v.stage == kAttack || v.stage == kDecay) v.left -= keep;
+    if (v.stage != kRelease) return false;
+    if (v.relLeft == UINT32_MAX) return v.gain < a.floor;
+    v.relLeft -= keep;
+    return false;
+}
+
+// Picks the instance for the voice's stage and step.
+template <int N, bool Split, int Reach = 0>
 inline bool AnyChunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, ChunkFilter& cf,
                       bool& cfBuilt, uint32_t& n, uint32_t run) {
-    if (a.mute || (v.flags & kFilter)) return Chunks<-1, false, N, Split>(v, a, step, k, cf, cfBuilt, n, run);
+    if constexpr (Reach + 1 < Cursor::kReaches)
+        if (Cursor::Reach(step) > Reach) return AnyChunks<N, Split, Reach + 1>(v, a, step, k, cf, cfBuilt, n, run);
+    if (a.mute || (v.flags & kFilter)) return Chunks<-1, false, N, Split, Reach>(v, a, step, k, cf, cfBuilt, n, run);
     switch (v.stage) {
-    case kAttack: return Chunks<kAttack, true, N, Split>(v, a, step, k, cf, cfBuilt, n, run);
-    case kDecay: return Chunks<kDecay, true, N, Split>(v, a, step, k, cf, cfBuilt, n, run);
-    case kRelease: return Chunks<kRelease, true, N, Split>(v, a, step, k, cf, cfBuilt, n, run);
-    default: return Chunks<kSustain, true, N, Split>(v, a, step, k, cf, cfBuilt, n, run);
+    case kAttack: return Chunks<kAttack, true, N, Split, Reach>(v, a, step, k, cf, cfBuilt, n, run);
+    case kDecay: return Chunks<kDecay, true, N, Split, Reach>(v, a, step, k, cf, cfBuilt, n, run);
+    case kRelease: return Chunks<kRelease, true, N, Split, Reach>(v, a, step, k, cf, cfBuilt, n, run);
+    default: return Chunks<kSustain, true, N, Split, Reach>(v, a, step, k, cf, cfBuilt, n, run);
     }
+}
+
+template <int N, int Reach = 0>
+inline bool AnyPart(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, uint32_t n, uint32_t keep, uint32_t take) {
+    if constexpr (Reach + 1 < Cursor::kReaches)
+        if (Cursor::Reach(step) > Reach) return AnyPart<N, Reach + 1>(v, a, step, k, n, keep, take);
+    return Part<N, Reach>(v, a, step, k, n, keep, take);
 }
 
 inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
@@ -364,7 +425,34 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
     const bool split = a.twin && ((a.mixR == 0.0f && a.twinL == 0.0f) || (a.mixL == 0.0f && a.twinR == 0.0f));
     float fade = a.fade;
     uint32_t n = 0u;
-    while (n < frames) {
+    const auto ladders = [&] {
+        if (laddersBuilt) return;
+        laddersBuilt = true;
+        float d = 1.0f, r = 1.0f;
+        for (int j = 0; j < kW; ++j) {
+            k.decayK[j] = d *= v.decaySlope;
+            k.releaseK[j] = r *= v.releaseDecay;
+            k.attackK[j] = v.attackStep * float(j + 1);
+        }
+    };
+    const bool parts = kW > 1 && !a.rot && a.fadeStep == 0.0f && !a.mute && !(v.flags & kFilter);
+    while (n < frames || (parts && a.ahead && n == frames && !*a.aheadDone)) {
+        if (const uint32_t keep = frames - n; parts && keep < uint32_t(kW)) {
+            const uint32_t take = keep + a.ahead <= uint32_t(kW) ? keep + a.ahead : keep;
+            if (ChunkRun(v, step, uint32_t(kW)) != 0u) {
+                if (take == 0u) return frames;
+                ladders();
+                const bool finished = a.twin ? AnyPart<2>(v, a, step, k, n, keep, take) : AnyPart<1>(v, a, step, k, n, keep, take);
+                if (a.ahead && take > keep) *a.aheadDone = true;
+                if (finished) v.stage = kDone;
+                if (v.loop && Index(v.pos) >= v.loopEnd) {
+                    const uint64_t span = uint64_t(v.loopEnd - v.loopStart) << 32;
+                    v.pos -= span * ((v.pos - (uint64_t(v.loopStart) << 32)) / span);
+                }
+                return frames;
+            }
+            if (keep == 0u) return frames;
+        }
         const uint32_t run = a.rot || a.fadeStep != 0.0f ? 0u : ChunkRun(v, step, frames - n);
         if (run == 0u) {
             float s = 0.0f, s2 = 0.0f;
@@ -383,15 +471,7 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             if (done) { v.stage = kDone; return produced ? n : n - 1u; }
             continue;
         }
-        if (!laddersBuilt) {
-            laddersBuilt = true;
-            float d = 1.0f, r = 1.0f;
-            for (int j = 0; j < kW; ++j) {
-                k.decayK[j] = d *= v.decaySlope;
-                k.releaseK[j] = r *= v.releaseDecay;
-                k.attackK[j] = v.attackStep * float(j + 1);
-            }
-        }
+        ladders();
         const bool finished = !a.twin ? AnyChunks<1, false>(v, a, step, k, cf, cfBuilt, n, run)
             : split ? AnyChunks<2, true>(v, a, step, k, cf, cfBuilt, n, run)
                     : AnyChunks<2, false>(v, a, step, k, cf, cfBuilt, n, run);

@@ -28,6 +28,8 @@ struct RunArgs {
     float floor = 0.0f;                 // retire threshold
     float fade = 1.0f, fadeStep = 0.0f; // ghost fade-out ramp
     bool mute = false;                  // decimated: advance, mix nothing
+    uint32_t ahead = 0u;                // also mix this many frames past the end, leaving the voice at the end...
+    bool* aheadDone = nullptr;          // ...set when that was done (only where they fit the last chunk)
 };
 
 // Renders up to `frames` frames of `v` into args.out*[0..) and returns the

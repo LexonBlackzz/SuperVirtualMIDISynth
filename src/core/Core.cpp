@@ -398,6 +398,7 @@ struct Core::Impl {
             RunArgs a = h;
             a.outL += done;
             a.outR += done;
+            a.ahead = 0u;
             const uint64_t limit = uint64_t(v.loop ? v.loopEnd : v.end);
             const uint64_t margin = 2u * f + 4u;
             const uint64_t safe = limit > margin ? (limit - margin) << 32 : 0u;
@@ -422,6 +423,7 @@ struct Core::Impl {
                 v.loopStart = v.loopEnd = 0u;
                 v.step = step / float(f);
                 a.samples = q;
+                if (m == n - done && room >= uint64_t(m) + h.ahead) a.ahead = h.ahead;
                 const uint32_t got = run(v, a, m);
                 if (h.twin) h.twin->start = twinStart;
                 v.start = start; v.end = end; v.loopStart = ls; v.loopEnd = le; v.loop = loop; v.step = step;
@@ -1466,15 +1468,20 @@ struct Core::Impl {
                 v.left = leftLow;
             }
             const uint32_t n = stretchFrames / f;
+            bool aheadDone = false;
+            h.ahead = 2u;
+            h.aheadDone = &aheadDone;
             const uint32_t got = RunShrunk(v, h, n, f, &shrunkCount);
             // The upsampler needs the two low-rate samples past the block to
             // end the block where the next one starts; a throwaway copy of the
             // voice renders them (without them the edge clicks once a block),
-            // from the same sample copy the next block reads.
-            if (v.stage != kDone) {
+            // from the same sample copy the next block reads.  Mostly the run
+            // above had them left over in its last chunk.
+            if (v.stage != kDone && !aheadDone) {
                 Voice t = v;
                 Twin t2 = pair;
                 RunArgs ahead = h;
+                ahead.ahead = 0u;
                 ahead.twin = tw ? &t2 : nullptr;
                 ahead.outL += n;
                 ahead.outR += n;
