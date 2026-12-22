@@ -379,7 +379,7 @@ struct Core::Impl {
     // A low-rate run (v.step already f times the step) that reads the shrunk
     // copy for every stretch that cannot reach a loop wrap or the sample end,
     // and the full store around those.
-    uint32_t RunShrunk(Voice& v, const RunArgs& h, uint32_t n, uint32_t f) {
+    uint32_t RunShrunk(Voice& v, const RunArgs& h, uint32_t n, uint32_t f, uint64_t* count = nullptr) {
         // The copy g keeps source content up to 0.475 / g cycles per frame;
         // the low-rate output carries up to 0.5 / stride.  A voice played
         // below its sample's pitch (stride under g / 0.95) takes the next
@@ -388,21 +388,8 @@ struct Core::Impl {
         while (g > 1u && float(g) > 0.95f * v.step) g >>= 1u;
         const float* q = cfg.shrunkSamples && g > 1u ? ShrunkSamples(v, g) : nullptr;
         if (!q) return run(v, h, n);
-        if (h.twin && ((h.twin->start - v.start) & (g - 1u))) {
-            // The halves fall between different frames of the shrunk copy, so
-            // one cursor cannot read both: each half runs on its own.
-            Voice other = v;
-            other.start = h.twin->start;
-            other.z1 = h.twin->z1; other.z2 = h.twin->z2;
-            RunArgs a = h, b = h;
-            a.twin = b.twin = nullptr;
-            b.mixL = h.twinL; b.mixR = h.twinR;
-            RunShrunk(other, b, n, f);
-            h.twin->z1 = other.z1; h.twin->z2 = other.z2;
-            return RunShrunk(v, a, n, f);
-        }
         f = g;
-        ++shrunkCount;
+        if (count) ++*count;
         const uint32_t shift = f == 4u ? 2u : 1u;
         const uint64_t stepLow = uint64_t(double(v.step) * 4294967296.0);
         if (stepLow == 0u) return run(v, h, n);
@@ -416,14 +403,19 @@ struct Core::Impl {
             const uint64_t safe = limit > margin ? (limit - margin) << 32 : 0u;
             const uint64_t room = safe > v.pos ? (safe - v.pos) / stepLow : 0u;
             const uint32_t m = uint32_t((std::min)(room, uint64_t(n - done)));
-            if (m >= 8u) {
+            if (m >= 8u || m == n) {   // (or all of it: the two look-ahead samples)
                 const uint64_t pos = v.pos;
                 const uint32_t start = v.start, end = v.end, ls = v.loopStart, le = v.loopEnd;
                 const uint8_t loop = v.loop;
                 const float step = v.step;
                 v.pos = ((uint64_t(start) << 32) + pos) >> shift;
                 const uint32_t twinStart = h.twin ? h.twin->start : 0u;
-                if (h.twin) h.twin->start = (twinStart - start) >> shift;
+                if (h.twin) {
+                    // The halves may fall between different frames of the copy.
+                    const uint64_t apart = (uint64_t(twinStart - start) << 32) >> shift;
+                    h.twin->start = uint32_t(apart >> 32);
+                    a.twinPhase = uint32_t(apart);
+                }
                 v.start = 0u;
                 v.end = uint32_t((uint64_t(start) + end) >> shift);
                 v.loop = 0u;
@@ -1369,10 +1361,11 @@ struct Core::Impl {
                 v.left = leftLow;
             }
             const uint32_t n = stretchFrames / f;
-            const uint32_t got = RunShrunk(v, h, n, f);
+            const uint32_t got = RunShrunk(v, h, n, f, &shrunkCount);
             // The upsampler needs the two low-rate samples past the block to
             // end the block where the next one starts; a throwaway copy of the
-            // voice renders them (without them the edge clicks once a block).
+            // voice renders them (without them the edge clicks once a block),
+            // from the same sample copy the next block reads.
             if (v.stage != kDone) {
                 Voice t = v;
                 Twin t2 = pair;
@@ -1380,7 +1373,7 @@ struct Core::Impl {
                 ahead.twin = tw ? &t2 : nullptr;
                 ahead.outL += n;
                 ahead.outR += n;
-                run(t, ahead, 2u);
+                RunShrunk(t, ahead, 2u, f);
             }
             v.step = step;
             v.releaseDecay = decay;

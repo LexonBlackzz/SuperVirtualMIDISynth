@@ -120,7 +120,13 @@ inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, float& x2
     float t2 = 0.0f;
     if (a.twin) {
         const float* const other = a.samples + a.twin->start;
-        t2 = other[idx] + (other[next] - other[idx]) * w;
+        if (a.twinPhase) {
+            const uint64_t p = v.pos + a.twinPhase;
+            const float* const at = other + Index(p);
+            t2 = at[0] + (at[1] - at[0]) * Weight(p);
+        } else {
+            t2 = other[idx] + (other[next] - other[idx]) * w;
+        }
         if (v.flags & kFilter) t2 = FilterFrame(v, t2, a.twin->z1, a.twin->z2);
     }
     if (a.rot) {
@@ -154,7 +160,7 @@ inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, float& x2
 // Frames the voice can run as whole chunks: no wrap, no sample end, no stage
 // change, no filter state carried between lanes by the vector part.
 inline uint32_t ChunkRun(const Voice& v, uint64_t step, uint32_t frames) {
-    if (v.stage == kDelay || v.stage == kHold) return 0u;
+    if (frames < uint32_t(kW) || v.stage == kDelay || v.stage == kHold) return 0u;
     const uint64_t limit = uint64_t(Limit(v) - 1u) << 32;  // idx + 1 < Limit
     if (v.pos >= limit || step == 0u) return 0u;
     uint64_t fit = (limit - v.pos - 1u) / step + 1u;        // frames with idx < Limit - 1
@@ -198,6 +204,7 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
         mixL[1] = Set1(a.twinL); mixR[1] = Set1(a.twinR);
         z1[1] = a.twin->z1; z2[1] = a.twin->z2;
     }
+    const uint32_t phase = a.twinPhase;
     float* const outL = a.outL;
     float* const outR = a.outR;
     // Split: half i mixes into side[i] with its one non-zero gain.
@@ -230,7 +237,15 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
             // Sample data streams from memory: ask for it a few chunks ahead.
             const uint32_t ahead = Index(pos + (step << 6));
             for (int i = 0; i < N; ++i) Prefetch(src[i] + ahead);
-            Fetch<N>(src, pos, k.stepK, x);
+            if (N == 2 && phase) {
+                F one[1];
+                Fetch<1>({src[0]}, pos, k.stepK, one);
+                x[0] = one[0];
+                Fetch<1>({src[N - 1]}, pos + phase, k.stepK, one);
+                x[N - 1] = one[0];
+            } else {
+                Fetch<N>(src, pos, k.stepK, x);
+            }
         }
         pos += chunkStep;
         if (filter) {
@@ -323,13 +338,7 @@ inline bool AnyChunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& 
 inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
     const uint64_t step = uint64_t(double(v.step) * 4294967296.0);
     Ladders k;
-    float d = 1.0f, r = 1.0f;
-    for (int j = 0; j < kW; ++j) {
-        k.stepK[j] = step * uint64_t(j);
-        k.decayK[j] = d *= v.decaySlope;
-        k.releaseK[j] = r *= v.releaseDecay;
-        k.attackK[j] = v.attackStep * float(j + 1);
-    }
+    bool laddersBuilt = false;   // a run shorter than a chunk needs none
     ChunkFilter cf;
     bool cfBuilt = false;
     const bool split = a.twin && ((a.mixR == 0.0f && a.twinL == 0.0f) || (a.mixL == 0.0f && a.twinR == 0.0f));
@@ -353,6 +362,16 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             ++n;
             if (done) { v.stage = kDone; return produced ? n : n - 1u; }
             continue;
+        }
+        if (!laddersBuilt) {
+            laddersBuilt = true;
+            float d = 1.0f, r = 1.0f;
+            for (int j = 0; j < kW; ++j) {
+                k.stepK[j] = step * uint64_t(j);
+                k.decayK[j] = d *= v.decaySlope;
+                k.releaseK[j] = r *= v.releaseDecay;
+                k.attackK[j] = v.attackStep * float(j + 1);
+            }
         }
         const bool finished = !a.twin ? AnyChunks<1, false>(v, a, step, k, cf, cfBuilt, n, run)
             : split ? AnyChunks<2, true>(v, a, step, k, cf, cfBuilt, n, run)

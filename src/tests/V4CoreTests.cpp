@@ -1079,6 +1079,42 @@ static void StereoPairsMatchSingles() {
     }
 }
 
+// A low-rate block ends on two samples looked up ahead of it.  They must be
+// the ones the next block renders, shrunk copies included: a tail then sounds
+// the same just before a block edge as it does in one long block.
+static void LookAheadMatchesNextBlock() {
+    for (uint8_t key : {uint8_t(55), uint8_t(60), uint8_t(67)}) {
+        TestFont font(12000, true, 0, 60000u);
+        font.data->regions[0].loopMode = 0u;
+        font.data->regions[0].releaseVolEnv = 2400;    // 4 s
+        MakeStereo(font, -500, 500, 1u);
+        uint32_t noise = 5u;    // highs, so that the full store and its copies differ
+        for (uint32_t i = 0u; i < font.fonts.frames; ++i) {
+            noise = noise * 1664525u + 1013904223u;
+            font.store[i] = int16_t(font.store[i] / 2 + int(noise >> 20) - 2048);
+        }
+        Out o[2];
+        for (int i = 0; i < 2; ++i) {
+            CoreConfig cfg = Config(16u, RenderBackend::AVX2);
+            cfg.performance = cfg.quarterRateTails = cfg.shrunkSamples = true;
+            cfg.lowRateMaxHz = 22050.0f;
+            Core core;
+            CHECK(core.Init(cfg, font.fonts));
+            Play(core, {On(key, 0), Off(key, 1000)}, 4096, 4096);
+            o[i] = Play(core, {}, 4096, i ? 512u : 4096u);
+            CHECK(core.Stats().shrunkBlocks > 0u);
+        }
+        double diff = 0.0, sum = 0.0;
+        for (uint32_t edge = 512u; edge < 4096u; edge += 512u)
+            for (uint32_t k = edge - 8u; k < edge; ++k) {
+                diff += std::pow(double(o[0].l[k]) - o[1].l[k], 2.0);
+                sum += double(o[0].l[k]) * o[0].l[k];
+            }
+        CHECK(sum > 0.0);
+        CHECK(diff <= sum * 1e-10);    // 100 dB down
+    }
+}
+
 // Halves that differ in anything but sample and pan stay two voices.
 static void UnequalHalvesStaySingle() {
     TestFont font;
@@ -1337,6 +1373,7 @@ int main() {
         {"VelocityMovesCutoff", VelocityMovesCutoff},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
         {"StereoPairsMatchSingles", StereoPairsMatchSingles},
+        {"LookAheadMatchesNextBlock", LookAheadMatchesNextBlock},
         {"UnequalHalvesStaySingle", UnequalHalvesStaySingle},
         {"PairsCountAsTwoVoices", PairsCountAsTwoVoices},
     };
@@ -1352,7 +1389,7 @@ int main() {
             // Half-rate tails are a CPU shortcut: the GPU renders every voice at full rate.
             if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose || t.fn == FilteredTailsStayClose ||
                 t.fn == HeldNotesGoLowRate || t.fn == ShrunkSamplesStayClose || t.fn == StealCutDropsTheVictim ||
-                t.fn == StereoPairsMatchSingles) continue;   // the GPU never pairs
+                t.fn == StereoPairsMatchSingles || t.fn == LookAheadMatchesNextBlock) continue;   // the GPU never pairs
             const int before = g_failures;
             t.fn();
             std::printf("%s %s [gpu]\n", g_failures == before ? "ok  " : "FAIL", t.name);
