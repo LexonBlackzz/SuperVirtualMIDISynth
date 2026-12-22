@@ -1342,6 +1342,7 @@ public:
         c.live.masterVolume = 1.0f;   // the host applies master volume after
         // Performance mode offline: SVMS_CORRECTNESS_MODE=0, as for the driver.
         if (const char* mode = std::getenv("SVMS_CORRECTNESS_MODE")) c.performance = mode[0] == '0';
+        if (const char* pair = std::getenv("SVMS_PAIR_STEREO")) c.pairStereo = pair[0] != '0';
         if (const char* merge = std::getenv("SVMS_KEY_MERGE")) c.keyMerge = merge[0] == '1';
         if (const char* half = std::getenv("SVMS_HALF_RATE_TAILS")) c.halfRateTails = half[0] == '1';
         if (const char* quarter = std::getenv("SVMS_QUARTER_RATE_TAILS")) c.quarterRateTails = quarter[0] == '1';

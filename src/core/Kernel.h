@@ -22,6 +22,8 @@ struct RunArgs {
     float* outL = nullptr;
     float* outR = nullptr;
     float mixL = 0.0f, mixR = 0.0f;     // pan × channel mix
+    Twin* twin = nullptr;               // the pair's second half, with its own mix
+    float twinL = 0.0f, twinR = 0.0f;
     float floor = 0.0f;                 // retire threshold
     float fade = 1.0f, fadeStep = 0.0f; // ghost fade-out ramp
     bool mute = false;                  // decimated: advance, mix nothing

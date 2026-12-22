@@ -357,6 +357,15 @@ struct Core::Impl {
         v.fa0 = a0; v.fb1 = b1; v.fb2 = b2;
         v.lowFilter = (v.lowFilter & kLowFilterIndex) | to << kRateShift;
     }
+    void MoveFilter(Voice& v, Twin* tw, uint32_t to) const {
+        if (tw) {
+            Voice other = v;
+            other.start = tw->start;
+            MoveFilter(other, to);
+            tw->z1 = other.z1; tw->z2 = other.z2;
+        }
+        MoveFilter(v, to);
+    }
     const float* Samples(const Voice& v) const { return (v.flags & kUnrolled) ? unroll.data() : storeData; }
     // The pre-shrunk copy a voice at rate 1/f may read, or null.
     const float* ShrunkSamples(const Voice& v, uint32_t f) const {
@@ -379,6 +388,19 @@ struct Core::Impl {
         while (g > 1u && float(g) > 0.95f * v.step) g >>= 1u;
         const float* q = cfg.shrunkSamples && g > 1u ? ShrunkSamples(v, g) : nullptr;
         if (!q) return run(v, h, n);
+        if (h.twin && ((h.twin->start - v.start) & (g - 1u))) {
+            // The halves fall between different frames of the shrunk copy, so
+            // one cursor cannot read both: each half runs on its own.
+            Voice other = v;
+            other.start = h.twin->start;
+            other.z1 = h.twin->z1; other.z2 = h.twin->z2;
+            RunArgs a = h, b = h;
+            a.twin = b.twin = nullptr;
+            b.mixL = h.twinL; b.mixR = h.twinR;
+            RunShrunk(other, b, n, f);
+            h.twin->z1 = other.z1; h.twin->z2 = other.z2;
+            return RunShrunk(v, a, n, f);
+        }
         f = g;
         ++shrunkCount;
         const uint32_t shift = f == 4u ? 2u : 1u;
@@ -400,6 +422,8 @@ struct Core::Impl {
                 const uint8_t loop = v.loop;
                 const float step = v.step;
                 v.pos = ((uint64_t(start) << 32) + pos) >> shift;
+                const uint32_t twinStart = h.twin ? h.twin->start : 0u;
+                if (h.twin) h.twin->start = (twinStart - start) >> shift;
                 v.start = 0u;
                 v.end = uint32_t((uint64_t(start) + end) >> shift);
                 v.loop = 0u;
@@ -407,6 +431,7 @@ struct Core::Impl {
                 v.step = step / float(f);
                 a.samples = q;
                 const uint32_t got = run(v, a, m);
+                if (h.twin) h.twin->start = twinStart;
                 v.start = start; v.end = end; v.loopStart = ls; v.loopEnd = le; v.loop = loop; v.step = step;
                 v.pos = pos + uint64_t(got) * stepLow;
                 done += got;
@@ -451,6 +476,48 @@ struct Core::Impl {
         in.end = in.loopEnd + tail;
         in.unrolled = true;
     }
+    // Joins layers that differ only in sample and pan into stereo pairs, and
+    // returns how many voices are left.  Not under phase rotation or on the
+    // GPU: both keep one voice per layer.
+    uint32_t PairLayers(VoiceInit* l, uint32_t n) const {
+        if (!cfg.pairStereo || cfg.rotationMode != 0u || gpu) return n;
+        const auto same = [](const VoiceInit& a, const VoiceInit& b) {
+            return a.end - a.start == b.end - b.start && a.loopStart - a.start == b.loopStart - b.start &&
+                   a.loopEnd - a.start == b.loopEnd - b.start && a.loopMode == b.loopMode &&
+                   a.exclusiveClass == b.exclusiveClass && a.offByClass == b.offByClass &&
+                   a.baseStep == b.baseStep && a.bendScale == b.bendScale && a.initialGain == b.initialGain &&
+                   a.sustain == b.sustain && a.attackStep == b.attackStep && a.decaySlope == b.decaySlope &&
+                   a.releaseDecay == b.releaseDecay && a.delay == b.delay && a.hold == b.hold &&
+                   a.attack == b.attack && a.decay == b.decay && a.release == b.release &&
+                   a.vibCents == b.vibCents && a.vibStep == b.vibStep && a.vibDelay == b.vibDelay &&
+                   a.fa0 == b.fa0 && a.fb1 == b.fb1 && a.fb2 == b.fb2 && a.filter == b.filter &&
+                   a.unrolled == b.unrolled && a.openFilter == b.openFilter && a.sharpFilter == b.sharpFilter &&
+                   a.fc == b.fc && a.q == b.q;
+        };
+        for (uint32_t i = 0u; i < n; ++i) {
+            for (uint32_t j = i + 1u; j < n; ++j) {
+                if (!same(l[i], l[j])) continue;
+                VoiceInit a = l[i], b = l[j];
+                if (b.start < a.start) std::swap(a, b);
+                a.twinStart = b.start; a.twinL = b.gainL; a.twinR = b.gainR;
+                a.bright = (std::max)(a.bright, b.bright);
+                l[i] = a;
+                std::copy(l + j + 1u, l + n, l + j);
+                --n;
+                break;
+            }
+        }
+        return n;
+    }
+    // Loudness of a voice for the steal rules; a pair answers for one half, so
+    // it compares with single voices as its two halves would.
+    static float Loud(float gain, float gainL, float gainR, const Twin& t, float mixL, float mixR) {
+        const float one = gain * (gainL * mixL + gainR * mixR);
+        return t ? 0.5f * (one + gain * (t.gainL * mixL + t.gainR * mixR)) : one;
+    }
+    // Voices playing: a pair is two, and a slot freed to make room for one is
+    // none (it stays in `active` until the next Compact).
+    uint32_t Voices() const { return uint32_t(active.size()) + pairs - roomHoles; }
     bool fontsPending = false;
     uint32_t pendingVoices = 0u;
     uint32_t growCeiling = UINT32_MAX;      // lowered when an allocation fails
@@ -489,6 +556,8 @@ struct Core::Impl {
 
     // Voices.
     std::vector<Voice> hot;
+    std::vector<Twin> twin;                 // per slot: the second half of a stereo pair
+    uint32_t pairs = 0u, roomHoles = 0u;    // see Voices()
     std::vector<VoiceCold> cold;
     std::vector<VoiceRotationState> rot;    // per slot, when rotating
     std::vector<uint32_t> freeList, active, activePos;
@@ -535,6 +604,8 @@ struct Core::Impl {
         try {
             hot.assign(voices, Voice{});
             cold.assign(voices, VoiceCold{});
+            twin.assign(voices, Twin{});
+            pairs = roomHoles = 0u;
             rot.assign(cfg.rotationMode ? voices : 0u, VoiceRotationState{});
             stamp.assign(voices, 0u);
             startFrame.assign(voices, 0u);
@@ -575,6 +646,7 @@ struct Core::Impl {
             // Every per-slot array before `hot`: hot.size() is the capacity,
             // so a failure part way leaves the others merely longer.
             cold.resize(n);
+            twin.resize(n);
             if (cfg.rotationMode) rot.resize(n);
             stamp.resize(n, 0u);
             startFrame.resize(n, 0u);
@@ -674,9 +746,13 @@ struct Core::Impl {
     void Free(uint32_t s) {
         if (activePos[s] == kNone) return;
         UnlinkAll(s);
+        Unpair(s);
         activePos[s] = kNone;
         freeList.push_back(s);
         holes = true;
+    }
+    void Unpair(uint32_t s) {
+        if (twin[s]) { --pairs; twin[s] = Twin{}; }
     }
     bool Live(size_t i) const { return activePos[active[i]] == i; }
     void Compact() {
@@ -686,6 +762,7 @@ struct Core::Impl {
             if (Live(i)) { const uint32_t s = active[i]; activePos[s] = uint32_t(j); active[j++] = s; }
         active.resize(j);
         holes = false;
+        roomHoles = 0u;
     }
 
     // The block's steal order: carried voices quietest first (bucketed by
@@ -728,6 +805,7 @@ struct Core::Impl {
     void Ghostify(uint32_t s, uint32_t frame, bool kill) {
         Ghost g;
         g.v = hot[s];
+        g.twin = twin[s];
         const bool touched = stamp[s] == block;
         g.gpuSrc = touched && startOrdinal[s] != 0u ? kNone : s;   // launched this block: not on the GPU yet
         g.startFrame = touched ? startFrame[s] : 0u;
@@ -771,10 +849,10 @@ struct Core::Impl {
     // key, else the quietest carried voice the note may take.  None (the note
     // is dropped) when the quietest is out of reach: voices launched this
     // block, or still in delay/attack/hold, are never stolen.
-    uint32_t Take(uint32_t frame, uint32_t protect, const Incoming& in) {
+    uint32_t Take(uint32_t frame, uint32_t protect, const Incoming& in, uint32_t need) {
         // Under a lowered limit the pool can hold more slots than the limit:
         // new notes steal until the voices fit again.
-        if (!freeList.empty() && active.size() < cfg.maxVoices) {
+        if (!freeList.empty() && Voices() + need <= cfg.maxVoices) {
             const uint32_t s = freeList.back();
             freeList.pop_back();
             activePos[s] = uint32_t(active.size());
@@ -788,24 +866,38 @@ struct Core::Impl {
                 !(v.level < 0.5f * in.level))
                 s = kNone;
         }
-        if (s == kNone) {
-            if (!candidatesBuilt) BuildCandidates();
-            while (candidateAt < candidates.size()) {
-                const uint32_t c = candidates[candidateAt];
-                if (activePos[c] == kNone || stamp[c] == block) { ++candidateAt; continue; }
-                if (!MayTake(c, in)) return kNone;
-                ++candidateAt;
-                s = c;
-                break;
-            }
-            if (s == kNone) return kNone;
+        if (s == kNone) s = Quietest(in, kNone);
+        if (s == kNone) return kNone;
+        // A pair that takes a single voice's slot needs one more voice gone.
+        if (need == 2u && !twin[s] && Voices() + 1u > cfg.maxVoices) {
+            const uint32_t t = Quietest(in, s);
+            if (t == kNone) return kNone;
+            Evict(t, frame);
+            Free(t);
+            ++roomHoles;
         }
-        ++stats.steals;
+        Evict(s, frame);
+        UnlinkAll(s);
+        Unpair(s);
+        return s;
+    }
+    // The next voice in the steal order, if the note may take it.
+    uint32_t Quietest(const Incoming& in, uint32_t except) {
+        if (!candidatesBuilt) BuildCandidates();
+        while (candidateAt < candidates.size()) {
+            const uint32_t c = candidates[candidateAt];
+            if (activePos[c] == kNone || stamp[c] == block || c == except) { ++candidateAt; continue; }
+            if (!MayTake(c, in)) return kNone;
+            ++candidateAt;
+            return c;
+        }
+        return kNone;
+    }
+    void Evict(uint32_t s, uint32_t frame) {
+        stats.steals += twin[s] ? 2u : 1u;
         // voices.steal_cut: the victim goes silent at the block start instead
         // of playing to the steal frame and fading (no ghost to render).
         if (!(cfg.stealCut && cfg.performance)) Ghostify(s, frame, false);
-        UnlinkAll(s);
-        return s;
     }
 
     void InitVoice(uint32_t s, const VoiceInit& in, uint8_t channel, uint8_t key, uint8_t velocity,
@@ -836,6 +928,9 @@ struct Core::Impl {
         v.decay = in.decay;
         v.gainL = in.gainL;
         v.gainR = in.gainR;
+        Twin& tw = twin[s];
+        tw = Twin{in.twinStart, in.twinL, in.twinR, 0.0f, 0.0f};
+        if (tw) ++pairs;
         v.fa0 = in.fa0; v.fb1 = in.fb1; v.fb2 = in.fb2;
         v.bright = in.bright;
         v.lowFilter = UINT32_MAX;
@@ -846,9 +941,9 @@ struct Core::Impl {
                           (in.unrolled ? kUnrolled : 0u) | (in.sharpFilter ? kSharpFilter : 0u));
         if ((v.flags & kFilter) && cfg.lowRateFiltered && lowRateMax > 0.0f) v.lowFilter = LowFilterFor(in.fc, in.q);
         if (in.delay) { v.stage = kDelay; v.left = in.delay; } else EnterStage(v, kAttack);
-        if (v.end < 2u || v.start + end > (in.unrolled ? unroll.size() : size_t(fonts.frames)))
+        if (v.end < 2u || (tw ? tw.start : v.start) + end > (in.unrolled ? unroll.size() : size_t(fonts.frames)))
             v.end = 0u;  // invalid: retires at once
-        v.level = in.initialGain * (in.gainL + in.gainR);
+        v.level = Loud(in.initialGain, in.gainL, in.gainR, tw, 1.0f, 1.0f);
 
         VoiceCold& c = cold[s];
         c.playIndex = gen;
@@ -902,6 +997,7 @@ struct Core::Impl {
             n = BuildNoteLaunch(fonts, selFont[c], preset, channels, k, cfg.sampleRate, vg, RegionKey(c, key),
                                 vel, scratchLayers.data(), kMaxLayers);
             for (uint32_t i = 0u; i < n; ++i) { Retune(scratchLayers[i], c, key); Brightness(scratchLayers[i]); Unroll(scratchLayers[i]); }
+            n = PairLayers(scratchLayers.data(), n);
         } else {
             const uint64_t id = uint64_t(selFont[c]) << 32 | uint64_t(preset) << 14 | uint64_t(key) << 7 | vel;
             Launched& e = launched[id];
@@ -917,6 +1013,8 @@ struct Core::Impl {
                     Brightness(launchedLayers[e.at + i]);
                     Unroll(launchedLayers[e.at + i]);
                 }
+                e.n = PairLayers(launchedLayers.data() + e.at, e.n);
+                launchedLayers.resize(e.at + e.n);
             }
             layers = launchedLayers.data() + e.at;
             n = e.n;
@@ -940,11 +1038,12 @@ struct Core::Impl {
                     }
                 }
                 const VoiceInit& l = layers[i];
-                const Incoming want{l.initialGain * (l.gainL * chan[c].mixL + l.gainR * chan[c].mixR), c, key, vel};
-                const uint32_t s = Take(frame, gen, want);
+                const Twin half{l.twinStart, l.twinL, l.twinR, 0.0f, 0.0f};
+                const Incoming want{Loud(l.initialGain, l.gainL, l.gainR, half, chan[c].mixL, chan[c].mixR), c, key, vel};
+                const uint32_t s = Take(frame, gen, want, half ? 2u : 1u);
                 if (s == kNone) { ++stats.dropped; break; }
                 InitVoice(s, layers[i], c, key, vel, frame, ordinal, gen);
-                ++stats.launches;
+                stats.launches += half ? 2u : 1u;
             }
             if (performance && cfg.keyMerge) {
                 KeyMerge& km = merges[size_t(c) * kNoteCount + key];
@@ -977,6 +1076,8 @@ struct Core::Impl {
             Voice& v = hot[s];
             v.gainL *= boost;
             v.gainR *= boost;
+            twin[s].gainL *= boost;
+            twin[s].gainR *= boost;
             v.level *= boost;
             if (gpu) gpuPatches.push_back(s);
             any = true;
@@ -1205,10 +1306,12 @@ struct Core::Impl {
 
     // Renders one voice or ghost over the stretch.  Returns false when it
     // finished.
-    bool RenderItem(Voice& v, uint32_t start, uint32_t startOrd, uint32_t release, bool fast,
+    bool RenderItem(Voice& v, Twin& pair, uint32_t start, uint32_t startOrd, uint32_t release, bool fast,
                     uint32_t end, uint32_t fadeLeft, bool kill, float& vibPhase, uint32_t& vibDelay,
                     float vibCents, float vibStep, VoiceRotationState* r, bool muted,
                     float* outL, float* outR, float* const* busL, float* const* busR) {
+        Twin* const tw = pair ? &pair : nullptr;
+        const uint32_t halves = tw ? 2u : 1u;
         const uint8_t c = v.channel;
         const std::vector<Op>& list = ops[c];
         ChanState st = chanStart[c];
@@ -1240,7 +1343,7 @@ struct Core::Impl {
             const bool quarter = quarterL && (stretchFrames & 3u) == 0u && (stageLeft == UINT32_MAX || stageLeft >= 8u) &&
                                  v.bright * v.step <= lowRateMax;
             const uint32_t f = quarter ? 4u : 2u;
-            if (filtered && (v.lowFilter >> kRateShift) != (quarter ? 2u : 1u)) MoveFilter(v, quarter ? 2u : 1u);
+            if (filtered && (v.lowFilter >> kRateShift) != (quarter ? 2u : 1u)) MoveFilter(v, tw, quarter ? 2u : 1u);
             RunArgs h;
             h.samples = Samples(v);
             h.floor = floorGain;
@@ -1248,6 +1351,9 @@ struct Core::Impl {
             h.outR = quarter ? quarterR : halfR;
             h.mixL = v.gainL * st.mixL;
             h.mixR = v.gainR * st.mixR;
+            h.twin = tw;
+            h.twinL = pair.gainL * st.mixL;
+            h.twinR = pair.gainR * st.mixR;
             const float step = v.step, decay = v.releaseDecay;
             const uint32_t rel = v.relLeft, relLow = rel == UINT32_MAX ? rel : rel / f;
             v.step = step * float(f);
@@ -1269,7 +1375,9 @@ struct Core::Impl {
             // voice renders them (without them the edge clicks once a block).
             if (v.stage != kDone) {
                 Voice t = v;
+                Twin t2 = pair;
                 RunArgs ahead = h;
+                ahead.twin = tw ? &t2 : nullptr;
                 ahead.outL += n;
                 ahead.outR += n;
                 run(t, ahead, 2u);
@@ -1279,18 +1387,19 @@ struct Core::Impl {
             v.decaySlope = slope;
             if (v.stage == kDecay) v.left = left - f * (leftLow - v.left);
             if (rel != UINT32_MAX && v.stage != kDone) v.relLeft = rel - f * (relLow - v.relLeft);
-            counted += got;
+            counted += uint64_t(got) * halves;
             ++segs;
             ++(quarter ? quarterCount : halfCount);
             if (v.stage == kDone) return false;
-            v.level = v.gain * (v.gainL * st.mixL + v.gainR * st.mixR);
+            v.level = Loud(v.gain, v.gainL, v.gainR, pair, st.mixL, st.mixR);
             return true;
         }
-        if (v.lowFilter != UINT32_MAX && (v.lowFilter >> kRateShift)) MoveFilter(v, 0u);
+        if (v.lowFilter != UINT32_MAX && (v.lowFilter >> kRateShift)) MoveFilter(v, tw, 0u);
         RunArgs a;
         a.samples = Samples(v);
         a.hilbert = r ? fonts.hilbert : nullptr;
         a.rot = r;
+        a.twin = tw;
         a.floor = floorGain;
         a.mute = muted;
         float* L = busL ? busL[c] : outL;
@@ -1330,9 +1439,11 @@ struct Core::Impl {
             a.outR = R + cursor;
             a.mixL = v.gainL * st.mixL;
             a.mixR = v.gainR * st.mixR;
+            a.twinL = pair.gainL * st.mixL;
+            a.twinR = pair.gainR * st.mixR;
             const uint32_t want = next - cursor;
             const uint32_t got = run(v, a, want);
-            counted += got;
+            counted += uint64_t(got) * halves;
             ++segs;
             if (vib) {
                 AdvanceLfo(vibPhase, vibDelay, vibStep, want);
@@ -1342,7 +1453,7 @@ struct Core::Impl {
             (void)got;
             cursor = next;
         }
-        v.level = v.gain * (v.gainL * st.mixL + v.gainR * st.mixR);
+        v.level = Loud(v.gain, v.gainL, v.gainR, pair, st.mixL, st.mixR);
         if (end >= frames) return true;
         // A ghost past its end frame: fade out (or stop on a kill).
         if (kill || fadeLeft == 0u) return false;
@@ -1351,6 +1462,8 @@ struct Core::Impl {
         a.outR = R + stop;
         a.mixL = v.gainL * st.mixL;
         a.mixR = v.gainR * st.mixR;
+        a.twinL = pair.gainL * st.mixL;
+        a.twinR = pair.gainR * st.mixR;
         a.fade = float(fadeLeft) / float(kGhostFadeFrames);
         a.fadeStep = 1.0f / float(kGhostFadeFrames);
         const uint32_t got = run(v, a, n);
@@ -1391,7 +1504,7 @@ struct Core::Impl {
             if (item & 0x80000000u) {
                 Ghost& g = ghosts[item & 0x7fffffffu];
                 VoiceRotationState* r = g.rotation != kNone ? &rot[g.rotation] : nullptr;
-                const bool alive = RenderItem(g.v, g.startFrame, g.startOrdinal, g.releaseFrame,
+                const bool alive = RenderItem(g.v, g.twin, g.startFrame, g.startOrdinal, g.releaseFrame,
                                               g.fastRelease, g.endFrame, g.fadeLeft, g.kill, g.vibPhase,
                                               g.vibDelay, g.vibCents, g.vibStep, r, false, outL, outR,
                                               busL, busR);
@@ -1403,7 +1516,7 @@ struct Core::Impl {
             VoiceCold& c = cold[s];
             VoiceRotationState* r = c.rotation != kNone ? &rot[c.rotation] : nullptr;
             const uint64_t pos0 = hot[s].pos;
-            const bool alive = RenderItem(hot[s], touched ? startFrame[s] : 0u,
+            const bool alive = RenderItem(hot[s], twin[s], touched ? startFrame[s] : 0u,
                                           touched ? startOrdinal[s] : 0u,
                                           touched ? releaseFrame[s] : kNone,
                                           touched && fastRelease[s], kNone, 0u, false, c.vibPhase,
@@ -1415,8 +1528,9 @@ struct Core::Impl {
             if ((hot[s].pos >> 32) >= kHeldOnsetFrames || hot[s].pos < pos0) hot[s].flags |= kPastOnset;
             const Voice& v = hot[s];
             rank[s] = Rank(v);
-            nReleasing += v.stage == kRelease;
-            nHeld += (v.flags & (kHeldSustain | kHeldSostenuto)) != 0u;
+            const uint32_t voices = twin[s] ? 2u : 1u;
+            if (v.stage == kRelease) nReleasing += voices;
+            if (v.flags & (kHeldSustain | kHeldSostenuto)) nHeld += voices;
         }
         releasing += nReleasing;
         held += nHeld;
@@ -1446,14 +1560,17 @@ struct Core::Impl {
         // Load management at block start: decimation mutes the quietest
         // carried voices; a voice budget below the pool sheds the quietest,
         // and so does a voice limit lowered under the voices playing.
-        const uint32_t step = decimation ? ComputeDecimationStep(uint32_t(active.size())) : 1u;
+        const uint32_t step = decimation ? ComputeDecimationStep(Voices()) : 1u;
         const uint32_t voiceBudget = (std::min)(cap.VoiceBudget(), cfg.maxVoices);
-        if (step > 1u || (voiceBudget != RenderCapGovernor::kUnlimited && active.size() > voiceBudget)) {
+        if (step > 1u || (voiceBudget != RenderCapGovernor::kUnlimited && Voices() > voiceBudget)) {
             BuildCandidates();
-            if (active.size() > voiceBudget && candidates.size() > 0u) {
-                const size_t shed = active.size() > voiceBudget ? active.size() - voiceBudget : 0u;
-                for (size_t i = 0u; i < shed && candidateAt < candidates.size(); ++i)
-                    Release(candidates[candidateAt++], 0u, true);
+            if (Voices() > voiceBudget) {
+                const size_t shed = Voices() - voiceBudget;
+                for (size_t i = 0u; i < shed && candidateAt < candidates.size();) {
+                    const uint32_t s = candidates[candidateAt++];
+                    i += twin[s] ? 2u : 1u;
+                    Release(s, 0u, true);
+                }
             }
             if (step > 1u) {
                 const size_t muted = candidates.size() - candidates.size() / step;
@@ -1539,9 +1656,10 @@ struct Core::Impl {
         gpuPrevGhosts = uint32_t(keep);
         for (uint8_t c = 0; c < kChannelCount; ++c) chan[c] = Snapshot(c);
         framesDone += frames;
-        stats.active = uint32_t(active.size());
+        stats.active = Voices();
+        stats.pairs = pairs;
         stats.ghosts = uint32_t(ghosts.size());
-        stats.mixed = uint32_t(active.size() - (step > 1u ? active.size() - active.size() / step : 0u));
+        stats.mixed = step > 1u ? stats.active / step : stats.active;
         lastOffered = offered;
         lastAdmitted = admitted;
         lastOthers = others;
@@ -1916,7 +2034,7 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     m.cap.Update(seconds, double(frames) / m.cfg.sampleRate, m.lastOffered, m.lastAdmitted, 0.5,
-                 m.active.size(), m.lastOthers);
+                 m.Voices(), m.lastOthers);
 }
 
 CoreStats Core::Stats() const {

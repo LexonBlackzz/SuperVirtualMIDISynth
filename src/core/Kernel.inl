@@ -1,7 +1,8 @@
 // The v4 voice kernel body.  Included by Kernel{Scalar,SSE2,AVX2}.cpp inside
 // a namespace of their own, after they define kW (frames per chunk), a float
 // vector F of kW lanes (Set1/Load/Store/Add/Mul/MulAdd/Min/Max/Last, Lane<K>
-// = lane K in every lane; Load/Store unaligned) and Fetch(), which interpolates the samples at kW positions.
+// = lane K in every lane; Load/Store unaligned) and Fetch<N>(), which
+// interpolates N samples at the same kW positions.
 // Every helper here is local to that namespace on purpose (see Kernel.h).
 
 inline uint32_t Index(uint64_t p) { return uint32_t(p >> 32); }
@@ -91,9 +92,17 @@ struct ChunkFilter {
 // The last index a chunk may read from without wrapping or running out.
 inline uint32_t Limit(const Voice& v) { return v.loop ? v.loopEnd : v.end; }
 
-// One frame, any state.  Writes the mixed sample (before mix gains) to `x`;
+inline float FilterFrame(const Voice& v, float s, float& z1, float& z2) {
+    const float y = s * v.fa0 + z1;
+    z1 = s * (2.0f * v.fa0) + z2 - v.fb1 * y;
+    z2 = s * v.fa0 - v.fb2 * y;
+    return y;
+}
+
+// One frame, any state.  Writes the mixed sample (before mix gains) to `x`
+// (and the twin's to `x2`);
 // returns false when the sample ran out before this frame (nothing produced).
-inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, bool& done) {
+inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, float& x2, bool& done) {
     uint32_t idx = Index(v.pos);
     if (idx + 1u >= v.end) {
         if (!v.loop) { done = true; return false; }
@@ -107,11 +116,12 @@ inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, bool& don
     const float s0 = a.samples[v.start + idx];
     const float s1 = a.samples[v.start + next];
     float s = s0 + (s1 - s0) * w;
-    if (v.flags & kFilter) {
-        const float y = s * v.fa0 + v.z1;
-        v.z1 = s * (2.0f * v.fa0) + v.z2 - v.fb1 * y;
-        v.z2 = s * v.fa0 - v.fb2 * y;
-        s = y;
+    if (v.flags & kFilter) s = FilterFrame(v, s, v.z1, v.z2);
+    float t2 = 0.0f;
+    if (a.twin) {
+        const float* const other = a.samples + a.twin->start;
+        t2 = other[idx] + (other[next] - other[idx]) * w;
+        if (v.flags & kFilter) t2 = FilterFrame(v, t2, a.twin->z1, a.twin->z2);
     }
     if (a.rot) {
         VoiceRotationState& r = *a.rot;
@@ -132,6 +142,7 @@ inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, bool& don
     }
     done = Envelope(v, a.floor);
     x = s * v.gain;
+    x2 = t2 * v.gain;
     v.pos += step;
     if (v.loop && Index(v.pos) >= v.loopEnd) {
         const uint64_t span = uint64_t(v.loopEnd - v.loopStart) << 32;
@@ -167,17 +178,32 @@ struct Ladders {
 // after frame n).  St is the stage when it is known at compile time (-1 = read
 // it from the voice), and Plain is an unfiltered, unmuted voice: the common
 // voice gets a loop of its own with nothing in it that it does not use, so its
-// state stays in registers.  Same arithmetic in every instance.
-template <int St, bool Plain>
+// state stays in registers.  N is 2 for a stereo pair; Split is a pair panned
+// hard apart, whose halves each mix into their own side only (the other gain
+// is 0).  Same arithmetic in every instance.
+template <int St, bool Plain, int N, bool Split>
 inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, ChunkFilter& cf,
                    bool& cfBuilt, uint32_t& frame, uint32_t run) {
     // The voice state lives in locals for the run: the output stores might
     // alias the record as far as the compiler knows, so working on `v`
     // directly reloads and re-stores it every chunk.
-    const float* const src = a.samples + v.start;
+    const float* src[N];
+    F mixL[N], mixR[N], fz1[N], fz2[N];
+    float z1[N], z2[N];
+    src[0] = a.samples + v.start;
+    mixL[0] = Set1(a.mixL); mixR[0] = Set1(a.mixR);
+    z1[0] = v.z1; z2[0] = v.z2;
+    if constexpr (N == 2) {
+        src[1] = a.samples + a.twin->start;
+        mixL[1] = Set1(a.twinL); mixR[1] = Set1(a.twinR);
+        z1[1] = a.twin->z1; z2[1] = a.twin->z2;
+    }
     float* const outL = a.outL;
     float* const outR = a.outR;
-    const F mixL = Set1(a.mixL), mixR = Set1(a.mixR);
+    // Split: half i mixes into side[i] with its one non-zero gain.
+    const bool flip = Split && a.mixL == 0.0f;
+    float* const side[2] = {flip ? outR : outL, flip ? outL : outR};
+    const F sideMix[2] = {Set1(flip ? a.mixR : a.mixL), Set1(flip ? a.twinL : a.twinR)};
     const bool mute = Plain ? false : a.mute;
     const bool filter = Plain ? false : (v.flags & kFilter) != 0u;
     const uint8_t stage = St >= 0 ? uint8_t(St) : v.stage;   // no stage change inside a run
@@ -187,7 +213,7 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
     const F attackK = Load(k.attackK), decayK = Load(k.decayK), releaseK = Load(k.releaseK);
     const uint64_t chunkStep = step * kW;
     uint64_t pos = v.pos;
-    float gain = v.gain, z1 = v.z1, z2 = v.z2;
+    float gain = v.gain;
     uint32_t left = v.left, relLeft = v.relLeft;
     uint32_t n = frame;
     bool finished = false;
@@ -196,28 +222,32 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
     const bool read = !mute || filter;
     const bool chunked = kW > 1 && filter && !(v.flags & kSharpFilter);
     if (chunked && !cfBuilt) { cf.Build(fa0, fb1, fb2); cfBuilt = true; }
-    F fz1 = Set1(z1), fz2 = Set1(z2);
+    for (int i = 0; i < N; ++i) { fz1[i] = Set1(z1[i]); fz2[i] = Set1(z2[i]); }
     for (const uint32_t end = n + run; n < end;) {
-        F x = Set1(0.0f);
+        F x[N];
+        for (int i = 0; i < N; ++i) x[i] = Set1(0.0f);
         if (read) {
             // Sample data streams from memory: ask for it a few chunks ahead.
-            Prefetch(src + Index(pos + (step << 6)));
-            x = Fetch(src, pos, k.stepK);
+            const uint32_t ahead = Index(pos + (step << 6));
+            for (int i = 0; i < N; ++i) Prefetch(src[i] + ahead);
+            Fetch<N>(src, pos, k.stepK, x);
         }
         pos += chunkStep;
         if (filter) {
-            if (chunked) {
-                x = cf.Apply(x, fz1, fz2, std::make_integer_sequence<int, kW>{});
-            } else {
+            for (int i = 0; i < N; ++i) {
+                if (chunked) {
+                    x[i] = cf.Apply(x[i], fz1[i], fz2[i], std::make_integer_sequence<int, kW>{});
+                    continue;
+                }
                 alignas(64) float t[kW];
-                Store(t, x);
+                Store(t, x[i]);
                 for (int j = 0; j < kW; ++j) {
-                    const float y = t[j] * fa0 + z1;
-                    z1 = t[j] * (2.0f * fa0) + z2 - fb1 * y;
-                    z2 = t[j] * fa0 - fb2 * y;
+                    const float y = t[j] * fa0 + z1[i];
+                    z1[i] = t[j] * (2.0f * fa0) + z2[i] - fb1 * y;
+                    z2[i] = t[j] * fa0 - fb2 * y;
                     t[j] = y;
                 }
-                x = Load(t);
+                x[i] = Load(t);
             }
         }
         F g;
@@ -240,9 +270,19 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
         }
         gain = Last(g);
         if (!mute) {
-            const F y = Mul(x, g);
-            Store(outL + n, MulAdd(y, mixL, Load(outL + n)));
-            Store(outR + n, MulAdd(y, mixR, Load(outR + n)));
+            if constexpr (Split) {
+                for (int i = 0; i < N; ++i)
+                    Store(side[i] + n, MulAdd(Mul(x[i], g), sideMix[i], Load(side[i] + n)));
+            } else {
+                F l = Load(outL + n), r = Load(outR + n);
+                for (int i = 0; i < N; ++i) {
+                    const F y = Mul(x[i], g);
+                    l = MulAdd(y, mixL[i], l);
+                    r = MulAdd(y, mixR[i], r);
+                }
+                Store(outL + n, l);
+                Store(outR + n, r);
+            }
         }
         n += kW;
         if (stage == kRelease && relLeft == UINT32_MAX && gain < floorGain) { finished = true; break; }
@@ -250,18 +290,34 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
     if constexpr (kW > 1) {
         if (chunked) {
             alignas(64) float t[kW];
-            Store(t, fz1); z1 = t[0];
-            Store(t, fz2); z2 = t[0];
+            for (int i = 0; i < N; ++i) {
+                Store(t, fz1[i]); z1[i] = t[0];
+                Store(t, fz2[i]); z2[i] = t[0];
+            }
         }
     }
     v.pos = pos;
     v.gain = gain;
-    v.z1 = z1;
-    v.z2 = z2;
+    v.z1 = z1[0];
+    v.z2 = z2[0];
+    if constexpr (N == 2) { a.twin->z1 = z1[1]; a.twin->z2 = z2[1]; }
     v.left = left;
     v.relLeft = relLeft;
     frame = n;
     return finished;
+}
+
+// Picks the instance for the voice's stage.
+template <int N, bool Split>
+inline bool AnyChunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, ChunkFilter& cf,
+                      bool& cfBuilt, uint32_t& n, uint32_t run) {
+    if (a.mute || (v.flags & kFilter)) return Chunks<-1, false, N, Split>(v, a, step, k, cf, cfBuilt, n, run);
+    switch (v.stage) {
+    case kAttack: return Chunks<kAttack, true, N, Split>(v, a, step, k, cf, cfBuilt, n, run);
+    case kDecay: return Chunks<kDecay, true, N, Split>(v, a, step, k, cf, cfBuilt, n, run);
+    case kRelease: return Chunks<kRelease, true, N, Split>(v, a, step, k, cf, cfBuilt, n, run);
+    default: return Chunks<kSustain, true, N, Split>(v, a, step, k, cf, cfBuilt, n, run);
+    }
 }
 
 inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
@@ -276,34 +332,31 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
     }
     ChunkFilter cf;
     bool cfBuilt = false;
+    const bool split = a.twin && ((a.mixR == 0.0f && a.twinL == 0.0f) || (a.mixL == 0.0f && a.twinR == 0.0f));
     float fade = a.fade;
     uint32_t n = 0u;
     while (n < frames) {
         const uint32_t run = a.rot || a.fadeStep != 0.0f ? 0u : ChunkRun(v, step, frames - n);
         if (run == 0u) {
-            float s = 0.0f;
+            float s = 0.0f, s2 = 0.0f;
             bool done = false;
-            const bool produced = Frame(v, a, step, s, done);
+            const bool produced = Frame(v, a, step, s, s2, done);
             if (produced && !a.mute) {
                 a.outL[n] += s * fade * a.mixL;
                 a.outR[n] += s * fade * a.mixR;
+                if (a.twin) {
+                    a.outL[n] += s2 * fade * a.twinL;
+                    a.outR[n] += s2 * fade * a.twinR;
+                }
             }
             fade -= a.fadeStep;
             ++n;
             if (done) { v.stage = kDone; return produced ? n : n - 1u; }
             continue;
         }
-        bool finished;
-        if (!a.mute && !(v.flags & kFilter)) {
-            switch (v.stage) {
-            case kAttack: finished = Chunks<kAttack, true>(v, a, step, k, cf, cfBuilt, n, run); break;
-            case kDecay: finished = Chunks<kDecay, true>(v, a, step, k, cf, cfBuilt, n, run); break;
-            case kRelease: finished = Chunks<kRelease, true>(v, a, step, k, cf, cfBuilt, n, run); break;
-            default: finished = Chunks<kSustain, true>(v, a, step, k, cf, cfBuilt, n, run); break;
-            }
-        } else {
-            finished = Chunks<-1, false>(v, a, step, k, cf, cfBuilt, n, run);
-        }
+        const bool finished = !a.twin ? AnyChunks<1, false>(v, a, step, k, cf, cfBuilt, n, run)
+            : split ? AnyChunks<2, true>(v, a, step, k, cf, cfBuilt, n, run)
+                    : AnyChunks<2, false>(v, a, step, k, cf, cfBuilt, n, run);
         if (finished) {
             v.stage = kDone;
             return n;

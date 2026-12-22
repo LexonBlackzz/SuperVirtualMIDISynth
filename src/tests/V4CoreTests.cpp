@@ -1005,6 +1005,115 @@ static void PoolGrowsOnDemand() {
     CHECK(MaxDiff(a, b) == 0.0f);
 }
 
+// The one-region font with a second sample for the right side: the same
+// region over a different tone, panned apart.  `gap` shifts the second start.
+static void MakeStereo(TestFont& f, int16_t panL, int16_t panR, uint32_t gap = 0u) {
+    const uint32_t n = f.fonts.frames;
+    f.store.assign(size_t(n) * 2u + gap + 8u, 0);
+    for (uint32_t i = 0u; i < n; ++i) {
+        f.store[i] = int16_t(12000 * std::sin(6.283185307 * i / 100.0));
+        f.store[n + gap + i] = int16_t(9000 * std::sin(6.283185307 * i / 50.0 + 1.0));
+    }
+    SF2Data& d = *f.data;
+    d.sampleCount = 2u;
+    d.samples[1] = d.samples[0];
+    d.samples[1].start += n + gap;
+    d.samples[1].end += n + gap;
+    d.regions[1] = d.regions[0];
+    d.regions[1].sampleIndex = 1;
+    d.regions[0].pan = panL;
+    d.regions[1].pan = panR;
+    d.regions[1].startOffset += int32_t(n + gap);
+    d.regions[1].endOffset += int32_t(n + gap);
+    d.regions[1].loopStartOffset += int32_t(n + gap);
+    d.regions[1].loopEndOffset += int32_t(n + gap);
+    d.regionCount = 2u;
+    d.presetRegionCount[0] = 2u;
+    d.sampleData = f.store.data();
+    d.sampleDataFrames = n * 2u + gap;
+    f.fonts.samples = f.store.data();
+    f.fonts.frames = n * 2u + gap;
+}
+
+// A stereo pair renders as one record; it must sound like the two voices it
+// stands for: every kernel, pan, filter, loop, vibrato, ghosts and tails.
+static void StereoPairsMatchSingles() {
+    struct Case { int16_t panL, panR; int fc; uint8_t loop; int16_t vib; bool low; uint32_t gap; };
+    const Case cases[] = {
+        {-500, 500, 0, 1, 0, false, 0},   {500, -500, 0, 1, 0, false, 1},   {-300, 200, 0, 1, 50, false, 0},
+        {-500, 500, 7000, 1, 0, false, 0}, {-500, 500, 2000, 0, 0, false, 3}, {-500, 500, 0, 0, 0, false, 0},
+        {-500, 500, 0, 0, 0, true, 0},    {-500, 500, 0, 0, 0, true, 1},    {-200, 500, 7000, 0, 0, true, 3},
+    };
+    std::vector<RenderEvent> ev = Song();
+    ev.insert(ev.begin(), CC(1, 90, 0, 1));
+    ev.insert(ev.begin(), CC(10, 20, 0, 2));
+    ev.push_back(CC(120, 0, 3950, 3));
+    int at = 0;
+    for (const Case& c : cases) {
+        TestFont font(12000, true, c.vib, c.low ? 40000u : 4000u);
+        SFSampleRegion& r = font.data->regions[0];
+        r.releaseVolEnv = -1200;
+        r.loopMode = c.loop;
+        if (c.fc) { r.filterType = uint8_t(FilterType::LowPass2Pole); r.initialFilterFc = int16_t(c.fc); }
+        MakeStereo(font, c.panL, c.panR, c.gap);
+        for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
+            CoreConfig cfg = Config(256u, b);
+            cfg.performance = cfg.quarterRateTails = cfg.shrunkSamples = c.low;
+            cfg.lowRateMaxHz = 22050.0f;
+            Core pair, single;
+            CHECK(pair.Init(cfg, font.fonts));
+            cfg.pairStereo = false;
+            CHECK(single.Init(cfg, font.fonts));
+            const Out p = Play(pair, ev, 8192, 512), q = Play(single, ev, 8192, 512);
+            const float d = MaxDiff(p, q);
+            if (d > 1e-5f) std::printf("  case %d backend %d: %g at %zu\n", at, int(b), d, g_diffAt);
+            CHECK(d <= 1e-5f);
+            CHECK(single.Stats().launches == pair.Stats().launches);
+            CHECK(single.Stats().active == pair.Stats().active);
+            CHECK(single.Stats().pairs == 0u);
+            CHECK(pair.Stats().pairs * 2u == pair.Stats().active || g_gpu);
+            CHECK(pair.Stats().pairs > 0u || pair.Stats().active == 0u || g_gpu);
+            if (c.low) CHECK(pair.Stats().quarterRateBlocks > 0u);
+        }
+        ++at;
+    }
+}
+
+// Halves that differ in anything but sample and pan stay two voices.
+static void UnequalHalvesStaySingle() {
+    TestFont font;
+    MakeStereo(font, -500, 500);
+    font.data->regions[1].releaseVolEnv = 0;
+    Core core;
+    CHECK(core.Init(Config(), font.fonts));
+    Play(core, {On(60, 0)}, 512, 512);
+    CHECK(core.Stats().active == 2u);
+    CHECK(core.Stats().pairs == 0u);
+}
+
+// A pair counts as two voices against the limit, and leaves as two.
+static void PairsCountAsTwoVoices() {
+    TestFont font;
+    font.data->regions[0].releaseVolEnv = 0;    // 1 s: the tails fill the pool
+    MakeStereo(font, -500, 500);
+    // Keys from 64 up play the left half alone, so singles and pairs mix.
+    font.data->regions[1].keyHi = 63u;
+    Core core;
+    CHECK(core.Init(Config(5u), font.fonts));
+    uint32_t peak = 0u;
+    for (uint32_t i = 0u; i < 60u; ++i) {
+        const uint8_t key = uint8_t(i % 3u ? 48u + i % 16u : 64u + i % 16u);
+        Play(core, {On(key, 10, 0, uint8_t(40 + i)), Off(key, 200)}, 256, 256);
+        peak = std::max(peak, core.Stats().active);
+        CHECK(core.Stats().active <= 5u);
+    }
+    CHECK(peak >= 4u);
+    CHECK(core.Stats().steals > 0u);
+    Play(core, {CC(120, 0, 0)}, 512, 256);
+    CHECK(core.Stats().active == 0u);
+    CHECK(core.Stats().pairs == 0u);
+}
+
 static bool GpuAvailable() {
     TestFont font;
     CoreConfig c = Config();
@@ -1227,6 +1336,9 @@ int main() {
         {"OpenFiltersSkipInPerformance", OpenFiltersSkipInPerformance},
         {"VelocityMovesCutoff", VelocityMovesCutoff},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
+        {"StereoPairsMatchSingles", StereoPairsMatchSingles},
+        {"UnequalHalvesStaySingle", UnequalHalvesStaySingle},
+        {"PairsCountAsTwoVoices", PairsCountAsTwoVoices},
     };
     for (auto& t : tests) {
         const int before = g_failures;
@@ -1239,7 +1351,8 @@ int main() {
         for (auto& t : tests) {
             // Half-rate tails are a CPU shortcut: the GPU renders every voice at full rate.
             if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose || t.fn == FilteredTailsStayClose ||
-                t.fn == HeldNotesGoLowRate || t.fn == ShrunkSamplesStayClose || t.fn == StealCutDropsTheVictim) continue;
+                t.fn == HeldNotesGoLowRate || t.fn == ShrunkSamplesStayClose || t.fn == StealCutDropsTheVictim ||
+                t.fn == StereoPairsMatchSingles) continue;   // the GPU never pairs
             const int before = g_failures;
             t.fn();
             std::printf("%s %s [gpu]\n", g_failures == before ? "ok  " : "FAIL", t.name);

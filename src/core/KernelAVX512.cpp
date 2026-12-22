@@ -26,7 +26,7 @@ template <int K> inline F Lane(F a) { return _mm512_permutexvar_ps(_mm512_set1_e
 // the chunk reads at most 32 neighbouring samples, two masked loads (which
 // read only the samples the chunk needs, so no padding is assumed) and
 // two-register permutes fetch them; otherwise two gathers.
-inline F Fetch(const float* s, uint64_t pos, const uint64_t* stepK) {
+template <int N> inline void Fetch(const float* const (&src)[N], uint64_t pos, const uint64_t* stepK, F (&out)[N]) {
     const __m512i base = _mm512_set1_epi64(int64_t(pos));
     const __m512i p0 = _mm512_add_epi64(base, _mm512_loadu_si512(stepK));
     const __m512i p1 = _mm512_add_epi64(base, _mm512_loadu_si512(stepK + 8));
@@ -37,19 +37,23 @@ inline F Fetch(const float* s, uint64_t pos, const uint64_t* stepK) {
     const __m512 w = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(frac, 8)), _mm512_set1_ps(1.0f / 16777216.0f));
     const uint32_t i0 = uint32_t(pos >> 32);
     const uint32_t need = uint32_t((pos + stepK[15]) >> 32) - i0 + 2u;   // samples i0 .. idx15 + 1
-    __m512 s0, s1;
     if (need <= 32u) {
         const __mmask16 m0 = need >= 16u ? __mmask16(0xffffu) : __mmask16((1u << need) - 1u);
         const __mmask16 m1 = need > 16u ? __mmask16((1u << (need - 16u)) - 1u) : __mmask16(0u);
-        const __m512 t0 = _mm512_maskz_loadu_ps(m0, s + i0), t1 = _mm512_maskz_loadu_ps(m1, s + i0 + 16u);
         const __m512i rel = _mm512_sub_epi32(idx, _mm512_set1_epi32(int(i0)));
-        s0 = _mm512_permutex2var_ps(t0, rel, t1);
-        s1 = _mm512_permutex2var_ps(t0, _mm512_add_epi32(rel, one), t1);
+        const __m512i rel1 = _mm512_add_epi32(rel, one);
+        for (int i = 0; i < N; ++i) {
+            const float* const s = src[i];
+            const __m512 t0 = _mm512_maskz_loadu_ps(m0, s + i0), t1 = _mm512_maskz_loadu_ps(m1, s + i0 + 16u);
+            const __m512 s0 = _mm512_permutex2var_ps(t0, rel, t1), s1 = _mm512_permutex2var_ps(t0, rel1, t1);
+            out[i] = _mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0);
+        }
     } else {
-        s0 = _mm512_i32gather_ps(idx, s, 4);
-        s1 = _mm512_i32gather_ps(idx, s + 1, 4);
+        for (int i = 0; i < N; ++i) {
+            const __m512 s0 = _mm512_i32gather_ps(idx, src[i], 4), s1 = _mm512_i32gather_ps(idx, src[i] + 1, 4);
+            out[i] = _mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0);
+        }
     }
-    return _mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0);
 }
 
 #include "core/Kernel.inl"

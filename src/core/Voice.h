@@ -29,6 +29,17 @@ struct VoiceInit {
     bool sharpFilter = false;                  // too sharp for the chunked filter
     float bright = 0.0f;                       // RMS frequency of the sample, cycles per sample frame (low-rate tails)
     int16_t fc = 0, q = 0;                     // the low-pass's cutoff (cents) and resonance (cB) when `filter`
+    uint32_t twinStart = UINT32_MAX;           // the other half of a stereo pair (Twin), UINT32_MAX = none
+    float twinL = 0.0f, twinR = 0.0f;
+};
+
+// The second half of a stereo pair: two layers of a note that differ only in
+// sample and pan share one voice (cursor, envelope, filter coefficients).
+// Its start is always above the voice's own.
+struct Twin {
+    uint32_t start = UINT32_MAX;               // UINT32_MAX = the voice is a single one
+    float gainL = 0.0f, gainR = 0.0f, z1 = 0.0f, z2 = 0.0f;
+    explicit operator bool() const { return start != UINT32_MAX; }
 };
 
 // Performance mode drops a low-pass this open: its cutoff is at least about
@@ -85,6 +96,7 @@ struct VoiceCold {
 // there when `kill`).  Fades run on into the next blocks.
 struct Ghost {
     Voice v;
+    Twin twin;
     uint32_t startFrame = 0u, releaseFrame = UINT32_MAX, endFrame = 0u;
     uint32_t fadeLeft = 0u;        // frames of fade still to play after endFrame
     uint32_t startOrdinal = 0u;
