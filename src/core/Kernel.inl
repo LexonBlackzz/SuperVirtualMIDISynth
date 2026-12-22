@@ -1,9 +1,22 @@
 // The v4 voice kernel body.  Included by Kernel{Scalar,SSE2,AVX2}.cpp inside
 // a namespace of their own, after they define kW (frames per chunk), a float
-// vector F of kW lanes (Set1/Load/Store/Add/Mul/MulAdd/Min/Max/Last, Lane<K>
+// vector F of kW lanes (Set1/Load/Store/Add/Mul/MulAdd/Min/Max/First, Lane<K>
 // = lane K in every lane; Load/Store unaligned) and Fetch<N>(), which
-// interpolates N samples at the same kW positions.
+// interpolates N samples at the same kW positions, or a Cursor of their own.
 // Every helper here is local to that namespace on purpose (see Kernel.h).
+
+#ifndef SVMS_KERNEL_CURSOR
+// The read position of a run: Read() fetches a chunk's samples, Next() moves on.
+struct Cursor {
+    uint64_t pos, chunk;
+    alignas(64) uint64_t stepK[kW];
+    Cursor(uint64_t p, uint64_t step) : pos(p), chunk(step * kW) {
+        for (int j = 0; j < kW; ++j) stepK[j] = step * uint64_t(j);
+    }
+    template <int N> void Read(const float* const (&src)[N], F (&out)[N]) const { Fetch<N>(src, pos, stepK, out); }
+    void Next() { pos += chunk; }
+};
+#endif
 
 inline uint32_t Index(uint64_t p) { return uint32_t(p >> 32); }
 inline float Weight(uint64_t p) { return float(uint32_t(p) >> 8) * (1.0f / 16777216.0f); }
@@ -172,10 +185,9 @@ inline uint32_t ChunkRun(const Voice& v, uint64_t step, uint32_t frames) {
     return uint32_t(n - n % kW);
 }
 
-// Per-lane offsets and gain ladders for whole chunks: lane k advances k
-// steps, and its gain is the stage's recurrence applied k + 1 times.
+// Gain ladders for whole chunks: lane k's gain is the stage's recurrence
+// applied k + 1 times.
 struct Ladders {
-    alignas(64) uint64_t stepK[kW];
     alignas(64) float decayK[kW], releaseK[kW], attackK[kW];
 };
 
@@ -220,7 +232,10 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
     const F attackK = Load(k.attackK), decayK = Load(k.decayK), releaseK = Load(k.releaseK);
     const uint64_t chunkStep = step * kW;
     uint64_t pos = v.pos;
+    Cursor cursor(pos, step);
+    Cursor other = N == 2 && phase ? Cursor(pos + phase, step) : cursor;
     float gain = v.gain;
+    F gainV = Set1(gain);
     uint32_t left = v.left, relLeft = v.relLeft;
     uint32_t n = frame;
     bool finished = false;
@@ -239,15 +254,17 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
             for (int i = 0; i < N; ++i) Prefetch(src[i] + ahead);
             if (N == 2 && phase) {
                 F one[1];
-                Fetch<1>({src[0]}, pos, k.stepK, one);
+                cursor.Read<1>({src[0]}, one);
                 x[0] = one[0];
-                Fetch<1>({src[N - 1]}, pos + phase, k.stepK, one);
+                other.Read<1>({src[N - 1]}, one);
+                other.Next();
                 x[N - 1] = one[0];
             } else {
-                Fetch<N>(src, pos, k.stepK, x);
+                cursor.Read<N>(src, x);
             }
         }
         pos += chunkStep;
+        cursor.Next();
         if (filter) {
             for (int i = 0; i < N; ++i) {
                 if (chunked) {
@@ -268,22 +285,25 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
         F g;
         switch (stage) {
         case kAttack:
-            g = Min(target, Add(Set1(gain), attackK));
+            g = Min(target, Add(gainV, attackK));
             left -= kW;
             break;
         case kDecay:
-            g = Max(sustain, Mul(Set1(gain), decayK));
+            g = Max(sustain, Mul(gainV, decayK));
             left -= kW;
             break;
         case kRelease:
-            g = Mul(Set1(gain), releaseK);
+            g = Mul(gainV, releaseK);
             if (relLeft != UINT32_MAX) relLeft -= kW;
             break;
         default:
-            g = Set1(gain);
+            g = gainV;
             break;
         }
-        gain = Last(g);
+        if (stage == kAttack || stage == kDecay || stage == kRelease) {
+            gainV = Lane<kW - 1>(g);
+            gain = First(gainV);
+        }
         if (!mute) {
             if constexpr (Split) {
                 for (int i = 0; i < N; ++i)
@@ -367,7 +387,6 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             laddersBuilt = true;
             float d = 1.0f, r = 1.0f;
             for (int j = 0; j < kW; ++j) {
-                k.stepK[j] = step * uint64_t(j);
                 k.decayK[j] = d *= v.decaySlope;
                 k.releaseK[j] = r *= v.releaseDecay;
                 k.attackK[j] = v.attackStep * float(j + 1);

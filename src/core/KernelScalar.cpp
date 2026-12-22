@@ -14,7 +14,7 @@ inline F Mul(F a, F b) { return a * b; }
 inline F MulAdd(F a, F b, F c) { return a * b + c; }
 inline F Min(F a, F b) { return a < b ? a : b; }
 inline F Max(F a, F b) { return a > b ? a : b; }
-inline float Last(F a) { return a; }
+inline float First(F a) { return a; }
 template <int K> inline F Lane(F a) { return a; }
 
 template <int N> inline void Fetch(const float* const (&src)[N], uint64_t pos, const uint64_t*, F (&out)[N]) {

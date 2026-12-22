@@ -16,58 +16,75 @@ inline F Mul(F a, F b) { return _mm256_mul_ps(a, b); }
 inline F MulAdd(F a, F b, F c) { return _mm256_fmadd_ps(a, b, c); }
 inline F Min(F a, F b) { return _mm256_min_ps(a, b); }
 inline F Max(F a, F b) { return _mm256_max_ps(a, b); }
-inline float Last(F a) {
-    const __m128 hi = _mm256_extractf128_ps(a, 1);
-    return _mm_cvtss_f32(_mm_shuffle_ps(hi, hi, _MM_SHUFFLE(3, 3, 3, 3)));
-}
+inline float First(F a) { return _mm256_cvtss_f32(a); }
 template <int K> inline F Lane(F a) { return _mm256_permutevar8x32_ps(a, _mm256_set1_epi32(K)); }
 
-// Eight 32.32 positions -> eight indices and weights.  When the eight frames
-// read at most 16 neighbouring samples (a step under about 2), plain loads and
-// in-register shuffles fetch them; otherwise two gathers read each sample and
-// its right neighbour.  Same samples, same arithmetic.  The halves of a stereo
-// pair (N = 2) share the positions and weights.  The
-// store's 8 frames of padding keep every read in bounds: ChunkRun keeps
-// idx7 + 1 < end, and a load runs at most 7 past idx7 + 1.
-template <int N> inline void Fetch(const float* const (&src)[N], uint64_t pos, const uint64_t* stepK, F (&out)[N]) {
-    const __m256i base = _mm256_set1_epi64x(int64_t(pos));
-    const __m256i p0 = _mm256_add_epi64(base, _mm256_load_si256(reinterpret_cast<const __m256i*>(stepK)));
-    const __m256i p1 = _mm256_add_epi64(base, _mm256_load_si256(reinterpret_cast<const __m256i*>(stepK + 4)));
-    const __m256i split = _mm256_setr_epi32(1, 3, 5, 7, 0, 2, 4, 6);
-    const __m256i a = _mm256_permutevar8x32_epi32(p0, split), b = _mm256_permutevar8x32_epi32(p1, split);
-    const __m256i idx = _mm256_permute2x128_si256(a, b, 0x20);
-    const __m256i frac = _mm256_permute2x128_si256(a, b, 0x31);
-    const __m256 w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(frac, 8)), _mm256_set1_ps(1.0f / 16777216.0f));
-    const uint32_t i0 = uint32_t(pos >> 32);
-    const uint32_t span = uint32_t((pos + stepK[7]) >> 32) - i0 + 1u;   // idx7 + 1 - i0
-    if (span < 16u) {
-        const __m256i rel = _mm256_sub_epi32(idx, _mm256_set1_epi32(int(i0)));
-        const __m256i rel1 = _mm256_add_epi32(rel, _mm256_set1_epi32(1));
-        const __m256i seven = _mm256_set1_epi32(7);
-        for (int i = 0; i < N; ++i) {
-            const float* const s = src[i];
-            const __m256 t0 = _mm256_loadu_ps(s + i0);
-            __m256 s0, s1;
-            if (span < 8u) {
-                s0 = _mm256_permutevar8x32_ps(t0, rel);
-                s1 = _mm256_permutevar8x32_ps(t0, rel1);
-            } else {
-                const __m256 t1 = _mm256_loadu_ps(s + i0 + 8u);
-                s0 = _mm256_blendv_ps(_mm256_permutevar8x32_ps(t0, rel), _mm256_permutevar8x32_ps(t1, rel),
-                                      _mm256_castsi256_ps(_mm256_cmpgt_epi32(rel, seven)));
-                s1 = _mm256_blendv_ps(_mm256_permutevar8x32_ps(t0, rel1), _mm256_permutevar8x32_ps(t1, rel1),
-                                      _mm256_castsi256_ps(_mm256_cmpgt_epi32(rel1, seven)));
-            }
-            out[i] = _mm256_fmadd_ps(_mm256_sub_ps(s1, s0), w, s0);
+// The read position of a run (Kernel.inl).  The eight positions live as separate
+// index and fraction vectors, so moving on is an add with carry and nothing is
+// shuffled.  Up to two samples per frame, each group of four frames reads at
+// most eight neighbours: plain loads and in-lane shuffles fetch them, which
+// efficiency cores run far faster than lane-crossing ones.  Steeper steps
+// gather.  The store's 8 frames of padding keep every read in bounds: ChunkRun
+// keeps idx7 + 1 < end, and a load runs at most 4 past idx7 + 1.
+#define SVMS_KERNEL_CURSOR
+struct Cursor {
+    __m256i idx, frac, addIdx, addFrac;
+    uint64_t pos, chunk, half, step;
+    Cursor(uint64_t p, uint64_t s) : pos(p), chunk(s * 8u), half(s * 4u), step(s) {
+        alignas(32) uint32_t i[kW], f[kW];
+        for (int j = 0; j < kW; ++j) {
+            const uint64_t at = p + s * uint64_t(j);
+            i[j] = uint32_t(at >> 32);
+            f[j] = uint32_t(at);
         }
-    } else {
-        for (int i = 0; i < N; ++i) {
-            const __m256 s0 = _mm256_i32gather_ps(src[i], idx, 4);
-            const __m256 s1 = _mm256_i32gather_ps(src[i] + 1, idx, 4);
-            out[i] = _mm256_fmadd_ps(_mm256_sub_ps(s1, s0), w, s0);
+        idx = _mm256_load_si256(reinterpret_cast<const __m256i*>(i));
+        frac = _mm256_load_si256(reinterpret_cast<const __m256i*>(f));
+        addIdx = _mm256_set1_epi32(int(uint32_t(chunk >> 32) + 1u));   // the carry takes the one back
+        addFrac = _mm256_set1_epi32(int(uint32_t(chunk)));
+    }
+    void Next() {
+        pos += chunk;
+        frac = _mm256_add_epi32(frac, addFrac);
+        const __m256i noCarry = _mm256_cmpeq_epi32(_mm256_max_epu32(frac, addFrac), frac);
+        idx = _mm256_add_epi32(_mm256_add_epi32(idx, addIdx), noCarry);
+    }
+    static __m256 Load2(const float* a, const float* b) {
+        return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(a)), _mm_loadu_ps(b), 1);
+    }
+    template <int N> void Read(const float* const (&src)[N], F (&out)[N]) const {
+        const __m256 w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(frac, 8)), _mm256_set1_ps(1.0f / 16777216.0f));
+        if (step > (uint64_t(2u) << 32)) {
+            for (int n = 0; n < N; ++n) {
+                const __m256 s0 = _mm256_i32gather_ps(src[n], idx, 4);
+                const __m256 s1 = _mm256_i32gather_ps(src[n] + 1, idx, 4);
+                out[n] = _mm256_fmadd_ps(_mm256_sub_ps(s1, s0), w, s0);
+            }
+            return;
+        }
+        const __m256i rel = _mm256_sub_epi32(idx, _mm256_shuffle_epi32(idx, 0));   // from the group's first index
+        const uint32_t i0 = uint32_t(pos >> 32), i4 = uint32_t((pos + half) >> 32);
+        if (step <= (uint64_t(1u) << 32)) {
+            for (int n = 0; n < N; ++n) {
+                const float* const a = src[n] + i0;
+                const float* const b = src[n] + i4;
+                const __m256 s0 = _mm256_permutevar_ps(Load2(a, b), rel);
+                const __m256 s1 = _mm256_permutevar_ps(Load2(a + 1, b + 1), rel);
+                out[n] = _mm256_fmadd_ps(_mm256_sub_ps(s1, s0), w, s0);
+            }
+            return;
+        }
+        const __m256 upper = _mm256_castsi256_ps(_mm256_slli_epi32(rel, 29));        // sign = neighbour 4..7
+        for (int n = 0; n < N; ++n) {
+            const float* const a = src[n] + i0;
+            const float* const b = src[n] + i4;
+            const __m256 s0 = _mm256_blendv_ps(_mm256_permutevar_ps(Load2(a, b), rel),
+                                               _mm256_permutevar_ps(Load2(a + 4, b + 4), rel), upper);
+            const __m256 s1 = _mm256_blendv_ps(_mm256_permutevar_ps(Load2(a + 1, b + 1), rel),
+                                               _mm256_permutevar_ps(Load2(a + 5, b + 5), rel), upper);
+            out[n] = _mm256_fmadd_ps(_mm256_sub_ps(s1, s0), w, s0);
         }
     }
-}
+};
 
 #include "core/Kernel.inl"
 

@@ -16,10 +16,7 @@ inline F Mul(F a, F b) { return _mm512_mul_ps(a, b); }
 inline F MulAdd(F a, F b, F c) { return _mm512_fmadd_ps(a, b, c); }
 inline F Min(F a, F b) { return _mm512_min_ps(a, b); }
 inline F Max(F a, F b) { return _mm512_max_ps(a, b); }
-inline float Last(F a) {
-    const __m128 hi = _mm512_extractf32x4_ps(a, 3);
-    return _mm_cvtss_f32(_mm_shuffle_ps(hi, hi, _MM_SHUFFLE(3, 3, 3, 3)));
-}
+inline float First(F a) { return _mm512_cvtss_f32(a); }
 template <int K> inline F Lane(F a) { return _mm512_permutexvar_ps(_mm512_set1_epi32(K), a); }
 
 // Sixteen 32.32 positions -> sixteen indices and weights, as on AVX2.  When
