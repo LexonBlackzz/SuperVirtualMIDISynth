@@ -43,6 +43,17 @@ struct ScheduledRenderEvent {
             : RenderEventType::NoteOn;
     }
 
+    // Makes a note-on or note-off stand for `count` (2..kMergedNoteOnMaxCount)
+    // copies of itself; any other event stays as it is.
+    void SetCopies(uint32_t count) noexcept {
+        if (type == RenderEventType::NoteOn) {
+            SetNoteCount(count);
+        } else if (type == RenderEventType::NoteOff) {
+            type = RenderEventType::StaleNoteOffBatch;
+            data2 = static_cast<uint8_t>(count);
+        }
+    }
+
     RenderEvent ToRenderEvent(uint32_t frameOffset = 0u) const noexcept {
         RenderEvent event{BaseType(), channel, data1, data2, frameOffset,
                           sequence};

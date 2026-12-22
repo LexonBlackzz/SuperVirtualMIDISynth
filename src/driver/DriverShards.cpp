@@ -13,6 +13,7 @@ bool Driver::SubmitShortMsgAtQpcCancellable(
     uint32_t msg, uint64_t qpcTimestamp,
     const std::atomic<uint64_t>* externalCancellation,
     uint64_t cancellationToken) {
+    msg = CleanNoteMessage(msg);
     if (shardCount_ <= 1u || shardMaster_)
         return SubmitShortMsgAtQpcCancellableCore(
             msg, qpcTimestamp, externalCancellation, cancellationToken);

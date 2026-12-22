@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -1187,6 +1188,63 @@ static void StackedNotesMatchSeparate() {
     }
 }
 
+// One event standing for many copies does exactly what the copies would do one
+// after another, also where only some fit under the voice limit.
+static void CountedNotesMatchOneByOne() {
+    std::vector<RenderEvent> ev;
+    uint32_t r = 11u;
+    const auto roll = [&r](uint32_t n) { r = r * 1664525u + 1013904223u; return (r >> 12) % n; };
+    for (uint32_t i = 0u; i < 160u; ++i) {
+        const uint32_t at = i / 4u * 200u;
+        const uint8_t c = uint8_t(roll(2u)), key = uint8_t(45u + roll(9u));
+        RenderEvent on = On(key, at, c, uint8_t(30u + roll(90u)));
+        on.count = roll(3u) ? 1u + roll(9u) : 60u + roll(180u);
+        ev.push_back(on);
+        if (roll(9u) == 0u) ev.push_back(CC(7, uint8_t(70u + roll(50u)), at, c));
+        if (roll(12u) == 0u) ev.push_back(CC(64, uint8_t(roll(2u) * 127u), at, c));
+        ev.push_back(Ev(RenderEventType::StaleNoteOffBatch, c, uint8_t(45u + roll(9u)), uint8_t(1u + roll(240u)), at + roll(190u)));
+    }
+    std::stable_sort(ev.begin(), ev.end(),
+                     [](const RenderEvent& a, const RenderEvent& b) { return a.frameOffset < b.frameOffset; });
+    std::vector<RenderEvent> single;
+    for (const RenderEvent& e : ev) {
+        RenderEvent one = e;
+        uint32_t n = e.count;
+        if (e.type == RenderEventType::StaleNoteOffBatch) { one = Off(e.data1, e.frameOffset, e.channel); n = e.data2; }
+        one.count = 1u;
+        single.insert(single.end(), n, one);
+    }
+    for (const bool pair : {false, true})
+        for (const bool choke : {false, true})
+            for (const uint32_t limit : {24u, 301u, 20000u}) {
+                TestFont font(6000, true);
+                font.data->regions[0].releaseVolEnv = -1200;
+                if (pair) MakeStereo(font, -500, 500, 1u);
+                if (choke) font.data->regions[0].exclusiveClass = 3u;
+                Core counted, separate;
+                CHECK(counted.Init(Config(limit), font.fonts));
+                CHECK(separate.Init(Config(limit), font.fonts));
+                size_t a = 0u, b = 0u;
+                bool same = true;
+                for (uint32_t f = 0u; f < 10240u; f += 512u) {
+                    std::vector<RenderEvent> p, q;
+                    while (a < ev.size() && ev[a].frameOffset < f + 512u) { p.push_back(ev[a++]); p.back().frameOffset -= f; }
+                    while (b < single.size() && single[b].frameOffset < f + 512u) { q.push_back(single[b++]); q.back().frameOffset -= f; }
+                    float l[2][512], rr[2][512];
+                    counted.Render(p.data(), uint32_t(p.size()), l[0], rr[0], 512u);
+                    separate.Render(q.data(), uint32_t(q.size()), l[1], rr[1], 512u);
+                    same = same && !std::memcmp(l[0], l[1], sizeof(l[0])) && !std::memcmp(rr[0], rr[1], sizeof(rr[0]));
+                    CHECK(counted.Stats().active == separate.Stats().active);
+                    CHECK(counted.Stats().releasing == separate.Stats().releasing);
+                }
+                CHECK(same || g_gpu);
+                CHECK(counted.Stats().launches == separate.Stats().launches);
+                CHECK(counted.Stats().dropped == separate.Stats().dropped);
+                CHECK(counted.Stats().steals == separate.Stats().steals);
+                CHECK(limit > 1000u || separate.Stats().dropped > 0u);
+            }
+}
+
 // A stack counts every copy against the limit, joined or launched.
 static void StacksCountEveryCopy() {
     TestFont font;
@@ -1475,6 +1533,7 @@ int main() {
         {"LookAheadMatchesNextBlock", LookAheadMatchesNextBlock},
         {"StackedNotesMatchSeparate", StackedNotesMatchSeparate},
         {"StacksCountEveryCopy", StacksCountEveryCopy},
+        {"CountedNotesMatchOneByOne", CountedNotesMatchOneByOne},
         {"UnequalHalvesStaySingle", UnequalHalvesStaySingle},
         {"PairsCountAsTwoVoices", PairsCountAsTwoVoices},
     };

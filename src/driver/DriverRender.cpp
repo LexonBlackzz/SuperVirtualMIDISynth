@@ -548,7 +548,8 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
         }
         RenderEvent admitted = scheduledOut.ToRenderEvent(
             static_cast<uint32_t>(offset));
-        ++self->telemetry_.dispatched;
+        self->telemetry_.dispatched +=
+            scheduledOut.type == RenderEventType::StaleNoteOffBatch ? scheduledOut.data2 : 1u;
         ++admittedThisBlock;
         // Same-key same-frame note-off run compaction, fused into admission
         // (see the comment block after the loop for why it is exact): the
@@ -614,7 +615,8 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
             uint32_t taken = 0u;
             for (; taken < runCount; ++taken) {
                 if (run[taken].targetFrame < self->virtualRenderSample_) {
-                    const bool counts = run[taken].type != RenderEventType::NoteOff;
+                    const bool counts = run[taken].type != RenderEventType::NoteOff &&
+                                        run[taken].type != RenderEventType::StaleNoteOffBatch;
                     if (counts && lateDispatched >= lateBudget) break;
                     const uint32_t before = admittedThisBlock;
                     admitScheduled(run[taken]);

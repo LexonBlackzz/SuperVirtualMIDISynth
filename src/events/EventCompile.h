@@ -16,6 +16,11 @@ inline constexpr uint32_t kInternalMasterTransposeTag = 0xFB000000u;
 // Top byte of a note-on message that note-on coalescing kept as a re-excite
 // hit instead of dropping (ordinary short messages leave it zero).
 inline constexpr uint32_t kReExciteMessageTag = 0x01000000u;
+// A queued note that stands for 2..kMergedNoteOnMaxCount copies of itself
+// (SplitBatch in NoteMerge.h) carries the count in that byte. 1 is the
+// re-excite tag and the internal messages start above the largest count.
+inline constexpr uint32_t kNoteCountShift = 24u;
+static_assert(kMergedNoteOnMaxCount < (kInternalMasterTransposeTag >> kNoteCountShift));
 inline constexpr uint64_t kAbsoluteFrameTimestampTag = uint64_t{1} << 63u;
 inline constexpr uint64_t kAbsoluteFrameTimestampMask =
     ~kAbsoluteFrameTimestampTag;
@@ -60,6 +65,24 @@ inline constexpr bool IsInternalEngineMessage(uint32_t message) noexcept {
 // internal engine message and no tag. The batch intake's shortcut.
 inline constexpr bool IsPlainNoteMessage(uint32_t message) noexcept {
     return (message & 0xff0000e0u) == 0x80u;
+}
+
+// A note as a player sent it: MIDI leaves the top byte of a short message
+// undefined, so whatever is in it must not reach the queue as a tag.
+inline constexpr uint32_t CleanNoteMessage(uint32_t message) noexcept {
+    return (message >> 24u) != 0u && (message & 0xe0u) == 0x80u && !IsInternalEngineMessage(message)
+        ? message & 0x00ffffffu : message;
+}
+
+// `count` copies of a note, as one queued message.
+inline constexpr uint32_t WithNoteCount(uint32_t message, uint32_t count) noexcept {
+    return count >= kMergedNoteOnMinCount && (message >> kNoteCountShift) == 0u
+        ? message | (count << kNoteCountShift) : message;
+}
+
+inline constexpr uint32_t QueuedCopies(uint32_t message) noexcept {
+    const uint32_t count = message >> kNoteCountShift;
+    return count >= kMergedNoteOnMinCount && count <= kMergedNoteOnMaxCount ? count : 1u;
 }
 
 // Controllers whose effect is pure channel state — a later value fully
@@ -141,6 +164,8 @@ inline bool CompileTimestampedEvent(const TimestampedMidiEvent& timed,
     scheduled.channel = channel;
     scheduled.data1 = data1;
     scheduled.data2 = data2;
+    if (const uint32_t copies = QueuedCopies(message); copies > 1u)
+        scheduled.SetCopies(copies);
     if ((timed.qpcTimestamp & kAbsoluteFrameTimestampTag) != 0u) {
         scheduled.targetFrame = static_cast<int64_t>(
             timed.qpcTimestamp & kAbsoluteFrameTimestampMask);

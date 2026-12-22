@@ -15,6 +15,7 @@
 #include "events/FrameClock.h"
 #include "include/svmsapi.h"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace svms {
@@ -31,7 +32,8 @@ struct DirectCompileContext {
 // `terminate(global, channel, sequence)` is called for reset / CC120 / CC123,
 // which publish a termination fence on the ring path. A plain note-on with a
 // velocity below `shedBelow` is dropped (priority-velocity overflow shedding,
-// 0 = none) and reported through `shed(velocity)`; it still uses its sequence.
+// 0 = none) and reported through `shed(velocity, count)`; it still uses its
+// sequence. `reserved` > 1 makes an event stand for that many copies.
 // Returns events written.
 template <typename TerminateFn, typename ShedFn>
 inline uint32_t CompileDirectRun(const SVMS_ShortEvent* events, uint32_t count,
@@ -46,7 +48,7 @@ inline uint32_t CompileDirectRun(const SVMS_ShortEvent* events, uint32_t count,
     int64_t lastFrame = 0;
     bool haveLast = false;
     for (uint32_t i = 0u; i < count; ++i) {
-        const uint32_t message = events[i].packed_message;
+        const uint32_t message = CleanNoteMessage(events[i].packed_message);
         const uint64_t qpc = events[i].timestamp_qpc != 0u
             ? events[i].timestamp_qpc : immediateQpc;
         const uint32_t sequence = seqBase + i;
@@ -66,7 +68,7 @@ inline uint32_t CompileDirectRun(const SVMS_ShortEvent* events, uint32_t count,
             const uint8_t velocity = static_cast<uint8_t>((message >> 16u) & 0x7fu);
             const bool noteOn = (status & 0xf0u) == 0x90u && velocity != 0u;
             if (noteOn && velocity < shedBelow) {
-                shed(velocity);
+                shed(velocity, (std::max)(events[i].reserved, 1u));
                 continue;
             }
             ScheduledRenderEvent& e = out[written++];
@@ -76,6 +78,7 @@ inline uint32_t CompileDirectRun(const SVMS_ShortEvent* events, uint32_t count,
             e.channel = status & 0x0fu;
             e.data1 = static_cast<uint8_t>((message >> 8u) & 0xffu);
             e.data2 = velocity;
+            if (events[i].reserved >= kMergedNoteOnMinCount) e.SetCopies(events[i].reserved);
             continue;
         }
 

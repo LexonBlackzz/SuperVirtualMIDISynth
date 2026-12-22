@@ -6,7 +6,7 @@
 //   2. Single-event submit     SubmitShortMsg*, PrepareShortEvent
 //                              (fences, coalescing, lane choice, shedding)
 //   3. Batch submit            SubmitShortBatch*, SubmitMixedBatchFast,
-//                              SubmitShardedBatch, SubmitMidiStreamCancellable
+//                              SubmitSplitBatch, SubmitMidiStreamCancellable
 //   4. SysEx                   SubmitSystemExclusiveCancellable (GM/GS/XG ->
 //                              internal engine messages)
 //   5. Direct page feed        SubmitShortBatchDirect, FlushDirectPage:
@@ -399,13 +399,18 @@ bool Driver::IsFastProducerThread() noexcept {
 // its core's counters in practice, so it skips the locked RMW (a lost update
 // under a rare second submitting thread only skews a census number).
 template <typename Counter>
-static inline void BumpStat(Counter& counter, bool owner) {
+static inline void BumpStat(Counter& counter, bool owner, uint32_t by = 1u) {
     if (owner) {
-        counter.store(counter.load(std::memory_order_relaxed) + 1,
+        counter.store(counter.load(std::memory_order_relaxed) + by,
                       std::memory_order_relaxed);
     } else {
-        counter.fetch_add(1, std::memory_order_relaxed);
+        counter.fetch_add(by, std::memory_order_relaxed);
     }
+}
+
+// Messages an event of a batch stands for (SplitBatch folds copies).
+static inline uint32_t CopiesOf(const SVMS_ShortEvent& event) noexcept {
+    return event.reserved > 1u ? event.reserved : 1u;
 }
 
 // The ingress lane of an event: note-ons by velocity, everything else State.
@@ -534,9 +539,10 @@ bool Driver::PrepareShortEvent(uint32_t msg, uint64_t qpcTimestamp,
         noteOn, velocity, cutoff, highPriorityVelocity_,
         overflowMode_.load(std::memory_order_relaxed));
     if (decision.shed) {
-        BumpStat(shedAtomic_, fastOwner);
-        BumpStat(shedByVelocityAtomic_[velocity], fastOwner);
-        BumpStat(notAcceptedAtomic_, fastOwner);
+        const uint32_t copies = QueuedCopies(msg);
+        BumpStat(shedAtomic_, fastOwner, copies);
+        BumpStat(shedByVelocityAtomic_[velocity], fastOwner, copies);
+        BumpStat(notAcceptedAtomic_, fastOwner, copies);
         return false;
     }
     lossless = decision.lossless;
@@ -546,7 +552,7 @@ bool Driver::PrepareShortEvent(uint32_t msg, uint64_t qpcTimestamp,
 // Core single-event submit: assigns the sequence number, applies
 // PrepareShortEvent, then pushes into the ring.  A lossless event waits for
 // space; a sheddable one is dropped and counted.  Returns false only when
-// cancelled.
+// cancelled.  A folded note comes with its count (WithNoteCount).
 bool Driver::SubmitShortMsgAtQpcCancellableCore(
     uint32_t msg, uint64_t qpcTimestamp,
     const std::atomic<uint64_t>* externalCancellation,
@@ -580,7 +586,7 @@ bool Driver::SubmitShortMsgAtQpcCancellableCore(
     if (externalCancellation && externalCancellation->load(
             std::memory_order_acquire) == cancellationToken) {
         cancelledAtomic_.fetch_add(1, std::memory_order_relaxed);
-        notAcceptedAtomic_.fetch_add(1, std::memory_order_relaxed);
+        notAcceptedAtomic_.fetch_add(QueuedCopies(msg), std::memory_order_relaxed);
         return false;
     }
 
@@ -622,17 +628,18 @@ bool Driver::SubmitShortMsgAtQpcCancellableCore(
 #endif
             return true;
         }
+        const uint32_t copies = QueuedCopies(msg);
         if (!lossless) {
-            shedAtomic_.fetch_add(1, std::memory_order_relaxed);
-            shedByVelocityAtomic_[velocity].fetch_add(1, std::memory_order_relaxed);
-            notAcceptedAtomic_.fetch_add(1, std::memory_order_relaxed);
+            shedAtomic_.fetch_add(copies, std::memory_order_relaxed);
+            shedByVelocityAtomic_[velocity].fetch_add(copies, std::memory_order_relaxed);
+            notAcceptedAtomic_.fetch_add(copies, std::memory_order_relaxed);
             return true;
         }
         if (cancelProducers_.load(std::memory_order_acquire) ||
             (externalCancellation && externalCancellation->load(
                 std::memory_order_acquire) == cancellationToken)) {
             cancelledAtomic_.fetch_add(1, std::memory_order_relaxed);
-            notAcceptedAtomic_.fetch_add(1, std::memory_order_relaxed);
+            notAcceptedAtomic_.fetch_add(copies, std::memory_order_relaxed);
             return false;
         }
         uint32_t observed = producerWakeEpoch_.load(std::memory_order_acquire);
@@ -644,58 +651,58 @@ bool Driver::SubmitShortMsgAtQpcCancellableCore(
 
 // Public entry: on a sharded master the batch is split per core (notes to
 // their shard, everything else to every core, each core's subsequence in the
-// original order); otherwise it goes straight to the core path.
+// original order), and with note merging on its copies of a note are folded;
+// otherwise it goes straight to the core path.
 bool Driver::SubmitShortBatchAtQpcCancellable(
     const SVMS_ShortEvent* events, uint32_t eventCount,
     uint64_t immediateQpc,
     const std::atomic<uint64_t>* externalCancellation,
     uint64_t cancellationToken) {
     if (!events && eventCount != 0u) return false;
-    if (shardCount_ > 1u && !shardMaster_)
-        return SubmitShardedBatch(events, eventCount, immediateQpc,
-                                  externalCancellation, cancellationToken);
+    if (eventCount == 1u)
+        return SubmitShortMsgAtQpcCancellable(
+            events->packed_message, events->timestamp_qpc != 0u ? events->timestamp_qpc : immediateQpc,
+            externalCancellation, cancellationToken);
+    if ((shardCount_ > 1u && !shardMaster_) || FoldsBatch(eventCount))
+        return SubmitSplitBatch(events, eventCount, immediateQpc,
+                                externalCancellation, cancellationToken);
     return SubmitShortBatchCore(events, eventCount, immediateQpc,
                                 externalCancellation, cancellationToken);
 }
 
-// Splits a batch across key-sharded cores in chunks: notes go to the core that
-// owns their (channel, key), everything else goes to every core.  Each core
-// sees its own subsequence in the original order.
-bool Driver::SubmitShardedBatch(
+// Splits a batch across the cores in chunks: notes go to the core that owns
+// their (channel, key), everything else goes to every core.  Each core sees
+// its own subsequence in the original order.  Copies of a note are folded
+// here, before the ring (SplitBatch): a Black MIDI chord of 100 M notes is a
+// few hundred thousand distinct ones, and each queued event costs far more
+// than recognising a copy.
+bool Driver::SubmitSplitBatch(
     const SVMS_ShortEvent* events, uint32_t eventCount,
     uint64_t immediateQpc,
     const std::atomic<uint64_t>* externalCancellation,
     uint64_t cancellationToken) {
-    constexpr uint32_t kChunk = 4096u;
     constexpr uint32_t kMaxCores = 32u;
     // A core gets at most every event of a chunk, so each buffer holds one
     // chunk and is filled by index (push_back cost a call per event).
-    static thread_local std::vector<SVMS_ShortEvent> perCore[kMaxCores];
-    const uint32_t cores = (std::min)(shardCount_, kMaxCores);
+    static thread_local struct {
+        std::vector<SVMS_ShortEvent> perCore[kMaxCores];
+        BatchFold fold;
+    } scratch;
+    const uint32_t cores = (std::min)(shardCount_ > 1u ? shardCount_ : 1u, kMaxCores);
+    const bool fold = FoldsBatch(eventCount);
+    // A folded chunk is as far as folds reach on four cores.
+    const uint32_t chunk = fold ? kBatchFoldReach * 4u : 4096u;
+    const bool hoist = noteMergeHoist_.load(std::memory_order_relaxed);
     uint32_t counts[kMaxCores];
     SVMS_ShortEvent* buffers[kMaxCores];
     for (uint32_t core = 0u; core < cores; ++core) {
-        if (perCore[core].size() < kChunk) perCore[core].resize(kChunk);
-        buffers[core] = perCore[core].data();
+        if (scratch.perCore[core].size() < chunk) scratch.perCore[core].resize(chunk);
+        buffers[core] = scratch.perCore[core].data();
     }
-    for (uint32_t base = 0u; base < eventCount; base += kChunk) {
-        const uint32_t count = (std::min)(kChunk, eventCount - base);
-        for (uint32_t core = 0u; core < cores; ++core) counts[core] = 0u;
-        for (uint32_t i = 0u; i < count; ++i) {
-            const SVMS_ShortEvent& event = events[base + i];
-            const uint32_t msg = event.packed_message;
-            const uint8_t status = static_cast<uint8_t>(msg & 0xffu);
-            const uint8_t type = status & 0xf0u;
-            if ((type == 0x80u || type == 0x90u) &&
-                !IsInternalEngineMessage(msg)) {
-                const uint32_t core = ShardFor(
-                    status & 0x0fu, static_cast<uint8_t>((msg >> 8u) & 0x7fu));
-                buffers[core][counts[core]++] = event;
-            } else {
-                for (uint32_t core = 0u; core < cores; ++core)
-                    buffers[core][counts[core]++] = event;
-            }
-        }
+    for (uint32_t base = 0u; base < eventCount; base += chunk) {
+        SplitBatch(events + base, (std::min)(chunk, eventCount - base), cores,
+                   [this](uint8_t channel, uint8_t note) { return ShardFor(channel, note); },
+                   fold ? &scratch.fold : nullptr, hoist, buffers, counts);
         for (uint32_t core = 0u; core < cores; ++core) {
             if (counts[core] == 0u) continue;
             Driver* target = core == 0u ? this : shards_[core - 1u];
@@ -728,11 +735,13 @@ bool Driver::SubmitMixedBatchFast(
             (externalCancellation && externalCancellation->load(
                 std::memory_order_acquire) == cancellationToken)) {
             cancelledAtomic_.fetch_add(1u, std::memory_order_relaxed);
-            notAcceptedAtomic_.fetch_add(eventCount - cursor,
-                                         std::memory_order_relaxed);
+            uint64_t left = 0u;
+            for (; cursor < eventCount; ++cursor) left += CopiesOf(events[cursor]);
+            notAcceptedAtomic_.fetch_add(left, std::memory_order_relaxed);
             return false;
         }
         uint32_t prepCount = 0u;
+        uint32_t extraCopies = 0u;   // messages beyond one per event
         // This thread is the only writer of fastSubmitted_: count locally and
         // publish once per chunk.
         uint64_t submitted = fastSubmitted_.load(std::memory_order_relaxed);
@@ -746,8 +755,13 @@ bool Driver::SubmitMixedBatchFast(
         const uint32_t loudVelocity = highPriorityVelocity_;
         for (; cursor < eventCount && prepCount < kChunk; ++cursor) {
             const SVMS_ShortEvent& source = events[cursor];
+            const uint32_t msg = CleanNoteMessage(source.packed_message);
             TimestampedMidiEvent evt{};
-            evt.message = source.packed_message;
+            evt.message = msg;
+            if (source.reserved > 1u) {
+                evt.message = WithNoteCount(msg, source.reserved);
+                extraCopies += source.reserved - 1u;
+            }
             if (fastSequenceNext_ == fastSequenceEnd_) {
                 fastSequenceNext_ = nextEventSequence_.fetch_add(
                     kFastSequenceLease, std::memory_order_relaxed);
@@ -760,7 +774,6 @@ bool Driver::SubmitMixedBatchFast(
             const uint64_t cadenceCounter = ++submitted;
             evt.qpcTimestamp = source.timestamp_qpc != 0u
                 ? source.timestamp_qpc : immediateQpc;
-            const uint32_t msg = source.packed_message;
             if (plainNotes && IsPlainNoteMessage(msg)) {
                 const uint8_t noteVelocity =
                     static_cast<uint8_t>((msg >> 16u) & 0x7fu);
@@ -773,9 +786,10 @@ bool Driver::SubmitMixedBatchFast(
                 const IntakeDecision decision = DecideIntake(
                     noteOn, noteVelocity, cutoff, loudVelocity, overflowMode);
                 if (decision.shed) {
-                    BumpStat(shedAtomic_, true);
-                    BumpStat(shedByVelocityAtomic_[noteVelocity], true);
-                    BumpStat(notAcceptedAtomic_, true);
+                    const uint32_t copies = CopiesOf(source);
+                    BumpStat(shedAtomic_, true, copies);
+                    BumpStat(shedByVelocityAtomic_[noteVelocity], true, copies);
+                    BumpStat(notAcceptedAtomic_, true, copies);
                     continue;
                 }
                 prepared[prepCount] = evt;
@@ -787,7 +801,7 @@ bool Driver::SubmitMixedBatchFast(
             EventLane lane;
             bool isLossless;
             uint8_t velocity;
-            if (!PrepareShortEvent(source.packed_message, evt.qpcTimestamp,
+            if (!PrepareShortEvent(evt.message, evt.qpcTimestamp,
                                    cadenceCounter, evt, lane, isLossless,
                                    velocity, true))
                 continue;
@@ -796,18 +810,19 @@ bool Driver::SubmitMixedBatchFast(
             velocities[prepCount] = velocity;
             ++prepCount;
         }
-        fastSubmitted_.store(submitted, std::memory_order_relaxed);
+        fastSubmitted_.store(submitted + extraCopies, std::memory_order_relaxed);
         if (prepCount == 0u) continue;
         if (!midiIngress_.TryPushFastBatch(prepared, prepCount)) {
             for (uint32_t i = 0u; i < prepCount; ++i) {
                 for (;;) {
                     if (midiIngress_.TryPushFast(prepared[i])) break;
+                    const uint32_t copies = QueuedCopies(prepared[i].message);
                     if (lossless[i] == 0u) {
-                        shedAtomic_.fetch_add(1, std::memory_order_relaxed);
+                        shedAtomic_.fetch_add(copies, std::memory_order_relaxed);
                         shedByVelocityAtomic_[velocities[i]].fetch_add(
-                            1, std::memory_order_relaxed);
+                            copies, std::memory_order_relaxed);
                         notAcceptedAtomic_.fetch_add(
-                            1, std::memory_order_relaxed);
+                            copies, std::memory_order_relaxed);
                         break;
                     }
                     if (cancelProducers_.load(std::memory_order_acquire) ||
@@ -816,7 +831,7 @@ bool Driver::SubmitMixedBatchFast(
                         cancelledAtomic_.fetch_add(
                             1, std::memory_order_relaxed);
                         notAcceptedAtomic_.fetch_add(
-                            1, std::memory_order_relaxed);
+                            copies, std::memory_order_relaxed);
                         return false;
                     }
                     const uint32_t observed = producerWakeEpoch_.load(
@@ -856,7 +871,7 @@ bool Driver::SubmitShortBatchCore(
         const uint8_t velocity = static_cast<uint8_t>(
             (message >> 16u) & 0x7fu);
         if ((status & 0xf0u) != 0x90u || velocity == 0u ||
-            velocity < highPriorityVelocity_) {
+            velocity < highPriorityVelocity_ || events[i].reserved > 1u) {
             homogeneousLoudNotes = false;
             break;
         }
@@ -869,8 +884,11 @@ bool Driver::SubmitShortBatchCore(
         for (uint32_t i = 0u; i < eventCount; ++i) {
             const uint64_t timestamp = events[i].timestamp_qpc != 0u
                 ? events[i].timestamp_qpc : immediateQpc;
+            // Sequence numbers double as the count of messages submitted here.
+            const uint32_t copies = CopiesOf(events[i]);
+            if (copies > 1u) nextEventSequence_.fetch_add(copies - 1u, std::memory_order_relaxed);
             if (!SubmitShortMsgAtQpcCancellableCore(
-                    events[i].packed_message, timestamp,
+                    WithNoteCount(CleanNoteMessage(events[i].packed_message), copies), timestamp,
                     externalCancellation, cancellationToken)) {
                 return false;
             }
@@ -916,7 +934,7 @@ bool Driver::SubmitShortBatchCore(
         }
         for (uint32_t i = 0u; i < count; ++i) {
             const SVMS_ShortEvent& source = events[cursor + i];
-            prepared[i].message = source.packed_message;
+            prepared[i].message = CleanNoteMessage(source.packed_message);
             prepared[i].sequence = firstSequence + i;
             prepared[i].qpcTimestamp = source.timestamp_qpc != 0u
                 ? source.timestamp_qpc : immediateQpc;
@@ -955,8 +973,8 @@ bool Driver::SubmitShortBatchCore(
     return true;
 }
 
-// Submits a raw MIDI byte stream: parses it into short messages (in chunks of
-// 256) and SysEx messages, keeping them in stream order.  The caller's buffer
+// Submits a raw MIDI byte stream: parses it into batches of short messages
+// and SysEx messages, keeping them in stream order.  The caller's buffer
 // is copied once through ReadProcessMemory so a bad pointer fails cleanly.
 bool Driver::SubmitMidiStreamCancellable(
     const uint8_t* data, uint32_t size,
@@ -974,14 +992,15 @@ bool Driver::SubmitMidiStreamCancellable(
     LARGE_INTEGER timestamp{};
     QueryPerformanceCounter(&timestamp);
     const uint64_t qpc = static_cast<uint64_t>(timestamp.QuadPart);
-    constexpr uint32_t kChunk = 256u;
-    SVMS_ShortEvent batch[kChunk];
+    // A long buffer goes out in batches large enough to fold copies of a note.
+    std::vector<SVMS_ShortEvent> batch;
+    try { batch.resize((std::min)(kBatchFoldReach * 4u, size / 2u + 1u)); } catch (...) { return false; }
     uint32_t batched = 0u;
     bool accepted = true;
     auto flush = [&]() {
         if (batched != 0u && accepted)
             accepted = SubmitShortBatchAtQpcCancellable(
-                batch, batched, qpc, externalCancellation, cancellationToken);
+                batch.data(), batched, qpc, externalCancellation, cancellationToken);
         batched = 0u;
     };
 
@@ -989,7 +1008,7 @@ bool Driver::SubmitMidiStreamCancellable(
     midiStream_.Feed(owned.data(), size,
         [&](uint32_t message) {
             batch[batched++] = SVMS_ShortEvent{0u, message, 0u};
-            if (batched == kChunk) flush();
+            if (batched == batch.size()) flush();
         },
         [&](const uint8_t* sysex, uint32_t sysexSize) {
             flush();   // keep shorts ahead of the SysEx in stream order
@@ -1225,11 +1244,15 @@ Driver::DirectSubmit Driver::SubmitShortBatchDirect(
             global ? globalTerminationFence_ : channelTerminationFence_[channel],
             sequence);
     };
-    auto shed = [this](uint8_t velocity) {
-        shedAtomic_.fetch_add(1, std::memory_order_relaxed);
-        shedByVelocityAtomic_[velocity].fetch_add(1, std::memory_order_relaxed);
-        notAcceptedAtomic_.fetch_add(1, std::memory_order_relaxed);
+    auto shed = [this](uint8_t velocity, uint32_t copies) {
+        shedAtomic_.fetch_add(copies, std::memory_order_relaxed);
+        shedByVelocityAtomic_[velocity].fetch_add(copies, std::memory_order_relaxed);
+        notAcceptedAtomic_.fetch_add(copies, std::memory_order_relaxed);
     };
+    // Copies of a note fold before they take page space, as in SubmitSplitBatch.
+    const bool fold = FoldsBatch(eventCount);
+    const bool hoist = noteMergeHoist_.load(std::memory_order_relaxed);
+    if (fold && directFolded_.empty()) directFolded_.resize(kCompiledEventPageCapacity);
     auto cancelled = [&]() {
         return cancelProducers_.load(std::memory_order_acquire) ||
                (externalCancellation && externalCancellation->load(
@@ -1244,10 +1267,19 @@ Driver::DirectSubmit Driver::SubmitShortBatchDirect(
     for (uint32_t cursor = 0u; cursor < eventCount;) {
         const uint32_t take = (std::min)(eventCount - cursor,
                                          kCompiledEventPageCapacity);
+        const SVMS_ShortEvent* run = events + cursor;
+        uint32_t runCount = take;
+        if (fold) {
+            SVMS_ShortEvent* folded = directFolded_.data();
+            SplitBatch(run, take, 1u, [](uint8_t, uint8_t) { return 0u; },
+                       &directFold_, hoist, &folded, &runCount);
+            run = folded;
+        }
         uint32_t staged = CompileDirectRun(
-            events + cursor, take, immediateQpc, seqBase + cursor, ctx,
+            run, runCount, immediateQpc, seqBase + cursor, ctx,
             directStage_.data(), terminate, shedBelow, shed);
         cursor += take;
+        if (fold) CountFoldedNotes(directStage_.data(), staged);
         if (collapseCc || collapseBend)
             staged = CollapseDirectStage(staged, collapseCc, collapseBend);
 
@@ -1300,6 +1332,14 @@ Driver::DirectSubmit Driver::SubmitShortBatchDirect(
         }
     }
     return DirectSubmit::Done;
+}
+
+// Adds the note-ons that SplitBatch folded away to the merge statistics.
+// (Counted here, not at submit: a folded note may still be shed there.)
+void Driver::CountFoldedNotes(const ScheduledRenderEvent* events, uint32_t count) noexcept {
+    uint64_t folded = 0u;
+    for (uint32_t i = 0u; i < count; ++i) folded += events[i].NoteCount() - 1u;
+    if (folded != 0u) noteMergedAtomic_.fetch_add(folded, std::memory_order_relaxed);
 }
 
 // The compiler thread's CC / bend collapse on a staged batch: a collapsible
@@ -1472,7 +1512,8 @@ void Driver::EventCompilerLoop() {
                     scheduled.channel * kNoteCount + scheduled.data1];
                 if (scheduled.BaseType() == RenderEventType::NoteOn) {
                     lastOn = static_cast<int64_t>(scheduled.targetFrame);
-                } else if (scheduled.type == RenderEventType::NoteOff &&
+                } else if ((scheduled.type == RenderEventType::NoteOff ||
+                            scheduled.type == RenderEventType::StaleNoteOffBatch) &&
                            static_cast<int64_t>(scheduled.targetFrame) <
                                lastOn + minNoteFrames) {
                     scheduled.targetFrame =
@@ -1549,6 +1590,7 @@ void Driver::EventCompilerLoop() {
         // Ordering is paid once, outside the callback, directly in the final
         // immutable payload page. Publication transfers only its index.
         if (compiledCount != 0u) {
+            CountFoldedNotes(page.events, compiledCount);
             SortCompiledEventPage(page.events, compiledPages_.SortScratch(),
                                   compiledCount);
             // Opt-in exact note-on merging: runs on the sorted page, so the

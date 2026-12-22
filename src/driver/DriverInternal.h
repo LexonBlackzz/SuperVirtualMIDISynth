@@ -668,6 +668,7 @@ public:
         const std::atomic<uint64_t>* externalCancellation,
         uint64_t cancellationToken);
     void PublishDirectPage(uint32_t pageIndex, uint32_t count) noexcept;
+    void CountFoldedNotes(const ScheduledRenderEvent* events, uint32_t count) noexcept;
     uint32_t FlushDirectPage() noexcept;  // audio thread, before importing pages
     bool AcquireCompilerPage(uint32_t& pageIndex) noexcept;
     bool PublishCompilerPage(uint32_t pageIndex, uint32_t count) noexcept;
@@ -824,6 +825,8 @@ private:
     std::atomic<bool> directReady_{false};
     std::unique_ptr<NoteMerger> directMerger_;
     std::unique_ptr<NoteMerger> audioMerger_;
+    BatchFold directFold_;
+    std::vector<SVMS_ShortEvent> directFolded_;
     std::vector<ScheduledRenderEvent> directStage_;
     std::vector<ScheduledRenderEvent> directScratch_;
     std::vector<ScheduledRenderEvent> audioScratch_;
@@ -1312,10 +1315,19 @@ private:
                               uint32_t eventCount, uint64_t immediateQpc,
                               const std::atomic<uint64_t>* externalCancellation,
                               uint64_t cancellationToken);
-    bool SubmitShardedBatch(const SVMS_ShortEvent* events,
-                            uint32_t eventCount, uint64_t immediateQpc,
-                            const std::atomic<uint64_t>* externalCancellation,
-                            uint64_t cancellationToken);
+    bool SubmitSplitBatch(const SVMS_ShortEvent* events,
+                          uint32_t eventCount, uint64_t immediateQpc,
+                          const std::atomic<uint64_t>* externalCancellation,
+                          uint64_t cancellationToken);
+    // Whether a batch of `eventCount` folds copies of a note before queueing
+    // them (SplitBatch): note merging is on and nothing here needs to see
+    // each copy.
+    bool FoldsBatch(uint32_t eventCount) const noexcept {
+        return eventCount >= 256u && useEventCompiler_ &&
+               noteMergeEnabled_.load(std::memory_order_relaxed) &&
+               !noteOnCollapse_.Enabled() &&
+               externalBackendKind_.load(std::memory_order_relaxed) == 0u;
+    }
     bool SubmitMixedBatchFast(const SVMS_ShortEvent* events,
                               uint32_t eventCount, uint64_t immediateQpc,
                               const std::atomic<uint64_t>* externalCancellation,

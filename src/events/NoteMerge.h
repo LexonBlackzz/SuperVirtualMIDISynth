@@ -3,7 +3,9 @@
 
 #include "events/EventCompile.h"
 #include "events/EventScheduler.h"
+#include "include/svmsapi.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -261,6 +263,130 @@ private:
     std::vector<NoteMerger> mergers_;
     bool hoist_ = true;
 };
+
+// How far a fold may reach back in a player's batch: the page the compiler
+// thread merges. The order of note-ons decides which of them fit under the
+// voice limit, so a copy never moves further ahead than it does there.
+inline constexpr uint32_t kBatchFoldReach = 8192u;
+
+// Where each note of a batch was last kept and its copies there, for
+// SplitBatch. A plain table over channel, velocity and key, the keys of one
+// velocity side by side. Positions only ever grow from batch to batch, so
+// nothing needs clearing: one below the batch's base is an old one.
+class BatchFold {
+public:
+    struct Kept { uint32_t position = 0u, copies = 0u; };
+    // The base for a batch of `count` messages.
+    uint32_t Begin(uint32_t count) {
+        if (kept.empty() || base_ > UINT32_MAX - count) {
+            kept.assign(size_t{1} << 18u, Kept{});
+            base_ = 1u;
+        }
+        const uint32_t base = base_;
+        base_ += count;
+        return base;
+    }
+    std::vector<Kept> kept;
+    // Messages to pass unfolded: the last batch had few copies, so the next
+    // fifteen times as many are not worth looking through.
+    uint32_t pause = 0u;
+
+private:
+    uint32_t base_ = 1u;
+};
+
+// Splits a player's batch by core before it is queued: a note goes to the core
+// `coreOf(channel, key)`, everything else to every core, each core's events in
+// the original order. With `fold`, copies of a note at one time become one
+// event whose `reserved` is their count, by NoteMerger's rules: any other event
+// on the channel ends the fold, and without `allowHoist` a different note-on
+// does too. Note-offs fold the same way: a run of note-offs of one key lets go
+// of its notes oldest first, whatever the note-offs of other keys between them.
+// buffers[c] must hold `count` events; counts[c] is what core c gets.
+template <class CoreOf>
+void SplitBatch(const SVMS_ShortEvent* events, uint32_t count, uint32_t cores, CoreOf&& coreOf,
+                BatchFold* fold, bool allowHoist, SVMS_ShortEvent* const* buffers, uint32_t* counts) {
+    if (fold && fold->pause != 0u) {
+        fold->pause -= (std::min)(fold->pause, count);
+        fold = nullptr;
+    }
+    if (!fold) {
+        for (uint32_t c = 0u; c < cores; ++c) counts[c] = 0u;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint32_t message = events[i].packed_message;
+            if ((message & 0xe0u) == 0x80u && !IsInternalEngineMessage(message)) {
+                const uint32_t c = coreOf(static_cast<uint8_t>(message & 0x0fu),
+                                          static_cast<uint8_t>((message >> 8u) & 0x7fu));
+                buffers[c][counts[c]++] = events[i];
+            } else {
+                for (uint32_t c = 0u; c < cores; ++c) buffers[c][counts[c]++] = events[i];
+            }
+        }
+        return;
+    }
+    struct Core {
+        SVMS_ShortEvent* out;
+        uint32_t next;             // position of the next event kept
+        uint32_t reach;            // messages since `open` last moved
+        // The first position a copy may still join: on any channel, and by
+        // channel for note-offs [0] and note-ons [1].
+        uint32_t open, channel[16][2];
+    } state[32];
+    const uint32_t base = fold->Begin(count);
+    for (uint32_t c = 0u; c < cores; ++c) state[c] = {buffers[c], base, 0u, base, {}};
+    BatchFold::Kept* const table = fold->kept.data();
+    uint64_t time = count != 0u ? events[0].timestamp_qpc : 0u;
+    for (uint32_t i = 0u; i < count;) {
+        const uint32_t message = events[i].packed_message, channel = message & 0x0fu;
+        if (events[i].timestamp_qpc != time) {
+            time = events[i].timestamp_qpc;
+            for (uint32_t c = 0u; c < cores; ++c) state[c].open = state[c].next;
+        }
+        if ((message & 0xe0u) != 0x80u || IsInternalEngineMessage(message)) {
+            const bool everyChannel = (message & 0xf0u) == 0xf0u || IsInternalEngineMessage(message);
+            for (uint32_t c = 0u; c < cores; ++c) {
+                Core& core = state[c];
+                core.out[core.next++ - base] = events[i];
+                if (everyChannel) core.open = core.next;
+                else core.channel[channel][0] = core.channel[channel][1] = core.next;
+            }
+            ++i;
+            continue;
+        }
+        const uint32_t key = (message >> 8u) & 0x7fu;
+        Core& core = state[coreOf(static_cast<uint8_t>(channel), static_cast<uint8_t>(key))];
+        // Players that stack tracks send long runs of one message.
+        const uint32_t first = i++;
+        while (i < count && events[i].packed_message == message && events[i].timestamp_qpc == time) ++i;
+        uint32_t left = i - first;
+        const uint32_t velocity = (message & 0x10u) != 0u ? (message >> 16u) & 0x7fu : 0u;   // 0 = note-off
+        const uint32_t on = velocity != 0u;
+        if ((core.reach += left) > kBatchFoldReach) {
+            core.reach = left;
+            core.open = core.next;
+        }
+        core.channel[channel][on ^ 1u] = core.next;
+        BatchFold::Kept& kept = table[channel << 14u | velocity << 7u | key];
+        do {
+            // No branches (whether a note folds is a coin toss), and nothing
+            // reads `out` back: that made each message wait for the last one.
+            const uint32_t copies = (std::min)(left, kMergedNoteOnMaxCount);
+            const bool joins = (kept.position >= core.open) & (kept.position >= core.channel[channel][on]) &
+                               (kept.copies + copies <= kMergedNoteOnMaxCount);
+            const uint32_t mask = 0u - uint32_t{joins};   // a ?: here compiles to a jump
+            const uint32_t position = core.next ^ ((core.next ^ kept.position) & mask);
+            const uint32_t total = (kept.copies & mask) + copies;
+            kept = {position, total};
+            core.out[position - base] = {time, CleanNoteMessage(message), total};
+            core.next += 1u + mask;
+            if (!allowHoist && on && !joins) core.channel[channel][1] = position;
+            left -= copies;
+        } while (left != 0u);
+    }
+    uint32_t total = 0u;
+    for (uint32_t c = 0u; c < cores; ++c) total += counts[c] = state[c].next - base;
+    if (total > count - count / 8u) fold->pause = count * 15u;
+}
 
 } // namespace svms
 

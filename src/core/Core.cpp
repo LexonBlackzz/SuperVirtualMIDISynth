@@ -982,38 +982,43 @@ struct Core::Impl {
     // The newest note of each (channel, key), to recognise a copy of it.
     struct Newest { uint32_t block = 0u, frame = 0u, ordinal = 0u, gen = 0u, layers = 0u; uint64_t id = 0u; };
     std::vector<Newest> newest;
-    // Adds one more copy to the newest note on the key instead of launching
-    // it: same frame, preset, key and velocity, and nothing that would tell the
+    // Adds copies to the newest note on the key instead of launching them:
+    // same frame, preset, key and velocity, and nothing that would tell the
     // two apart since.  The note must still end the key's chain, so note-offs
-    // go on letting notes go in the order they came.  False = launch it.
-    bool Stack(uint8_t c, uint8_t key, uint64_t id, uint32_t frame) {
+    // go on letting notes go in the order they came.  Returns how many of the
+    // `wanted` copies it dealt with, all that fit at once: 0 = launch one.
+    uint32_t Stack(uint8_t c, uint8_t key, uint64_t id, uint32_t frame, uint32_t wanted) {
         const Newest& n = newest[size_t(c) * kNoteCount + key];
-        if (n.block != block || n.frame != frame || n.id != id || n.layers == 0u) return false;
-        if (!ops[c].empty() && ops[c].back().ordinal > n.ordinal) return false;
+        if (n.block != block || n.frame != frame || n.id != id || n.layers == 0u) return 0u;
+        if (!ops[c].empty() && ops[c].back().ordinal > n.ordinal) return 0u;
         uint32_t layers = 0u, need = 0u, s = keyTail[c * kNoteCount + key];
         for (; s != kNone && cold[s].playIndex == n.gen; s = cold[s].keyPrev) {
-            if (hot[s].flags & kSostenutoCaptured) return false;
+            if (hot[s].flags & kSostenutoCaptured) return 0u;
             ++layers;
             need += Halves(s);
         }
-        if (layers != n.layers) return false;
-        // At the limit a copy takes room like any note, or is dropped.
+        if (layers != n.layers) return 0u;
+        const uint32_t playing = Voices();
+        const uint32_t fit = playing < cfg.maxVoices ? (cfg.maxVoices - playing) / need : 0u;
+        const uint32_t add = (std::max)(1u, (std::min)(wanted, fit));
+        // At the limit a copy takes room like any note, or is dropped (and so
+        // is every copy after it: nothing here changes between them).
         while (Voices() + need > cfg.maxVoices) {
             const uint32_t like = keyTail[c * kNoteCount + key];
             const Voice& v = hot[like];
             const uint32_t t = Quietest(Incoming{Loud(v.target, v.gainL, v.gainR, twin[like], chan[c].mixL, chan[c].mixR),
                                                  c, key, v.velocity}, kNone);
-            if (t == kNone) { ++stats.dropped; return true; }
+            if (t == kNone) { stats.dropped += wanted; return wanted; }
             Evict(t, frame);
             Free(t);
             ++roomHoles;
         }
         for (s = keyTail[c * kNoteCount + key]; layers-- > 0u; s = cold[s].keyPrev) {
-            ++copies[s];
-            extra += Halves(s);
-            stats.launches += Halves(s);
+            copies[s] += add;
+            extra += Halves(s) * add;
+            stats.launches += Halves(s) * add;
         }
-        return true;
+        return add;
     }
     // One copy of a stack is let go: it moves to a slot of its own, or joins
     // the copies that went the same way before it (same pedal hold, or released
@@ -1081,8 +1086,14 @@ struct Core::Impl {
         const uint64_t noteId = uint64_t(selFont[c]) << 32 | uint64_t(preset) << 14 | uint64_t(key) << 7 | vel;
         const bool stackable = cfg.stackNotes && !gpu && rot.empty() && !(performance && cfg.keyMerge) &&
                                !(k.cutoff | k.resonance | k.attack | k.release);
-        if (stackable)
-            while (copiesLeft && Stack(c, key, noteId, frame)) --copiesLeft;
+        const auto stack = [&] {
+            while (copiesLeft) {
+                const uint32_t done = Stack(c, key, noteId, frame, copiesLeft);
+                if (done == 0u) return;
+                copiesLeft -= done;
+            }
+        };
+        if (stackable) stack();
         if (copiesLeft == 0u) return;
         if (k.cutoff | k.resonance | k.attack | k.release) {
             scratchLayers.resize(kMaxLayers);
@@ -1112,8 +1123,8 @@ struct Core::Impl {
             n = e.n;
         }
         if (n == 0u) return;
-        for (; copiesLeft; --copiesLeft) {
-            if (stackable && Stack(c, key, noteId, frame)) continue;
+        while (copiesLeft) {
+            --copiesLeft;
             if (playIndex == 0u || playIndex >= UINT32_MAX - 1u) playIndex = 1u;
             const uint32_t gen = playIndex++;
             uint32_t launchedNow = 0u;
@@ -1148,6 +1159,9 @@ struct Core::Impl {
                 km.gen = gen;
                 km.energy = double(vg) * vg;
             }
+            // No room even for its first layer: the same for every copy.
+            if (launchedNow == 0u) { stats.dropped += copiesLeft; return; }
+            if (stackable) stack();
         }
     }
 
@@ -1187,18 +1201,19 @@ struct Core::Impl {
     }
 
     // Releases the oldest generation sounding on (channel, key), or holds it
-    // for the pedals.
-    void NoteOff(uint8_t c, uint8_t key, uint32_t frame) {
-        if (c >= kChannelCount || key >= kNoteCount) return;
+    // for the pedals.  False = nothing was left to let go (nor will be for the
+    // next note-off).
+    bool NoteOff(uint8_t c, uint8_t key, uint32_t frame) {
+        if (c >= kChannelCount || key >= kNoteCount) return false;
         const bool sustain = channels.IsSustainActive(c);
         channels.NoteOff(c, key);
         if (!merges.empty() && merges[size_t(c) * kNoteCount + key].owed) {
             --merges[size_t(c) * kNoteCount + key].owed;
-            return;
+            return true;
         }
         const uint32_t at = c * kNoteCount + key;
         const uint32_t first = keyHead[at];
-        if (first == kNone) return;
+        if (first == kNone) return false;
         // Voices join the chain at its tail only, one note's layers in a row,
         // so the oldest note is the run at the head.
         const uint32_t gen = cold[first].playIndex;
@@ -1216,6 +1231,7 @@ struct Core::Impl {
             }
             s = next;
         }
+        return true;
     }
 
     template <class F> void ForChannel(uint8_t c, F&& f) {
@@ -1331,7 +1347,7 @@ struct Core::Impl {
             NoteOff(c, e.data1, frame);
             break;
         case RenderEventType::StaleNoteOffBatch:
-            for (uint32_t i = 0u; i < e.data2; ++i) NoteOff(c, e.data1, frame);
+            for (uint32_t i = 0u; i < e.data2 && NoteOff(c, e.data1, frame); ++i) {}
             break;
         case RenderEventType::ControlChange:
             ControlChange(c, e.data1, e.data2, frame, ordinal);

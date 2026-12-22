@@ -98,6 +98,11 @@ struct Counts {
     uint64_t submitted = 0u, accepted = 0u;
 };
 
+uint64_t Merged() {
+    const SVMS_TelemetryV2 t = Telemetry();
+    return uint64_t{t.note_merged_events_high} << 32u | t.note_merged_events_low;
+}
+
 // One send_short_batch call; the telemetry deltas once `expected` events are
 // counted (a controller counts once per core: every core receives it).
 Counts SendBatch(const std::vector<SVMS_ShortEvent>& batch, uint64_t expected) {
@@ -174,6 +179,42 @@ bool BatchesReachEveryShard() {
     return true;
 }
 
+// With note merging on, a batch folds copies of a note before it is queued.
+// The census still counts every message, on the fast producer's path and on
+// the shared one, and a caller cannot pass such a count in itself.
+bool FoldedBatchesCountEveryNote() {
+    if (Command(SVMS_COMMAND_SET_NOTE_MERGE, 1u) != SVMS_RESULT_OK) {
+        std::puts("FAIL: the note merge command was refused");
+        return false;
+    }
+    std::vector<SVMS_ShortEvent> chord;
+    for (const uint32_t status : {0x90u, 0x80u})
+        for (uint32_t i = 0u; i < 50000u; ++i)
+            chord.push_back({0u, status | (i % 3u) | ((40u + i % 32u) << 8) | (100u << 16), 0u});
+    bool ok = true;
+    for (const uint64_t fast : {0u, 1u}) {
+        ok = Command(SVMS_COMMAND_SET_FAST_PRODUCER, fast) == SVMS_RESULT_OK && ok;
+        const uint64_t mergedBefore = Merged();
+        const Counts c = SendBatch(chord, chord.size());
+        // The merge counter is the first core's, which owns about half the keys.
+        const uint64_t merged = Merged() - mergedBefore;
+        if (c.submitted != chord.size() || c.accepted != chord.size() || merged < 20000u || merged >= 50000u) {
+            std::printf("FAIL: chord submitted %llu accepted %llu merged %llu of %zu (fast %llu)\n",
+                        (unsigned long long)c.submitted, (unsigned long long)c.accepted,
+                        (unsigned long long)merged, chord.size(), (unsigned long long)fast);
+            ok = false;
+        }
+    }
+    chord[7].reserved = 5u;
+    if (g_api.send_short_batch(g_session, chord.data(), static_cast<uint32_t>(chord.size())) !=
+        SVMS_RESULT_INVALID_ARGUMENT) {
+        std::puts("FAIL: a batch with a count in `reserved` was taken");
+        ok = false;
+    }
+    return Command(SVMS_COMMAND_SET_FAST_PRODUCER, 0u) == SVMS_RESULT_OK &&
+           Command(SVMS_COMMAND_SET_NOTE_MERGE, 0u) == SVMS_RESULT_OK && ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -216,7 +257,7 @@ int main(int argc, char** argv) {
         std::puts("FAIL: the session did not start on the test output");
         return 1;
     }
-    const bool ok = CoalescingReachesEveryShard() && BatchesReachEveryShard();
+    const bool ok = CoalescingReachesEveryShard() && BatchesReachEveryShard() && FoldedBatchesCountEveryNote();
     g_api.destroy_session(g_session);
     FreeLibrary(dll);
     if (!ok) return 1;
