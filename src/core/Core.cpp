@@ -507,9 +507,12 @@ struct Core::Impl {
         const float one = gain * (gainL * mixL + gainR * mixR);
         return t ? 0.5f * (one + gain * (t.gainL * mixL + t.gainR * mixR)) : one;
     }
-    // Voices playing: a pair is two, and a slot freed to make room for one is
-    // none (it stays in `active` until the next Compact).
-    uint32_t Voices() const { return uint32_t(active.size()) + pairs - roomHoles; }
+    // Voices playing: a pair is two, a stack of copies counts every copy, and
+    // a slot freed to make room for one is none (it stays in `active` until
+    // the next Compact).
+    uint32_t Voices() const { return uint32_t(active.size()) + extra - roomHoles; }
+    uint32_t Halves(uint32_t s) const { return twin[s] ? 2u : 1u; }
+    uint32_t Units(uint32_t s) const { return copies[s] * Halves(s); }
     bool fontsPending = false;
     uint32_t pendingVoices = 0u;
     uint32_t growCeiling = UINT32_MAX;      // lowered when an allocation fails
@@ -549,7 +552,8 @@ struct Core::Impl {
     // Voices.
     std::vector<Voice> hot;
     std::vector<Twin> twin;                 // per slot: the second half of a stereo pair
-    uint32_t pairs = 0u, roomHoles = 0u;    // see Voices()
+    std::vector<uint32_t> copies;           // per slot: exact copies of a note it plays (1 = just itself)
+    uint32_t pairs = 0u, extra = 0u, roomHoles = 0u;    // extra: voices beyond one per slot (Voices())
     std::vector<VoiceCold> cold;
     std::vector<VoiceRotationState> rot;    // per slot, when rotating
     std::vector<uint32_t> freeList, active, activePos;
@@ -597,7 +601,9 @@ struct Core::Impl {
             hot.assign(voices, Voice{});
             cold.assign(voices, VoiceCold{});
             twin.assign(voices, Twin{});
-            pairs = roomHoles = 0u;
+            copies.assign(voices, 1u);
+            pairs = extra = roomHoles = 0u;
+            newest.assign(kChannelCount * kNoteCount, Newest{});
             rot.assign(cfg.rotationMode ? voices : 0u, VoiceRotationState{});
             stamp.assign(voices, 0u);
             startFrame.assign(voices, 0u);
@@ -639,6 +645,7 @@ struct Core::Impl {
             // so a failure part way leaves the others merely longer.
             cold.resize(n);
             twin.resize(n);
+            copies.resize(n, 1u);
             if (cfg.rotationMode) rot.resize(n);
             stamp.resize(n, 0u);
             startFrame.resize(n, 0u);
@@ -738,12 +745,14 @@ struct Core::Impl {
     void Free(uint32_t s) {
         if (activePos[s] == kNone) return;
         UnlinkAll(s);
-        Unpair(s);
+        Alone(s);
         activePos[s] = kNone;
         freeList.push_back(s);
         holes = true;
     }
-    void Unpair(uint32_t s) {
+    void Alone(uint32_t s) {
+        extra -= Units(s) - 1u;
+        copies[s] = 1u;
         if (twin[s]) { --pairs; twin[s] = Twin{}; }
     }
     bool Live(size_t i) const { return activePos[active[i]] == i; }
@@ -798,6 +807,7 @@ struct Core::Impl {
         Ghost g;
         g.v = hot[s];
         g.twin = twin[s];
+        g.copies = copies[s];
         const bool touched = stamp[s] == block;
         g.gpuSrc = touched && startOrdinal[s] != 0u ? kNone : s;   // launched this block: not on the GPU yet
         g.startFrame = touched ? startFrame[s] : 0u;
@@ -861,7 +871,7 @@ struct Core::Impl {
         if (s == kNone) s = Quietest(in, kNone);
         if (s == kNone) return kNone;
         // A pair that takes a single voice's slot needs one more voice gone.
-        if (need == 2u && !twin[s] && Voices() + 1u > cfg.maxVoices) {
+        if (need == 2u && Units(s) == 1u && Voices() + 1u > cfg.maxVoices) {
             const uint32_t t = Quietest(in, s);
             if (t == kNone) return kNone;
             Evict(t, frame);
@@ -870,7 +880,7 @@ struct Core::Impl {
         }
         Evict(s, frame);
         UnlinkAll(s);
-        Unpair(s);
+        Alone(s);
         return s;
     }
     // The next voice in the steal order, if the note may take it.
@@ -886,7 +896,7 @@ struct Core::Impl {
         return kNone;
     }
     void Evict(uint32_t s, uint32_t frame) {
-        stats.steals += twin[s] ? 2u : 1u;
+        stats.steals += Units(s);
         // voices.steal_cut: the victim goes silent at the block start instead
         // of playing to the steal frame and fading (no ghost to render).
         if (!(cfg.stealCut && cfg.performance)) Ghostify(s, frame, false);
@@ -922,7 +932,7 @@ struct Core::Impl {
         v.gainR = in.gainR;
         Twin& tw = twin[s];
         tw = Twin{in.twinStart, in.twinL, in.twinR, 0.0f, 0.0f};
-        if (tw) ++pairs;
+        if (tw) { ++pairs; ++extra; }
         v.fa0 = in.fa0; v.fb1 = in.fb1; v.fb2 = in.fb2;
         v.bright = in.bright;
         v.lowFilter = UINT32_MAX;
@@ -942,12 +952,14 @@ struct Core::Impl {
         c.exclusiveClass = in.exclusiveClass;
         c.vibCents = in.vibCents; c.vibStep = in.vibStep; c.vibPhase = 0.0f; c.vibDelay = in.vibDelay;
         c.rotation = kNone;
+        c.part = kNone;
         if (!rot.empty()) {
             SeedVoiceRotation(rot[s], cfg.rotationMode,
                               MakeVoiceRotationSeed(channel, key, s, framesDone + frame, ++rotationCounter),
                               float(cfg.sampleRate));
             c.rotation = s;
         }
+        stamp[s] = 0u;   // a slot freed this block still holds its last voice's release
         Touch(s);
         startFrame[s] = frame;
         startOrdinal[s] = ordinal;
@@ -963,6 +975,86 @@ struct Core::Impl {
         if (fast) fastRelease[s] = 1u;
         UnlinkAll(s);
         hot[s].flags &= uint8_t(~(kHeldSustain | kHeldSostenuto));
+    }
+
+    // The newest note of each (channel, key), to recognise a copy of it.
+    struct Newest { uint32_t block = 0u, frame = 0u, ordinal = 0u, gen = 0u, layers = 0u; uint64_t id = 0u; };
+    std::vector<Newest> newest;
+    // Adds one more copy to the newest note on the key instead of launching
+    // it: same frame, preset, key and velocity, and nothing that would tell the
+    // two apart since.  The note must still end the key's chain, so note-offs
+    // go on letting notes go in the order they came.  False = launch it.
+    bool Stack(uint8_t c, uint8_t key, uint64_t id, uint32_t frame) {
+        const Newest& n = newest[size_t(c) * kNoteCount + key];
+        if (n.block != block || n.frame != frame || n.id != id || n.layers == 0u) return false;
+        if (!ops[c].empty() && ops[c].back().ordinal > n.ordinal) return false;
+        uint32_t layers = 0u, need = 0u, s = keyTail[c * kNoteCount + key];
+        for (; s != kNone && cold[s].playIndex == n.gen; s = cold[s].keyPrev) {
+            if (hot[s].flags & kSostenutoCaptured) return false;
+            ++layers;
+            need += Halves(s);
+        }
+        if (layers != n.layers) return false;
+        // At the limit a copy takes room like any note, or is dropped.
+        while (Voices() + need > cfg.maxVoices) {
+            const uint32_t like = keyTail[c * kNoteCount + key];
+            const Voice& v = hot[like];
+            const uint32_t t = Quietest(Incoming{Loud(v.target, v.gainL, v.gainR, twin[like], chan[c].mixL, chan[c].mixR),
+                                                 c, key, v.velocity}, kNone);
+            if (t == kNone) { ++stats.dropped; return true; }
+            Evict(t, frame);
+            Free(t);
+            ++roomHoles;
+        }
+        for (s = keyTail[c * kNoteCount + key]; layers-- > 0u; s = cold[s].keyPrev) {
+            ++copies[s];
+            extra += Halves(s);
+            stats.launches += Halves(s);
+        }
+        return true;
+    }
+    // One copy of a stack is let go: it moves to a slot of its own, or joins
+    // the copies that went the same way before it (same pedal hold, or released
+    // on the same frame).  False = `s` is down to its last copy, which goes
+    // as itself (and takes those copies back).
+    bool LetGo(uint32_t s, uint8_t hold, uint32_t frame) {
+        uint32_t p = cold[s].part;
+        const bool same = p != kNone && activePos[p] != kNone && cold[p].playIndex == cold[s].playIndex && p != s &&
+                          (hot[p].flags & (kHeldSustain | kHeldSostenuto)) == hold && !(stamp[p] == block && fastRelease[p]) &&
+                          (hold ? hot[p].stage != kRelease && !Released(p) : stamp[p] == block && releaseFrame[p] == frame);
+        if (copies[s] == 1u) {
+            if (same) {
+                copies[s] += copies[p];
+                extra += copies[p] * Halves(s);
+                Free(p);
+                ++roomHoles;
+            }
+            return false;
+        }
+        --copies[s];
+        if (same) { ++copies[p]; return true; }
+        if (freeList.empty()) { extra -= Halves(s); return true; }   // out of memory: the copy just stops
+        p = freeList.back();
+        freeList.pop_back();
+        activePos[p] = uint32_t(active.size());
+        active.push_back(p);
+        --extra;   // the slot counts for one of the voices it takes over
+        hot[p] = hot[s];
+        twin[p] = twin[s];
+        if (twin[p]) ++pairs;
+        copies[p] = 1u;
+        cold[p] = cold[s];
+        cold[p].keyPrev = cold[p].keyNext = cold[p].part = kNone;
+        rank[p] = rank[s];
+        stamp[p] = stamp[s];
+        startFrame[p] = startFrame[s];
+        startOrdinal[p] = startOrdinal[s];
+        releaseFrame[p] = kNone;
+        fastRelease[p] = 0u;
+        mute[p] = mute[s];
+        cold[s].part = p;
+        if (hold) hot[p].flags |= hold; else Release(p, frame);
+        return true;
     }
 
     void NoteOn(const RenderEvent& e, uint32_t frame, uint32_t ordinal) {
@@ -982,7 +1074,14 @@ struct Core::Impl {
         }
         const VoiceInit* layers = nullptr;
         uint32_t n = 0u;
+        uint32_t copiesLeft = e.count > 1u ? e.count : 1u;   // a merged note-on stands for `count` identical ones
         const SoundCtl& k = ctl[c];
+        const uint64_t noteId = uint64_t(selFont[c]) << 32 | uint64_t(preset) << 14 | uint64_t(key) << 7 | vel;
+        const bool stackable = cfg.stackNotes && !gpu && rot.empty() && !(performance && cfg.keyMerge) &&
+                               !(k.cutoff | k.resonance | k.attack | k.release);
+        if (stackable)
+            while (copiesLeft && Stack(c, key, noteId, frame)) --copiesLeft;
+        if (copiesLeft == 0u) return;
         if (k.cutoff | k.resonance | k.attack | k.release) {
             scratchLayers.resize(kMaxLayers);
             layers = scratchLayers.data();
@@ -991,8 +1090,7 @@ struct Core::Impl {
             for (uint32_t i = 0u; i < n; ++i) { Retune(scratchLayers[i], c, key); Brightness(scratchLayers[i]); Unroll(scratchLayers[i]); }
             n = PairLayers(scratchLayers.data(), n);
         } else {
-            const uint64_t id = uint64_t(selFont[c]) << 32 | uint64_t(preset) << 14 | uint64_t(key) << 7 | vel;
-            Launched& e = launched[id];
+            Launched& e = launched[noteId];
             if (e.vg != vg) {   // new (vg 0 never plays) or the velocity curve moved
                 e.vg = vg;
                 e.at = uint32_t(launchedLayers.size());
@@ -1012,15 +1110,17 @@ struct Core::Impl {
             n = e.n;
         }
         if (n == 0u) return;
-        // A merged note-on stands for `count` identical ones: launch them all.
-        const uint32_t copies = e.count > 1u ? e.count : 1u;
-        for (uint32_t copy = 0u; copy < copies; ++copy) {
+        for (; copiesLeft; --copiesLeft) {
+            if (stackable && Stack(c, key, noteId, frame)) continue;
             if (playIndex == 0u || playIndex >= UINT32_MAX - 1u) playIndex = 1u;
             const uint32_t gen = playIndex++;
+            uint32_t launchedNow = 0u;
+            bool choking = false;   // its exclusive class would silence an earlier copy
             for (uint32_t i = 0u; i < n; ++i) {
                 // Exclusive class: the new note chokes the class on its channel.
                 const uint16_t off = layers[i].offByClass == UINT16_MAX ? 0u
                     : (layers[i].offByClass ? layers[i].offByClass : layers[i].exclusiveClass);
+                choking |= off != 0u || layers[i].exclusiveClass != 0u;
                 if (off) {
                     const uint32_t at = c * kClasses + (off % kClasses);
                     for (uint32_t s = classHead[at]; s != kNone;) {
@@ -1036,7 +1136,10 @@ struct Core::Impl {
                 if (s == kNone) { ++stats.dropped; break; }
                 InitVoice(s, layers[i], c, key, vel, frame, ordinal, gen);
                 stats.launches += half ? 2u : 1u;
+                ++launchedNow;
             }
+            newest[size_t(c) * kNoteCount + key] =
+                Newest{block, frame, ordinal, gen, launchedNow == n && !choking ? n : 0u, noteId};
             if (performance && cfg.keyMerge) {
                 KeyMerge& km = merges[size_t(c) * kNoteCount + key];
                 km.at = framesDone + frame;
@@ -1102,6 +1205,7 @@ struct Core::Impl {
             Voice& v = hot[s];
             const uint8_t hold = uint8_t((sustain ? kHeldSustain : 0u) |
                                          (v.flags & kSostenutoCaptured ? kHeldSostenuto : 0u));
+            if (LetGo(s, hold, frame)) { s = next; continue; }
             if (hold) {
                 Unlink(keyHead.data(), keyTail.data(), s, &VoiceCold::keyPrev, &VoiceCold::keyNext, at);
                 v.flags |= hold;
@@ -1298,12 +1402,13 @@ struct Core::Impl {
 
     // Renders one voice or ghost over the stretch.  Returns false when it
     // finished.
-    bool RenderItem(Voice& v, Twin& pair, uint32_t start, uint32_t startOrd, uint32_t release, bool fast,
+    bool RenderItem(Voice& v, Twin& pair, uint32_t copies, uint32_t start, uint32_t startOrd, uint32_t release, bool fast,
                     uint32_t end, uint32_t fadeLeft, bool kill, float& vibPhase, uint32_t& vibDelay,
                     float vibCents, float vibStep, VoiceRotationState* r, bool muted,
                     float* outL, float* outR, float* const* busL, float* const* busR) {
         Twin* const tw = pair ? &pair : nullptr;
         const uint32_t halves = tw ? 2u : 1u;
+        const float many = float(copies);   // the copies of a note sound as one, that many times as loud
         const uint8_t c = v.channel;
         const std::vector<Op>& list = ops[c];
         ChanState st = chanStart[c];
@@ -1341,11 +1446,11 @@ struct Core::Impl {
             h.floor = floorGain;
             h.outL = quarter ? quarterL : halfL;
             h.outR = quarter ? quarterR : halfR;
-            h.mixL = v.gainL * st.mixL;
-            h.mixR = v.gainR * st.mixR;
+            h.mixL = v.gainL * st.mixL * many;
+            h.mixR = v.gainR * st.mixR * many;
             h.twin = tw;
-            h.twinL = pair.gainL * st.mixL;
-            h.twinR = pair.gainR * st.mixR;
+            h.twinL = pair.gainL * st.mixL * many;
+            h.twinR = pair.gainR * st.mixR * many;
             const float step = v.step, decay = v.releaseDecay;
             const uint32_t rel = v.relLeft, relLow = rel == UINT32_MAX ? rel : rel / f;
             v.step = step * float(f);
@@ -1430,10 +1535,10 @@ struct Core::Impl {
             }
             a.outL = L + cursor;
             a.outR = R + cursor;
-            a.mixL = v.gainL * st.mixL;
-            a.mixR = v.gainR * st.mixR;
-            a.twinL = pair.gainL * st.mixL;
-            a.twinR = pair.gainR * st.mixR;
+            a.mixL = v.gainL * st.mixL * many;
+            a.mixR = v.gainR * st.mixR * many;
+            a.twinL = pair.gainL * st.mixL * many;
+            a.twinR = pair.gainR * st.mixR * many;
             const uint32_t want = next - cursor;
             const uint32_t got = run(v, a, want);
             counted += uint64_t(got) * halves;
@@ -1453,10 +1558,10 @@ struct Core::Impl {
         const uint32_t n = (std::min)(fadeLeft, frames - stop);
         a.outL = L + stop;
         a.outR = R + stop;
-        a.mixL = v.gainL * st.mixL;
-        a.mixR = v.gainR * st.mixR;
-        a.twinL = pair.gainL * st.mixL;
-        a.twinR = pair.gainR * st.mixR;
+        a.mixL = v.gainL * st.mixL * many;
+        a.mixR = v.gainR * st.mixR * many;
+        a.twinL = pair.gainL * st.mixL * many;
+        a.twinR = pair.gainR * st.mixR * many;
         a.fade = float(fadeLeft) / float(kGhostFadeFrames);
         a.fadeStep = 1.0f / float(kGhostFadeFrames);
         const uint32_t got = run(v, a, n);
@@ -1497,7 +1602,7 @@ struct Core::Impl {
             if (item & 0x80000000u) {
                 Ghost& g = ghosts[item & 0x7fffffffu];
                 VoiceRotationState* r = g.rotation != kNone ? &rot[g.rotation] : nullptr;
-                const bool alive = RenderItem(g.v, g.twin, g.startFrame, g.startOrdinal, g.releaseFrame,
+                const bool alive = RenderItem(g.v, g.twin, g.copies, g.startFrame, g.startOrdinal, g.releaseFrame,
                                               g.fastRelease, g.endFrame, g.fadeLeft, g.kill, g.vibPhase,
                                               g.vibDelay, g.vibCents, g.vibStep, r, false, outL, outR,
                                               busL, busR);
@@ -1509,7 +1614,7 @@ struct Core::Impl {
             VoiceCold& c = cold[s];
             VoiceRotationState* r = c.rotation != kNone ? &rot[c.rotation] : nullptr;
             const uint64_t pos0 = hot[s].pos;
-            const bool alive = RenderItem(hot[s], twin[s], touched ? startFrame[s] : 0u,
+            const bool alive = RenderItem(hot[s], twin[s], copies[s], touched ? startFrame[s] : 0u,
                                           touched ? startOrdinal[s] : 0u,
                                           touched ? releaseFrame[s] : kNone,
                                           touched && fastRelease[s], kNone, 0u, false, c.vibPhase,
@@ -1521,7 +1626,7 @@ struct Core::Impl {
             if ((hot[s].pos >> 32) >= kHeldOnsetFrames || hot[s].pos < pos0) hot[s].flags |= kPastOnset;
             const Voice& v = hot[s];
             rank[s] = Rank(v);
-            const uint32_t voices = twin[s] ? 2u : 1u;
+            const uint32_t voices = Units(s);
             if (v.stage == kRelease) nReleasing += voices;
             if (v.flags & (kHeldSustain | kHeldSostenuto)) nHeld += voices;
         }
@@ -1561,7 +1666,7 @@ struct Core::Impl {
                 const size_t shed = Voices() - voiceBudget;
                 for (size_t i = 0u; i < shed && candidateAt < candidates.size();) {
                     const uint32_t s = candidates[candidateAt++];
-                    i += twin[s] ? 2u : 1u;
+                    i += Units(s);
                     Release(s, 0u, true);
                 }
             }
@@ -1651,6 +1756,7 @@ struct Core::Impl {
         framesDone += frames;
         stats.active = Voices();
         stats.pairs = pairs;
+        stats.rendered = uint32_t(active.size());
         stats.ghosts = uint32_t(ghosts.size());
         stats.mixed = step > 1u ? stats.active / step : stats.active;
         lastOffered = offered;
@@ -2001,11 +2107,14 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
 
     // Room for this block's notes: each may start a voice per layer (two
     // covers stereo pairs; a larger stack steals until the next block grows).
-    uint64_t launches = 0u;
+    uint64_t launches = 0u, offs = 0u;
     for (uint32_t i = 0u; i < count; ++i)
         if (events[i].type == RenderEventType::NoteOn || events[i].type == RenderEventType::NoteReExcite)
             launches += events[i].count > 1u ? events[i].count : 1u;
-    if (launches) m.Grow(m.active.size() + 2u * launches);
+        else if (events[i].type == RenderEventType::NoteOff) ++offs;   // may split a stack
+        else if (events[i].type == RenderEventType::StaleNoteOffBatch) offs += events[i].data2;
+    if (m.extra == 0u && launches == 0u) offs = 0u;
+    if (launches + offs) m.Grow(m.active.size() + 2u * (launches + offs));
 
     // Split at resets.
     uint32_t from = 0u, first = 0u;

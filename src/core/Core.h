@@ -61,6 +61,7 @@ struct CoreConfig {
     float lowRateMaxHz = 4000.0f;               // voices.low_rate_max_hz
     uint32_t tuningEdo = 12u;                  // tuning.edo: 12 or 31 (melodic channels)
     bool pairStereo = true;                    // stereo pairs share a voice (off = two voices, to compare)
+    bool stackNotes = true;                    // exact copies of a note share a voice (off = one each, to compare)
     bool unrollLoops = true;                   // short loops copied out (same output; tests turn it off)
     void (*workerStart)() = nullptr;           // called first on each worker thread (the host sets its priority)
     // Voices live and render on the GPU (Vulkan device `gpuDevice` in the
@@ -87,6 +88,7 @@ struct CoreStats {
     uint64_t shrunkBlocks = 0u;                // low-rate voice-blocks that read a shrunk sample copy
     uint64_t merged = 0u;                      // key merging: note-ons joined to a recent one
     uint32_t pairs = 0u;                       // stereo pairs playing (each counts as two in `active`)
+    uint32_t rendered = 0u;                    // voices really rendered: pairs and stacked notes are one
     uint32_t releasing = 0u, held = 0u;        // last block: voices releasing / held by a pedal
     bool gpu = false;                          // voices render on the GPU
 };

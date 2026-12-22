@@ -89,6 +89,7 @@ struct VoiceCold {
     float vibCents = 0.0f, vibStep = 0.0f, vibPhase = 0.0f;
     uint32_t vibDelay = 0u;
     uint32_t rotation = UINT32_MAX;  // index into the rotation states
+    uint32_t part = UINT32_MAX;      // the slot its last let-go copies moved to (Core::LetGo)
 };
 
 // A voice that keeps sounding after its slot was taken: it renders from its
@@ -97,6 +98,7 @@ struct VoiceCold {
 struct Ghost {
     Voice v;
     Twin twin;
+    uint32_t copies = 1u;
     uint32_t startFrame = 0u, releaseFrame = UINT32_MAX, endFrame = 0u;
     uint32_t fadeLeft = 0u;        // frames of fade still to play after endFrame
     uint32_t startOrdinal = 0u;

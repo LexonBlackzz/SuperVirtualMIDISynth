@@ -1115,6 +1115,105 @@ static void LookAheadMatchesNextBlock() {
     }
 }
 
+// Exact copies of a note share one voice, played that many times as loud and
+// counted that many times.  Against one voice per copy: copies let go together
+// or one by one, under pedals, with controllers between them on their frame,
+// cut by all-sound-off, in every kernel, single and in pairs.
+static void StackedNotesMatchSeparate() {
+    std::vector<RenderEvent> ev;
+    uint32_t r = 7u;
+    const auto roll = [&r](uint32_t n) { r = r * 1664525u + 1013904223u; return (r >> 12) % n; };
+    for (uint32_t i = 0u; i < 70u; ++i) {
+        const uint32_t at = i * 110u;
+        const uint8_t c = uint8_t(roll(3u)), key = uint8_t(50u + roll(12u)), vel = uint8_t(60u + 20u * roll(3u));
+        const uint32_t copies = 1u + roll(6u);
+        for (uint32_t k = 0u; k < copies; ++k) {
+            ev.push_back(On(key, at, c, vel));
+            switch (roll(12u)) {
+            case 0u: ev.push_back(Ev(RenderEventType::PitchBend, c, 0, uint8_t(60u + roll(9u)), at)); break;
+            case 1u: ev.push_back(CC(7, uint8_t(80u + roll(40u)), at, c)); break;
+            case 2u: ev.push_back(On(key, at, c, 45)); ev.push_back(Off(key, at + 700u, c)); break;
+            case 3u: ev.push_back(CC(66, uint8_t(roll(2u) * 127u), at, c)); break;
+            case 4u: ev.push_back(Off(key, at, c)); break;
+            default: break;
+            }
+        }
+        const bool together = roll(2u) == 0u;
+        for (uint32_t k = 0u; k < copies; ++k) ev.push_back(Off(key, at + 300u + (together ? 0u : 90u * roll(8u)), c));
+        if (i % 9u == 4u) ev.push_back(CC(64, 127, at + 20u, c));
+        if (i % 9u == 8u) for (uint8_t ch = 0u; ch < 3u; ++ch) ev.push_back(CC(64, 0, at + 60u, ch));
+        if (i == 40u) ev.push_back(CC(120, 0, at + 33u, 1));
+        if (i == 55u) ev.push_back(CC(123, 0, at + 33u, 2));
+    }
+    std::stable_sort(ev.begin(), ev.end(),
+                     [](const RenderEvent& a, const RenderEvent& b) { return a.frameOffset < b.frameOffset; });
+    for (int kind = 0; kind < 4; ++kind) {   // single, pair, filtered pair, pair with the shortcuts
+        TestFont font(6000, true, kind == 0 ? 30 : 0, 40000u);
+        font.data->regions[0].releaseVolEnv = -1200;
+        if (kind == 2) { font.data->regions[0].filterType = uint8_t(FilterType::LowPass2Pole); font.data->regions[0].initialFilterFc = 7000; }
+        if (kind) MakeStereo(font, -500, 500, 1u);
+        for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
+            CoreConfig cfg = Config(4096u, b);
+            cfg.initialVoices = 16u;    // splits must find slots in a small pool too
+            cfg.performance = cfg.quarterRateTails = cfg.shrunkSamples = kind == 3;
+            Core stacked, separate;
+            CHECK(stacked.Init(cfg, font.fonts));
+            cfg.stackNotes = false;
+            CHECK(separate.Init(cfg, font.fonts));
+            uint64_t saved = 0u;
+            size_t next = 0u;
+            float worst = 0.0f, peak = 0.0f;
+            for (uint32_t f = 0u; f < 12288u; f += 512u) {
+                std::vector<RenderEvent> part;
+                while (next < ev.size() && ev[next].frameOffset < f + 512u) { part.push_back(ev[next++]); part.back().frameOffset -= f; }
+                float l[2][512], rr[2][512];
+                stacked.Render(part.data(), uint32_t(part.size()), l[0], rr[0], 512u);
+                separate.Render(part.data(), uint32_t(part.size()), l[1], rr[1], 512u);
+                for (int k = 0; k < 512; ++k) {
+                    worst = std::max(worst, std::max(std::fabs(l[0][k] - l[1][k]), std::fabs(rr[0][k] - rr[1][k])));
+                    peak = std::max(peak, std::fabs(l[1][k]));
+                }
+                CHECK(stacked.Stats().active == separate.Stats().active);
+                CHECK(stacked.Stats().releasing == separate.Stats().releasing);
+                CHECK(stacked.Stats().held == separate.Stats().held);
+                saved += separate.Stats().active - stacked.Stats().rendered;
+            }
+            if (worst > 2e-5f * peak) std::printf("  kind %d backend %d: %g of peak %g\n", kind, int(b), worst, peak);
+            CHECK(peak > 0.01f);
+            CHECK(worst <= 2e-5f * peak);
+            CHECK(stacked.Stats().launches == separate.Stats().launches);
+            CHECK(saved > 0u || g_gpu);
+        }
+    }
+}
+
+// A stack counts every copy against the limit, joined or launched.
+static void StacksCountEveryCopy() {
+    TestFont font;
+    font.data->regions[0].releaseVolEnv = 0;
+    for (const bool pair : {false, true}) {
+        if (pair) MakeStereo(font, -500, 500);
+        Core core;
+        CHECK(core.Init(Config(20u), font.fonts));
+        uint32_t peak = 0u;
+        for (uint32_t i = 0u; i < 80u; ++i) {
+            const uint8_t key = uint8_t(40u + i % 20u), vel = uint8_t(40u + i);
+            std::vector<RenderEvent> ev;
+            for (uint32_t k = 0u; k <= i % 7u; ++k) ev.push_back(On(key, 10, 0, vel));
+            for (uint32_t k = 0u; k <= i % 7u; ++k) ev.push_back(Off(key, 60 + 40 * (k % 3u)));
+            std::stable_sort(ev.begin(), ev.end(),
+                             [](const RenderEvent& a, const RenderEvent& b) { return a.frameOffset < b.frameOffset; });
+            Play(core, ev, 256, 256);
+            CHECK(core.Stats().active <= 20u);
+            peak = std::max(peak, core.Stats().active);
+        }
+        CHECK(peak >= 18u);
+        CHECK(core.Stats().steals > 0u);
+        Play(core, {CC(120, 0, 0)}, 512, 256);
+        CHECK(core.Stats().active == 0u);
+    }
+}
+
 // Halves that differ in anything but sample and pan stay two voices.
 static void UnequalHalvesStaySingle() {
     TestFont font;
@@ -1374,6 +1473,8 @@ int main() {
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
         {"StereoPairsMatchSingles", StereoPairsMatchSingles},
         {"LookAheadMatchesNextBlock", LookAheadMatchesNextBlock},
+        {"StackedNotesMatchSeparate", StackedNotesMatchSeparate},
+        {"StacksCountEveryCopy", StacksCountEveryCopy},
         {"UnequalHalvesStaySingle", UnequalHalvesStaySingle},
         {"PairsCountAsTwoVoices", PairsCountAsTwoVoices},
     };
