@@ -1,6 +1,6 @@
-// Voice records of the v4 core.  `Voice` holds everything the render loop and
-// the steal path read, in one record per slot; `VoiceCold` holds what only
-// launches, note-offs and vibrato touch.
+// Voice records of the v4 core, one of each per slot.  `Voice` holds everything
+// the render loop and the steal path read, `VoiceWarm` what a block looks up
+// once per voice, and `VoiceCold` what only launches and note-offs touch.
 #pragma once
 
 #include "synth/Types.h"
@@ -81,14 +81,22 @@ enum VoiceFlags : uint8_t {
     kPastOnset = 128u,            // has played its onset (low-rate held notes, Core)
 };
 
+struct alignas(64) VoiceWarm {
+    Twin twin;                          // the second half of a stereo pair
+    uint32_t copies = 1u;               // exact copies of a note it plays (1 = just itself)
+    float vibCents = 0.0f, vibStep = 0.0f, vibPhase = 0.0f;
+    uint32_t vibDelay = 0u;
+    // Its events in block `stamp`.
+    uint32_t stamp = 0u, startFrame = 0u, startOrdinal = 0u, releaseFrame = UINT32_MAX;
+    bool fastRelease = false, mute = false;
+};
+static_assert(sizeof(VoiceWarm) == 64, "one cache line");
+
 struct VoiceCold {
     uint32_t playIndex = 0u;
     uint32_t keyPrev = UINT32_MAX, keyNext = UINT32_MAX;     // (channel, key) chain
     uint32_t classPrev = UINT32_MAX, classNext = UINT32_MAX; // (channel, class) chain
     uint16_t exclusiveClass = 0u;
-    float vibCents = 0.0f, vibStep = 0.0f, vibPhase = 0.0f;
-    uint32_t vibDelay = 0u;
-    uint32_t rotation = UINT32_MAX;  // index into the rotation states
     uint32_t part = UINT32_MAX;      // the slot its last let-go copies moved to (Core::LetGo)
 };
 

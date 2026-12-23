@@ -177,11 +177,11 @@ inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, float& x2
 // Frames the voice can run as whole chunks: no wrap, no sample end, no stage
 // change, no filter state carried between lanes by the vector part.
 inline uint32_t ChunkRun(const Voice& v, uint64_t step, uint32_t frames) {
-    if (frames < uint32_t(kW) || v.stage == kDelay || v.stage == kHold) return 0u;
+    if (frames < uint32_t(kW) || v.stage == kDelay) return 0u;
     const uint64_t limit = uint64_t(Limit(v) - 1u) << 32;  // idx + 1 < Limit
     if (v.pos >= limit || step == 0u) return 0u;
     uint64_t fit = (limit - v.pos - 1u) / step + 1u;        // frames with idx < Limit - 1
-    if (v.stage == kAttack || v.stage == kDecay)
+    if (v.stage <= kDecay)
         fit = fit < v.left - 1u ? fit : v.left - 1u;         // stage ends in the scalar path
     if (v.stage == kRelease && v.relLeft != UINT32_MAX)
         fit = fit < v.relLeft - 1u ? fit : v.relLeft - 1u;
@@ -391,7 +391,7 @@ inline bool Part(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, ui
     Store(gt, g);
     v.gain = gt[keep - 1u];
     v.pos += step * keep;
-    if (v.stage == kAttack || v.stage == kDecay) v.left -= keep;
+    if (v.stage <= kDecay) v.left -= keep;
     if (v.stage != kRelease) return false;
     if (v.relLeft == UINT32_MAX) return v.gain < a.floor;
     v.relLeft -= keep;
@@ -427,7 +427,6 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
     ChunkFilter cf;
     bool cfBuilt = false;
     const bool split = a.twin && ((a.mixR == 0.0f && a.twinL == 0.0f) || (a.mixL == 0.0f && a.twinR == 0.0f));
-    float fade = a.fade;
     uint32_t n = 0u;
     const auto ladders = [&] {
         if (laddersBuilt) return;
@@ -439,7 +438,7 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             k.attackK[j] = v.attackStep * float(j + 1);
         }
     };
-    const bool parts = kW > 1 && !a.rot && a.fadeStep == 0.0f && !a.mute && !(v.flags & kFilter);
+    const bool parts = kW > 1 && !a.rot && !a.mute && !(v.flags & kFilter);
     while (n < frames || (parts && a.ahead && n == frames && !*a.aheadDone)) {
         if (const uint32_t keep = frames - n; parts && keep < uint32_t(kW)) {
             const uint32_t take = keep + a.ahead <= uint32_t(kW) ? keep + a.ahead : keep;
@@ -457,25 +456,25 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             }
             if (keep == 0u) return frames;
         }
-        const uint32_t run = a.rot || a.fadeStep != 0.0f ? 0u : ChunkRun(v, step, frames - n);
+        const uint32_t run = a.rot ? 0u : ChunkRun(v, step, frames - n);
         if (run == 0u) {
             float s = 0.0f, s2 = 0.0f;
             bool done = false;
             const bool produced = Frame(v, a, step, s, s2, done);
             if (produced && !a.mute) {
-                a.outL[n] += s * fade * a.mixL;
-                a.outR[n] += s * fade * a.mixR;
+                a.outL[n] += s * a.mixL;
+                a.outR[n] += s * a.mixR;
                 if (a.twin) {
-                    a.outL[n] += s2 * fade * a.twinL;
-                    a.outR[n] += s2 * fade * a.twinR;
+                    a.outL[n] += s2 * a.twinL;
+                    a.outR[n] += s2 * a.twinR;
                 }
             }
-            fade -= a.fadeStep;
             ++n;
             if (done) { v.stage = kDone; return produced ? n : n - 1u; }
             continue;
         }
         ladders();
+        if (v.stage == kHold) v.left -= run;   // (the gain stands still: chunks like the sustain's)
         const bool finished = !a.twin ? AnyChunks<1, false>(v, a, step, k, cf, cfBuilt, n, run)
             : split ? AnyChunks<2, true>(v, a, step, k, cf, cfBuilt, n, run)
                     : AnyChunks<2, false>(v, a, step, k, cf, cfBuilt, n, run);

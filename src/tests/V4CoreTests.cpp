@@ -188,11 +188,11 @@ static void GhostFadesOver64() {
     const std::vector<RenderEvent> ev{On(60, 0, 0, 40), On(64, 600, 0, 127)};
     const Out a = Play(small, ev, 1024, 512);
     const Out b = Play(big, ev, 1024, 512);
-    // The stolen note keeps playing to the steal frame, then fades.
+    // The stolen note keeps playing to the steal frame, then fades in a line.
     for (int i = 0; i < 600; ++i) CHECK(a.l[i] == b.l[i]);
-    const float full = b.l[632] - a.l[632];
+    const float full = b.l[700] - a.l[700];  // fade done: the whole old note is missing
     CHECK(full > 0.0f);
-    CHECK(b.l[700] - a.l[700] > full);  // fade done: the whole old note is missing
+    for (int k = 0; k < 64; ++k) CHECK(std::fabs(b.l[600 + k] - a.l[600 + k] - full * float(k) / 64.0f) < 1e-6f);
 }
 
 // A storm of loud notes steals every carried quiet voice once, and the rest
@@ -240,6 +240,58 @@ static void StealRules() {
     // The same key takes its own older note.
     st = run({On(60, 0, 0, 100), On(60, 600, 0, 100)}, font);
     CHECK(st.steals == 1u && st.dropped == 0u);
+}
+
+// Of voices equally quiet the oldest is stolen first, also when a newer one
+// sits in a slot that was stolen before.
+static void OldestOfEqualsGoesFirst() {
+    TestFont font;
+    font.data->regions[0].releaseVolEnv = 1200;  // 2 s
+    Core core;
+    CHECK(core.Init(Config(3u), font.fonts));
+    // The note on channel 0 lets go, the one on channel 3 takes its place;
+    // then the other three let go together and channel 4 needs a voice.
+    Play(core, {On(60, 0, 0), On(62, 10, 1), On(64, 20, 2), Off(60, 600, 0), On(65, 1100, 3),
+                Off(62, 2100, 1), Off(64, 2100, 2), Off(65, 2100, 3), On(67, 2600, 4)}, 3072, 512);
+    CHECK(core.Stats().steals == 2u);
+    CHECK(core.Stats().active == 3u);
+    Play(core, {CC(120, 0, 0, 1)}, 512, 512);
+    CHECK(core.Stats().active == 3u);   // channel 1's was the oldest: gone already
+    Play(core, {CC(120, 0, 0, 2)}, 512, 512);
+    CHECK(core.Stats().active == 2u);
+    Play(core, {CC(120, 0, 0, 3)}, 512, 512);
+    CHECK(core.Stats().active == 1u);
+}
+
+// The hold stage keeps the peak up to its last frame, in every kernel, block
+// size and with a filter in the way.
+static void HoldEndsOnItsFrame() {
+    for (const bool filter : {false, true}) {
+        TestFont font;
+        SFSampleRegion& region = font.data->regions[0];
+        region.holdVolEnv = -5000;     // 55.7 ms: 2672 frames
+        region.decayVolEnv = -7000;    // to silence in no time
+        region.sustainVolEnv = 1000;
+        if (filter) { region.filterType = uint8_t(FilterType::LowPass2Pole); region.initialFilterFc = 7000; }
+        Out ref;
+        for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512})
+            for (uint32_t block : {512u, 4096u, 37u}) {
+                Core core;
+                CHECK(core.Init(Config(8u, b), font.fonts));
+                const Out o = Play(core, {On(60, 5)}, 4096, block);
+                if (ref.l.empty()) {
+                    ref = o;
+                    const float peak = o.l[2600];
+                    uint32_t last = 0u;
+                    for (uint32_t i = 0u; i < 4096u; ++i) if (std::fabs(o.l[i] - peak) <= 1e-6f) last = i;
+                    CHECK(peak > 0.01f);
+                    CHECK(last >= 2674u && last <= 2678u);
+                } else {
+                    const float d = MaxDiff(ref, o);
+                    CHECK(d <= (filter ? 1e-4f : 2e-5f) * ref.l[2600]);   // (the filter's chunks round more)
+                }
+            }
+    }
 }
 
 static void KillHasNoFade() {
@@ -1319,6 +1371,68 @@ static void SharedVoicesMatchSeparate() {
     }
 }
 
+// The same chord on sixteen channels, a channel at a time: 88 sounds, however
+// many voices lie between two that match.
+static void MatchingNotesMeet() {
+    TestFont font(6000, true, 0, 40000u);
+    font.data->regions[0].releaseVolEnv = 1200;
+    Core core;
+    CHECK(core.Init(Config(4096u), font.fonts));
+    std::vector<RenderEvent> ev;
+    for (uint8_t c = 0u; c < 16u; ++c)
+        for (uint8_t k = 20u; k < 108u; ++k) if (c != 9u) ev.push_back(On(k, 7u, c, uint8_t(60u + 4u * c)));
+    Play(core, ev, 1024, 512);
+    CHECK(core.Stats().active == 15u * 88u);
+    CHECK(core.Stats().rendered <= 88u + 2u);   // (a sound can fall into two jobs)
+}
+
+// A full pool under everything at once: notes that steal, stacks, pedals,
+// cuts, a limit that moves.  The count stays under the limit, every voice ends,
+// and the output does not depend on the number of threads.
+static void StormKeepsItsVoices() {
+    TestFont font(6000, true, 0, 40000u);
+    MakeStereo(font, -500, 500, 1u);
+    for (uint32_t i = 0u; i < font.data->regionCount; ++i) font.data->regions[i].releaseVolEnv = -1200;
+    Core one, many;
+    CHECK(one.Init(Config(1500u, RenderBackend::AVX2, 1u), font.fonts));
+    CHECK(many.Init(Config(1500u, RenderBackend::AVX2, 6u), font.fonts));
+    uint32_t r = 3u;
+    const auto roll = [&r](uint32_t n) { r = r * 1664525u + 1013904223u; return (r >> 12) % n; };
+    for (uint32_t b = 0u; b < 500u; ++b) {
+        std::vector<RenderEvent> ev;
+        const uint32_t notes = b < 300u ? roll(400u) : 0u;
+        for (uint32_t i = 0u; i < notes; ++i) {
+            const uint32_t at = i * 512u / notes;
+            const uint8_t c = uint8_t(roll(4u)), key = uint8_t(40u + roll(40u));
+            switch (roll(40u)) {
+            case 0u: ev.push_back(CC(64, uint8_t(roll(2u) * 127u), at, c)); break;
+            case 1u: if (roll(8u) == 0u) ev.push_back(CC(120, 0, at, c)); break;
+            case 2u: if (roll(8u) == 0u) ev.push_back(CC(123, 0, at, c)); break;
+            case 3u: ev.push_back(CC(7, uint8_t(60u + roll(60u)), at, c)); break;
+            default:
+                if (roll(5u) < 3u) for (uint32_t k = 1u + roll(3u); k-- > 0u;) ev.push_back(On(key, at, c, uint8_t(30u + 12u * roll(8u))));
+                else ev.push_back(Off(key, at, c));
+            }
+        }
+        if (b == 300u) for (uint8_t c = 0u; c < 4u; ++c) { ev.push_back(CC(64, 0, 0, c)); ev.push_back(CC(123, 0, 0, c)); }
+        const uint32_t limit = b == 150u ? 700u : b == 200u ? 1500u : 0u;
+        Out o[2];
+        Core* const cores[2] = {&one, &many};
+        for (int k = 0; k < 2; ++k) {
+            if (limit) cores[k]->SetVoiceLimit(limit);
+            o[k].l.resize(512u); o[k].r.resize(512u);
+            cores[k]->Render(ev.data(), uint32_t(ev.size()), o[k].l.data(), o[k].r.data(), 512u);
+        }
+        CHECK(o[0].l == o[1].l && o[0].r == o[1].r);
+        for (float v : o[0].l) CHECK(std::fabs(v) < 1000.0f);
+        CHECK(one.Stats().active <= 1500u);
+        CHECK(one.Stats().active == many.Stats().active && one.Stats().rendered == many.Stats().rendered);
+        CHECK(one.Stats().rendered <= one.Stats().active);
+    }
+    CHECK(one.Stats().steals > 10000u);
+    CHECK(one.Stats().active == 0u && one.Stats().ghosts == 0u);
+}
+
 // One event standing for many copies does exactly what the copies would do one
 // after another, also where only some fit under the voice limit.
 static void CountedNotesMatchOneByOne() {
@@ -1634,6 +1748,8 @@ int main() {
         {"GhostFadesOver64", GhostFadesOver64},
         {"StealStormKeepsEveryGhost", StealStormKeepsEveryGhost},
         {"StealRules", StealRules},
+        {"OldestOfEqualsGoesFirst", OldestOfEqualsGoesFirst},
+        {"HoldEndsOnItsFrame", HoldEndsOnItsFrame},
         {"KillHasNoFade", KillHasNoFade},
         {"BlockSizeInvariance", BlockSizeInvariance},
         {"BackendsAgree", BackendsAgree},
@@ -1666,6 +1782,8 @@ int main() {
         {"StackedNotesMatchSeparate", StackedNotesMatchSeparate},
         {"StacksCountEveryCopy", StacksCountEveryCopy},
         {"SharedVoicesMatchSeparate", SharedVoicesMatchSeparate},
+        {"MatchingNotesMeet", MatchingNotesMeet},
+        {"StormKeepsItsVoices", StormKeepsItsVoices},
         {"CountedNotesMatchOneByOne", CountedNotesMatchOneByOne},
         {"UnequalHalvesStaySingle", UnequalHalvesStaySingle},
         {"PairsCountAsTwoVoices", PairsCountAsTwoVoices},
@@ -1683,7 +1801,7 @@ int main() {
             if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose || t.fn == FilteredTailsStayClose ||
                 t.fn == HeldNotesGoLowRate || t.fn == ShrunkSamplesStayClose || t.fn == StealCutDropsTheVictim ||
                 t.fn == StereoPairsMatchSingles || t.fn == LookAheadMatchesNextBlock ||
-                t.fn == SharedVoicesMatchSeparate) continue;   // the GPU never pairs
+                t.fn == SharedVoicesMatchSeparate || t.fn == MatchingNotesMeet || t.fn == StormKeepsItsVoices) continue;   // the GPU never pairs
             const int before = g_failures;
             t.fn();
             std::printf("%s %s [gpu]\n", g_failures == before ? "ok  " : "FAIL", t.name);
