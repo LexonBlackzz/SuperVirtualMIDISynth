@@ -16,7 +16,7 @@
 namespace svms::core {
 
 struct RunArgs {
-    const float* samples = nullptr;     // the store as floats (x 1/32768), 8 frames padded
+    const int16_t* samples = nullptr;   // the store, 8 frames padded
     const int16_t* hilbert = nullptr;   // non-null only for rotating voices
     VoiceRotationState* rot = nullptr;
     float* outL = nullptr;
@@ -36,6 +36,10 @@ struct RunArgs {
 // frames consumed.  A voice that finished is left in stage kDone (its last
 // audible frame is counted).
 using RunFn = uint32_t (*)(Voice& v, const RunArgs& args, uint32_t frames);
+
+// A stored sample as a float, exact.  The vector kernels read samples in a unit
+// of their own, another power of two (kUnit, Kernel.inl).
+static inline float Pcm(int16_t x) { return float(x) * (1.0f / 32768.0f); }
 
 static inline void Prefetch(const void* p) {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))

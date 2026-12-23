@@ -1425,10 +1425,6 @@ struct SoundFontBundle {
     // layout + 8-element trailing padding. Built at load when the phase-
     // rotation mode can use it; null otherwise.
     int16_t* hilbertData = nullptr;
-    // The store as floats for the v4 core (x 1/32768, 8 zero frames padded),
-    // built off the audio thread when the bundle is published; shared by
-    // every shard.  Null with the v3 core.
-    float* floatData = nullptr;
     SF2Sample* samples = nullptr;
     float* regionInitialPeaks = nullptr;
     PreparedSF2Region* preparedRegions = nullptr;

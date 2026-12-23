@@ -3,6 +3,8 @@
 // vector F of kW lanes (Set1/Load/Store/Add/Mul/MulAdd/Min/Max/First, Lane<K>
 // = lane K in every lane; Load/Store unaligned) and Fetch<N>(), which
 // interpolates N samples at the same kW positions, or a Cursor of their own.
+// Both give samples in units of kUnit, a power of two: whatever unit comes out
+// of unpacking the store, folded into the gains or the filter's input side.
 // Every helper here is local to that namespace on purpose (see Kernel.h).
 
 #ifndef SVMS_KERNEL_CURSOR
@@ -15,7 +17,7 @@ struct Cursor {
     }
     static constexpr int kReaches = 1;   // ways to fetch, picked by the step before the chunk loop
     static int Reach(uint64_t) { return 0; }
-    template <int N, int> void Read(const float* const (&src)[N], F (&out)[N]) const { Fetch<N>(src, pos, stepK, out); }
+    template <int N, int> void Read(const int16_t* const (&src)[N], F (&out)[N]) const { Fetch<N>(src, pos, stepK, out); }
     void Next() { pos += chunk; }
 };
 #endif
@@ -79,9 +81,9 @@ struct ChunkFilter {
         run(1.0, 0.0, 0.0, y, e1, e2);
         for (int n = 0; n < kW; ++n) {
             h[n] = 0.0f;
-            h[kW + n] = float(y[n]);
-            s[n][0] = float(e1[kW - 1 - n]);    // input frame n has kW-1-n frames to go
-            s[n][1] = float(e2[kW - 1 - n]);
+            h[kW + n] = float(y[n]) * kUnit;
+            s[n][0] = float(e1[kW - 1 - n]) * kUnit;    // input frame n has kW-1-n frames to go
+            s[n][1] = float(e2[kW - 1 - n]) * kUnit;
         }
         run(0.0, 1.0, 0.0, y, e1, e2);
         for (int n = 0; n < kW; ++n) n1[n] = float(y[n]);
@@ -128,27 +130,27 @@ inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, float& x2
     if (v.loop && next >= v.loopEnd) next = v.loopStart;
     if (next >= v.end) next = v.end - 1u;
     const float w = Weight(v.pos);
-    const float s0 = a.samples[v.start + idx];
-    const float s1 = a.samples[v.start + next];
+    const float s0 = Pcm(a.samples[v.start + idx]);
+    const float s1 = Pcm(a.samples[v.start + next]);
     float s = s0 + (s1 - s0) * w;
     if (v.flags & kFilter) s = FilterFrame(v, s, v.z1, v.z2);
     float t2 = 0.0f;
     if (a.twin) {
-        const float* const other = a.samples + a.twin->start;
+        const int16_t* const other = a.samples + a.twin->start;
         if (a.twinPhase) {
             const uint64_t p = v.pos + a.twinPhase;
-            const float* const at = other + Index(p);
-            t2 = at[0] + (at[1] - at[0]) * Weight(p);
+            const int16_t* const at = other + Index(p);
+            t2 = Pcm(at[0]) + (Pcm(at[1]) - Pcm(at[0])) * Weight(p);
         } else {
-            t2 = other[idx] + (other[next] - other[idx]) * w;
+            t2 = Pcm(other[idx]) + (Pcm(other[next]) - Pcm(other[idx])) * w;
         }
         if (v.flags & kFilter) t2 = FilterFrame(v, t2, a.twin->z1, a.twin->z2);
     }
     if (a.rot) {
         VoiceRotationState& r = *a.rot;
         if (r.form == 2u && a.hilbert) {
-            const float h0 = float(a.hilbert[v.start + idx]) * (1.0f / 32768.0f);
-            const float h1 = float(a.hilbert[v.start + next]) * (1.0f / 32768.0f);
+            const float h0 = Pcm(a.hilbert[v.start + idx]);
+            const float h1 = Pcm(a.hilbert[v.start + next]);
             const float c = r.c, sn = r.s;
             r.c = c * r.dc - sn * r.ds;
             r.s = sn * r.dc + c * r.ds;
@@ -208,15 +210,17 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
     // The voice state lives in locals for the run: the output stores might
     // alias the record as far as the compiler knows, so working on `v`
     // directly reloads and re-stores it every chunk.
-    const float* src[N];
+    const int16_t* src[N];
     F mixL[N], mixR[N], fz1[N], fz2[N];
     float z1[N], z2[N];
     src[0] = a.samples + v.start;
-    mixL[0] = Set1(a.mixL); mixR[0] = Set1(a.mixR);
+    // A filter takes the samples' unit off, else the gains do.
+    const float unit = Plain || !(v.flags & kFilter) ? kUnit : 1.0f;
+    mixL[0] = Set1(a.mixL * unit); mixR[0] = Set1(a.mixR * unit);
     z1[0] = v.z1; z2[0] = v.z2;
     if constexpr (N == 2) {
         src[1] = a.samples + a.twin->start;
-        mixL[1] = Set1(a.twinL); mixR[1] = Set1(a.twinR);
+        mixL[1] = Set1(a.twinL * unit); mixR[1] = Set1(a.twinR * unit);
         z1[1] = a.twin->z1; z2[1] = a.twin->z2;
     }
     const uint32_t phase = a.twinPhase;
@@ -225,7 +229,7 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
     // Split: half i mixes into side[i] with its one non-zero gain.
     const bool flip = Split && a.mixL == 0.0f;
     float* const side[2] = {flip ? outR : outL, flip ? outL : outR};
-    const F sideMix[2] = {Set1(flip ? a.mixR : a.mixL), Set1(flip ? a.twinL : a.twinR)};
+    const F sideMix[2] = {Set1((flip ? a.mixR : a.mixL) * unit), Set1((flip ? a.twinL : a.twinR) * unit)};
     const bool mute = Plain ? false : a.mute;
     const bool filter = Plain ? false : (v.flags & kFilter) != 0u;
     const uint8_t stage = St >= 0 ? uint8_t(St) : v.stage;   // no stage change inside a run
@@ -275,7 +279,7 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
                     continue;
                 }
                 alignas(64) float t[kW];
-                Store(t, x[i]);
+                Store(t, Mul(x[i], Set1(kUnit)));
                 for (int j = 0; j < kW; ++j) {
                     const float y = t[j] * fa0 + z1[i];
                     z1[i] = t[j] * (2.0f * fa0) + z2[i] - fb1 * y;
@@ -350,7 +354,7 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
 // leaves the voice after `keep` of them.  Unfiltered, unmuted voices only.
 template <int N, int Reach>
 inline bool Part(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, uint32_t n, uint32_t keep, uint32_t take) {
-    const float* src[N];
+    const int16_t* src[N];
     src[0] = a.samples + v.start;
     if constexpr (N == 2) src[1] = a.samples + a.twin->start;
     F x[N];
@@ -371,10 +375,10 @@ inline bool Part(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, ui
     case kRelease: g = Mul(g, Load(k.releaseK)); break;
     default: break;
     }
-    F l = Mul(Mul(x[0], g), Set1(a.mixL)), r = Mul(Mul(x[0], g), Set1(a.mixR));
+    F l = Mul(Mul(x[0], g), Set1(a.mixL * kUnit)), r = Mul(Mul(x[0], g), Set1(a.mixR * kUnit));
     if constexpr (N == 2) {
-        l = MulAdd(Mul(x[1], g), Set1(a.twinL), l);
-        r = MulAdd(Mul(x[1], g), Set1(a.twinR), r);
+        l = MulAdd(Mul(x[1], g), Set1(a.twinL * kUnit), l);
+        r = MulAdd(Mul(x[1], g), Set1(a.twinR * kUnit), r);
     }
     alignas(64) float lt[kW], rt[kW], gt[kW];
     Store(lt, l);

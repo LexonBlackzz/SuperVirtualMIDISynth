@@ -22,7 +22,6 @@ static void DestroySoundFontBundle(SoundFontBundle* bundle) noexcept {
             DestroySoundFontBundle(bundle->banks[i]);
         free(bundle->sampleData);
         free(bundle->hilbertData);
-        free(bundle->floatData);
         delete bundle;
         return;
     }
@@ -30,7 +29,6 @@ static void DestroySoundFontBundle(SoundFontBundle* bundle) noexcept {
     free(bundle->preparedRegions);
     free(bundle->sampleData);
     free(bundle->hilbertData);
-    free(bundle->floatData);
     free(bundle->samples);
     if (bundle->data) {
         sf2_free(bundle->data);
@@ -686,19 +684,6 @@ std::wstring Driver::CopyActiveSoundFontPath() const {
 }
 
 void Driver::PublishSoundFontBundle(SoundFontBundle* bundle) noexcept {
-#if !defined(SVMS_XP_COMPAT)
-    // The v4 core reads floats; convert here, off the audio thread, once for
-    // every shard.  Out of memory: each core converts its own copy instead.
-    if (bundle && engineConfig_.v4Core && !bundle->floatData && bundle->sampleData) {
-        const size_t frames = bundle->sampleDataFrames;
-        if (float* f = static_cast<float*>(malloc((frames + 8u) * sizeof(float)))) {
-            for (size_t i = 0u; i < frames; ++i)
-                f[i] = float(bundle->sampleData[i]) * (1.0f / 32768.0f);
-            for (size_t i = frames; i < frames + 8u; ++i) f[i] = 0.0f;
-            bundle->floatData = f;
-        }
-    }
-#endif
     SoundFontBundle* superseded = pendingSoundFontBundle_.exchange(
         bundle, std::memory_order_acq_rel);
     // Publication runs off the callback. A pending bundle that lost the race
@@ -803,7 +788,6 @@ void Driver::PushFontsToV4() noexcept {
             fonts.sampleBase[i] = bank ? bank->sampleBase : 0u;
         }
         fonts.samples = stack->sampleData;
-        fonts.floatSamples = stack->floatData;
         fonts.hilbert = hilbertDataStore;
         fonts.frames = stack->sampleDataFrames;
         fonts.routes = stack->routes;

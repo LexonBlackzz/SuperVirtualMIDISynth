@@ -293,6 +293,38 @@ static void BackendsAgree() {
     }
 }
 
+// Neighbouring samples a full scale apart need 17 bits for their difference.
+// Slow, two-per-frame and steeper notes each read the store their own way, and
+// the one-shots run into its last frame.
+static void LoudestSamplesRead() {
+    for (const uint8_t loop : {uint8_t(1), uint8_t(0)})
+        for (const uint8_t key : {36, 60, 71, 72, 79, 96, 108}) {
+            TestFont font;
+            uint32_t seed = 1u;
+            for (uint32_t i = 0u; i < font.fonts.frames; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                font.store[i] = (seed >> 28) < 8u ? int16_t(-32768) : (seed >> 28) < 15u ? int16_t(32767) : int16_t(seed >> 8);
+            }
+            font.data->regions[0].loopMode = loop;
+            Out ref;
+            float peak = 0.0f;
+            for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
+                Core core;
+                CHECK(core.Init(Config(64u, b), font.fonts));
+                const Out o = Play(core, {On(key, 5)}, 4096, 512);
+                if (b == RenderBackend::Scalar) {
+                    ref = o;
+                    for (float v : ref.l) peak = std::max(peak, std::fabs(v));
+                    CHECK(peak > 0.05f);
+                } else {
+                    const float d = MaxDiff(ref, o);
+                    if (d > 1e-5f * peak) std::fprintf(stderr, "  key %d loop %d backend %d: %g of %g at %zu\n", key, loop, int(b), d, peak, g_diffAt);
+                    CHECK(d <= 1e-5f * peak);
+                }
+            }
+        }
+}
+
 // Closed low-passes, at the 480 Hz tone: the SIMD kernels run the first two a
 // chunk at a time, the sharp ones (60 dB resonance, a 26 Hz cutoff) frame by
 // frame.  All must stay with the scalar recurrence.
@@ -1605,6 +1637,7 @@ int main() {
         {"KillHasNoFade", KillHasNoFade},
         {"BlockSizeInvariance", BlockSizeInvariance},
         {"BackendsAgree", BackendsAgree},
+        {"LoudestSamplesRead", LoudestSamplesRead},
         {"FilteredBackendsAgree", FilteredBackendsAgree},
         {"ThreadsAgree", ThreadsAgree},
         {"VibratoModulates", VibratoModulates},

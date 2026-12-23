@@ -7,6 +7,7 @@ namespace svms::core {
 namespace avx512 {
 
 constexpr int kW = 16;
+constexpr float kUnit = 1.0f / 32768.0f;
 using F = __m512;
 inline F Set1(float x) { return _mm512_set1_ps(x); }
 inline F Load(const float* p) { return _mm512_loadu_ps(p); }
@@ -19,11 +20,12 @@ inline F Max(F a, F b) { return _mm512_max_ps(a, b); }
 inline float First(F a) { return _mm512_cvtss_f32(a); }
 template <int K> inline F Lane(F a) { return _mm512_permutexvar_ps(_mm512_set1_epi32(K), a); }
 
-// Sixteen 32.32 positions -> sixteen indices and weights, as on AVX2.  When
-// the chunk reads at most 32 neighbouring samples, two masked loads (which
-// read only the samples the chunk needs, so no padding is assumed) and
-// two-register permutes fetch them; otherwise two gathers.
-template <int N> inline void Fetch(const float* const (&src)[N], uint64_t pos, const uint64_t* stepK, F (&out)[N]) {
+// Sixteen 32.32 positions -> sixteen indices and weights, as on AVX2, and per
+// lane one 32-bit word with its sample and right neighbour.  When the chunk
+// reads at most 32 neighbouring samples, one masked load holds them all (it
+// reads one sample past the last at most: padding) and each word is put
+// together from the two 32-bit halves it may straddle; otherwise a gather.
+template <int N> inline void Fetch(const int16_t* const (&src)[N], uint64_t pos, const uint64_t* stepK, F (&out)[N]) {
     const __m512i base = _mm512_set1_epi64(int64_t(pos));
     const __m512i p0 = _mm512_add_epi64(base, _mm512_loadu_si512(stepK));
     const __m512i p1 = _mm512_add_epi64(base, _mm512_loadu_si512(stepK + 8));
@@ -34,22 +36,23 @@ template <int N> inline void Fetch(const float* const (&src)[N], uint64_t pos, c
     const __m512 w = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(frac, 8)), _mm512_set1_ps(1.0f / 16777216.0f));
     const uint32_t i0 = uint32_t(pos >> 32);
     const uint32_t need = uint32_t((pos + stepK[15]) >> 32) - i0 + 2u;   // samples i0 .. idx15 + 1
-    if (need <= 32u) {
-        const __mmask16 m0 = need >= 16u ? __mmask16(0xffffu) : __mmask16((1u << need) - 1u);
-        const __mmask16 m1 = need > 16u ? __mmask16((1u << (need - 16u)) - 1u) : __mmask16(0u);
-        const __m512i rel = _mm512_sub_epi32(idx, _mm512_set1_epi32(int(i0)));
-        const __m512i rel1 = _mm512_add_epi32(rel, one);
-        for (int i = 0; i < N; ++i) {
-            const float* const s = src[i];
-            const __m512 t0 = _mm512_maskz_loadu_ps(m0, s + i0), t1 = _mm512_maskz_loadu_ps(m1, s + i0 + 16u);
-            const __m512 s0 = _mm512_permutex2var_ps(t0, rel, t1), s1 = _mm512_permutex2var_ps(t0, rel1, t1);
-            out[i] = _mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0);
+    const bool dense = need <= 32u;
+    const __mmask16 m = __mmask16((1u << ((need + 1u) / 2u & 31u)) - 1u);
+    const __m512i rel = _mm512_sub_epi32(idx, _mm512_set1_epi32(int(i0)));
+    const __m512i lo = _mm512_srli_epi32(rel, 1), hi = _mm512_add_epi32(lo, one);
+    const __m512i down = _mm512_slli_epi32(_mm512_and_si512(rel, one), 4), up = _mm512_sub_epi32(_mm512_set1_epi32(32), down);
+    for (int i = 0; i < N; ++i) {
+        __m512i p;
+        if (dense) {
+            const __m512i t = _mm512_maskz_loadu_epi32(m, src[i] + i0);
+            p = _mm512_or_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(lo, t), down),
+                                _mm512_sllv_epi32(_mm512_permutexvar_epi32(hi, t), up));   // (a shift by 32 gives 0)
+        } else {
+            p = _mm512_i32gather_epi32(idx, reinterpret_cast<const int*>(src[i]), 2);
         }
-    } else {
-        for (int i = 0; i < N; ++i) {
-            const __m512 s0 = _mm512_i32gather_ps(idx, src[i], 4), s1 = _mm512_i32gather_ps(idx, src[i] + 1, 4);
-            out[i] = _mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0);
-        }
+        const __m512 s0 = _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(p, 16), 16));
+        const __m512 s1 = _mm512_cvtepi32_ps(_mm512_srai_epi32(p, 16));
+        out[i] = _mm512_fmadd_ps(_mm512_sub_ps(s1, s0), w, s0);
     }
 }
 

@@ -18,15 +18,12 @@ namespace svms::core {
 // One SoundFont stack in priority order.  Sample indices are absolute in
 // `samples` (each font's regions start at sampleBase[i]); the store and the
 // optional Hilbert companion carry 8 zero frames of padding past `frames`.
+// Both belong to the host and stay until the block after the next SetFonts.
 struct CoreFonts {
     const SF2Data* data[kMaxSoundFontStackEntries]{};
     uint32_t sampleBase[kMaxSoundFontStackEntries]{};
     uint32_t count = 0u;
     const int16_t* samples = nullptr;
-    // Optional: the same store already as floats (x 1/32768, 8 zero frames
-    // padded), owned by the host and shared by several cores.  Null = the
-    // core converts its own copy.
-    const float* floatSamples = nullptr;
     const int16_t* hilbert = nullptr;
     uint32_t frames = 0u;
     const SoundFontRoute* routes = nullptr;
