@@ -5,6 +5,7 @@
 
 #include "include/svmsapi.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -191,6 +192,67 @@ void FakeOutputPlays() {
     CHECK(WaitFor(&VoicesQuiet, 3000));
 }
 
+// Held notes on several channels and pans reach both output channels, finite.
+// Run on the v4 core's GPU stage, where the driver's own buffers and block
+// sizes meet the stage.
+bool ManyVoices() { return Telemetry().active_voices > 20000u; }
+
+// `storm`: every key on every channel, struck again and again, so tens of
+// thousands of voices ring (the pool grows, read-back runs in several jobs).
+void HeldNotesReachBothChannels(bool storm) {
+    CHECK(CallbacksAdvance());
+    for (uint32_t c = 0; c < 4; ++c) {
+        g_api.send_short(g_session, 0xB0u | c | (10u << 8) | ((c * 40u) << 16));   // pan
+        for (uint32_t key = 48; key < 72; key += 3)
+            g_api.send_short(g_session, 0x90u | c | (key << 8) | (100u << 16));
+    }
+    CHECK(WaitFor(&VoicesSounding, 2000));
+    if (storm) {
+        for (uint32_t c = 0; c < 16; ++c) g_api.send_short(g_session, 0xB0u | c | (64u << 8) | (127u << 16));
+        for (int round = 0; round < 16; ++round) {
+            for (uint32_t c = 0; c < 16; ++c)
+                for (uint32_t key = 0; key < 128; ++key) {
+                    g_api.send_short(g_session, 0x90u | c | (key << 8) | (90u << 16));
+                    g_api.send_short(g_session, 0x80u | c | (key << 8));
+                }
+            Sleep(10);
+        }
+        CHECK(WaitFor(&ManyVoices, 3000));
+        std::printf("storm: %u voices\n", Telemetry().active_voices);
+    }
+    Sleep(300);
+    // The limiter's input and output peaks: a NaN or silent side shows as a
+    // missing or non-finite peak.
+    float inL = 0.0f, inR = 0.0f, outL = 0.0f, outR = 0.0f;
+    bool finite = true;
+    uint32_t gpuMode = 0u, gpuRows = 0u;
+    for (int i = 0; i < 8; ++i) {
+        SVMS_TelemetryV3 t{};
+        t.struct_size = sizeof(t);
+        t.struct_version = SVMS_STRUCT_VERSION_1;
+        CHECK(g_api.get_telemetry_v3(g_session, &t) == SVMS_RESULT_OK);
+        finite = finite && std::isfinite(t.limiter_input_peak_l) && std::isfinite(t.limiter_input_peak_r) &&
+                 std::isfinite(t.limiter_output_peak_l) && std::isfinite(t.limiter_output_peak_r);
+        inL = (std::max)(inL, t.limiter_input_peak_l);
+        inR = (std::max)(inR, t.limiter_input_peak_r);
+        outL = (std::max)(outL, t.limiter_output_peak_l);
+        outR = (std::max)(outR, t.limiter_output_peak_r);
+        gpuMode = t.gpu_mode;
+        gpuRows = (std::max)(gpuRows, t.gpu_rows);
+        Sleep(25);
+    }
+    std::printf("held notes: gpu mode %u, %u voices on it; in L %g R %g, out L %g R %g%s\n",
+                gpuMode, gpuRows, inL, inR, outL, outR, finite ? "" : ", NOT FINITE");
+    CHECK(finite);
+    CHECK(outL > 1e-3f);
+    CHECK(outR > 1e-3f);
+    for (uint32_t c = 0; c < 16; ++c) {
+        g_api.send_short(g_session, 0xB0u | c | (64u << 8));
+        g_api.send_short(g_session, 0xB0u | c | (120u << 8));
+    }
+    CHECK(WaitFor(&VoicesQuiet, 3000));
+}
+
 // The most any event so far arrived behind the render cursor, in frames (it
 // is then clamped onto the block start).
 uint64_t MaxLatenessFrames() {
@@ -324,9 +386,21 @@ int main(int argc, char** argv) {
     // SVMS_CORE=v4 reruns everything on the v4 core, with a pool above the
     // v3 core's single-pool ceiling (524288).
     char core[8] = {};
-    const bool v4 = GetEnvironmentVariableA("SVMS_CORE", core, sizeof(core)) != 0 &&
-                    std::string(core) == "v4";
-    if (v4) {
+    const bool haveCore = GetEnvironmentVariableA("SVMS_CORE", core, sizeof(core)) != 0;
+    // SVMS_CORE=v4gpu: only the held-note checks, on the v4 core's GPU stage.
+    const bool gpu = haveCore && std::string(core) == "v4gpu";
+    const bool v4 = haveCore && (std::string(core) == "v4" || gpu);
+    if (gpu) {
+        FILE* f = std::fopen(config.c_str(), "wb");
+        if (!f) {
+            std::puts("FAIL: could not write the test config");
+            return 1;
+        }
+        std::fputs("{\"schema_version\": 1, \"synth\": {\"core\": \"v4\", \"max_voices\": 400000, "
+                   "\"render_threads\": 20, \"shards\": 1, \"gpu_api\": 1}, \"audio\": {\"large_blocks\": true}, "
+                   "\"quality\": {\"correctness_mode\": false}, \"voices\": {\"half_rate_tails\": true}}\n", f);
+        std::fclose(f);
+    } else if (v4) {
         FILE* f = std::fopen(config.c_str(), "wb");
         if (!f) {
             std::puts("FAIL: could not write the test config");
@@ -368,6 +442,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (gpu) {
+        HeldNotesReachBothChannels(false);
+        HeldNotesReachBothChannels(true);
+        g_api.destroy_session(g_session);
+        FreeLibrary(dll);
+        if (g_failures) {
+            std::fprintf(stderr, "%d check(s) failed\n", g_failures);
+            return 1;
+        }
+        std::puts("v4 GPU driver test passed");
+        return 0;
+    }
     if (v4) {
         SVMS_LiveParams live{};
         live.struct_size = sizeof(live);

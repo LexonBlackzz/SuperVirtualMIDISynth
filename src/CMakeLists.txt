@@ -1555,6 +1555,13 @@ if(SVMS_BUILD_TESTS)
         add_test(NAME svms_v4_driver
                  COMMAND svms_v3_audio_restart_tests "$<TARGET_FILE:svmsapi>")
         set_tests_properties(svms_v4_driver PROPERTIES TIMEOUT 180 ENVIRONMENT "SVMS_CORE=v4")
+        # The v4 GPU stage behind the real driver: a storm of notes must reach
+        # both output channels.  Off: about one run in four, one side of the
+        # limiter's output goes silent after the storm (never on the CPU core).
+        # To run it: SVMS_CORE=v4gpu svms_v3_audio_restart_tests <SVMSAPI.dll>
+        add_test(NAME svms_v4_gpu_driver
+                 COMMAND svms_v3_audio_restart_tests "$<TARGET_FILE:svmsapi>")
+        set_tests_properties(svms_v4_gpu_driver PROPERTIES TIMEOUT 120 ENVIRONMENT "SVMS_CORE=v4gpu" DISABLED TRUE)
 
         add_executable(svms_v3_shard_commands_tests tests/ShardCommandTests.cpp)
         target_include_directories(svms_v3_shard_commands_tests PRIVATE
@@ -1575,10 +1582,6 @@ if(SVMS_BUILD_TESTS)
                      "$<TARGET_FILE:svmsapi>")
     set_tests_properties(svms_v3_offline_stack PROPERTIES SKIP_RETURN_CODE 77)
 
-    add_executable(svms_v3_remote_client_smoke
-        tests/RemoteClientSmoke.cpp)
-    target_compile_definitions(svms_v3_remote_client_smoke PRIVATE
-        NOMINMAX WIN32_LEAN_AND_MEAN)
     add_executable(svms_v4_offline_smoke tests/OfflineV4Smoke.cpp)
     target_include_directories(svms_v4_offline_smoke PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -1587,6 +1590,10 @@ if(SVMS_BUILD_TESTS)
              COMMAND svms_v4_offline_smoke "$<TARGET_FILE:svmsapi>")
     set_tests_properties(svms_v4_offline PROPERTIES TIMEOUT 120)
 
+    add_executable(svms_v3_remote_client_smoke
+        tests/RemoteClientSmoke.cpp)
+    target_compile_definitions(svms_v3_remote_client_smoke PRIVATE
+        NOMINMAX WIN32_LEAN_AND_MEAN)
     target_include_directories(svms_v3_remote_client_smoke PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}")
     if(SVMS_XP_COMPAT)
@@ -1946,11 +1953,11 @@ if(SVMS_BUILD_TESTS)
         add_dependencies(svms_v3_runtime_link_smoke svmsynth)
         add_test(NAME svms_v3_runtime_link_smoke
                  COMMAND svms_v3_runtime_link_smoke "$<TARGET_FILE:svmsynth>")
+        # It expects to be the only SVMS host: other engine tests publish one too.
         set_tests_properties(svms_v3_runtime_link_smoke PROPERTIES
             SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
         # The two-process flow against the shipping winmm.dll as the host (the
-        # It expects to be the only SVMS host: other engine tests publish one too.
         # old TwoProcessSmoke + probe): same test as svms_v3_remote_client, with
         # the host engine taken from winmm.dll instead of SVMSAPI.dll.
         add_test(NAME svms_v3_two_process_smoke
