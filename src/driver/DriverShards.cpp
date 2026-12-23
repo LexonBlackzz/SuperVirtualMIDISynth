@@ -38,10 +38,13 @@ bool Driver::SubmitShortMsgAtQpcCancellable(
 
 bool Driver::CreateShards() {
     // Multiplicative hash: a plain modulo of (channel,key) sent the whole
-    // synthetic stream to one shard in the bench.
+    // synthetic stream to one shard in the bench.  The v4 core goes by the
+    // note alone: the same note on several channels then meets in one core,
+    // which renders it once for all of them (Core::Share).
+    const uint32_t keys = v4Core_ ? 128u : 16u * 128u;
     for (uint32_t key = 0u; key < 16u * 128u; ++key)
         shardOfKey_[key] = static_cast<uint8_t>(
-            ((key * 2654435761u) >> 16u) % shardCount_);
+            ((key % keys * 2654435761u) >> 16u) % shardCount_);
     for (uint32_t index = 1u; index < shardCount_; ++index) {
         Driver* core = new (std::nothrow) Driver();
         if (!core) return false;

@@ -51,7 +51,9 @@ namespace {
 
 constexpr uint32_t kClasses = 128u;     // exclusive classes tracked per channel
 constexpr uint32_t kBuckets = 128u;     // steal-score buckets (quarter octaves)
-constexpr uint32_t kJobVoices = 256u;   // voices per worker job
+// Voices per worker job: a large pool takes larger jobs, which find more
+// voices to render together (Share).
+constexpr uint32_t kJobVoices = 256u, kMaxJobVoices = 2048u, kFewestJobs = 128u;
 constexpr uint32_t kUnrollFrames = 2048u; // short loops are copied out to at least this
 constexpr uint32_t kMergeMs = 20u;      // performance mode: one note per key per this many ms
 
@@ -1418,20 +1420,164 @@ struct Core::Impl {
         phase -= std::floor(phase);
     }
 
-    // Renders one voice or ghost over the stretch.  Returns false when it
-    // finished.
+    // A voice's gains into the mix, and its twin's.
+    struct Mix {
+        float l = 0.0f, r = 0.0f, twinL = 0.0f, twinR = 0.0f;
+        void To(RunArgs& a) const { a.mixL = l; a.mixR = r; a.twinL = twinL; a.twinR = twinR; }
+    };
+    // The copies of a note sound as one, that many times as loud.
+    static Mix MixOf(const Voice& v, const Twin& t, const ChanState& st, uint32_t copies) {
+        const float many = float(copies);
+        return {v.gainL * st.mixL * many, v.gainR * st.mixR * many, t.gainL * st.mixL * many, t.gainR * st.mixR * many};
+    }
+
+    // Voices that read the same place of the same sample at the same speed,
+    // through the same filter and envelope, differ only in how loud they are
+    // and where their channel puts them: the same notes on several channels or
+    // at several velocities.  The first of them in a job (its lead) renders
+    // with the gains of all added up, and the others take over its state.  A
+    // voice with an event of its own or on its channel this block renders for
+    // itself, so voices part and meet again block by block.
+    struct Sharing {
+        std::vector<uint16_t> table;   // hash of the read place -> job item + 1
+        std::vector<uint16_t> lead;    // per job item: the item that renders it
+        std::vector<float> ratio;      // per follower: its loudness against the lead's
+        std::vector<Mix> mix;          // per lead: everyone's gains
+        std::vector<uint8_t> leads;    // per job item: others follow it
+    };
+    static inline thread_local Sharing sharing;
+    bool Shares() const { return cfg.shareVoices && rot.empty(); }   // (rotation gives every voice a phase of its own)
+    uint32_t jobVoices = kJobVoices;
+    std::atomic<uint32_t> following{0u};   // voices this block that did not render themselves
+
+    // Whether `x` of a voice peaking at `xt` is the same share of its peak as
+    // `y` is of `yt` (100 dB: well above what rounding leaves between them).
+    static bool SameShare(float x, float xt, float y, float yt) {
+        const float a = x * yt, b = y * xt;
+        return std::fabs(a - b) <= 1e-5f * std::fabs(b);
+    }
+    // Filters fed the same samples are in the same state but for rounding.
+    static bool SameState(float x, float y) { return std::fabs(x - y) <= 2e-6f; }
+    bool Alike(uint32_t s, uint32_t t) const {
+        const Voice& a = hot[s];
+        const Voice& b = hot[t];
+        constexpr uint8_t kSame = kFilter | kUnrolled | kSharpFilter | kPastOnset;
+        if (a.pos != b.pos || a.start != b.start || a.step != b.step || a.stage != b.stage || a.loop != b.loop ||
+            a.end != b.end || a.loopStart != b.loopStart || a.loopEnd != b.loopEnd || ((a.flags ^ b.flags) & kSame) ||
+            a.bright != b.bright || twin[s].start != twin[t].start)
+            return false;
+        // From the sustain on a gain holds or shrinks by the same factor every
+        // frame, so two of them keep their ratio whatever came before.
+        if (a.stage == kRelease) {
+            if (a.releaseDecay != b.releaseDecay) return false;
+        } else if (a.stage != kSustain &&
+                   (a.left != b.left || a.attack != b.attack || a.hold != b.hold || a.decay != b.decay ||
+                    !SameShare(a.gain, a.target, b.gain, b.target) || a.decaySlope != b.decaySlope || !SameShare(a.attackStep, a.target, b.attackStep, b.target) ||
+                    !SameShare(a.sustain, a.target, b.sustain, b.target))) {
+            return false;
+        }
+        if ((a.flags & kFilter) &&
+            (a.fa0 != b.fa0 || a.fb1 != b.fb1 || a.fb2 != b.fb2 || a.lowFilter != b.lowFilter || !SameState(a.z1, b.z1) ||
+             !SameState(a.z2, b.z2) || !SameState(twin[s].z1, twin[t].z1) || !SameState(twin[s].z2, twin[t].z2)))
+            return false;
+        // An LFO runs on for all alike, but moves the pitch by each channel's
+        // own mod wheel and bend.
+        const VoiceCold& ca = cold[s];
+        const VoiceCold& cb = cold[t];
+        const bool vib = ca.vibStep != 0.0f && ca.vibCents > 0.0f;
+        if (!vib) return !(cb.vibStep != 0.0f && cb.vibCents > 0.0f);
+        return ca.vibCents == cb.vibCents && ca.vibStep == cb.vibStep && ca.vibPhase == cb.vibPhase &&
+               ca.vibDelay == cb.vibDelay && !(chanStart[a.channel].depth > 0.0f) && !(chanStart[b.channel].depth > 0.0f);
+    }
+    // Finds the leads among a job's items.
+    void Share(const uint32_t* list, uint32_t n, bool buses) {
+        Sharing& sh = sharing;
+        uint32_t size = 2u;
+        while (size < 2u * n) size *= 2u;
+        sh.table.assign(size, 0u);
+        sh.lead.resize(n);
+        sh.ratio.resize(n);
+        sh.mix.resize(n);
+        sh.leads.assign(n, 0u);
+        bool quiet[kChannelCount];
+        for (uint32_t c = 0u; c < kChannelCount; ++c) quiet[c] = ops[c].empty();
+        for (uint32_t i = 0u; i < n; ++i) {
+            sh.lead[i] = uint16_t(i);
+            // The records sit all over the pool: ask for them ahead of time.
+            if (i + 16u < n && !(list[i + 16u] & 0x80000000u)) {
+                const uint32_t next = list[i + 16u];
+                Prefetch(&hot[next]);
+                Prefetch(&hot[next].end);
+                Prefetch(&twin[next]);
+                Prefetch(&cold[next]);
+                Prefetch(&stamp[next]);
+                Prefetch(&copies[next]);
+            }
+            const uint32_t s = list[i];
+            if ((s & 0x80000000u) || stamp[s] == block) continue;
+            const Voice& v = hot[s];
+            // (A release that ends this block ends at a frame of its own.)
+            if (!quiet[v.channel] || !(v.target > 0.0f) || (v.stage >= kSustain && !(v.gain > 0.0f)) ||
+                (v.stage == kRelease && (v.relLeft == UINT32_MAX || v.relLeft <= stretchFrames)))
+                continue;
+            uint32_t step;
+            std::memcpy(&step, &v.step, sizeof(step));
+            uint64_t h = (v.pos ^ uint64_t(v.start) << 32 ^ step) * 0x9e3779b97f4a7c15ull;
+            h ^= h >> 32;
+            // (Bounded: thousands of voices can read one place and still differ.)
+            for (uint32_t tries = 0u; tries < 16u; ++tries, ++h) {
+                uint16_t& at = sh.table[size_t(h) & (size - 1u)];
+                if (at == 0u) { at = uint16_t(i + 1u); break; }
+                const uint32_t k = at - 1u, t = list[k];
+                if ((buses && hot[t].channel != v.channel) || !Alike(s, t)) continue;
+                if (!sh.leads[k]) { sh.leads[k] = 1u; sh.mix[k] = MixOf(hot[t], twin[t], chanStart[hot[t].channel], copies[t]); }
+                const Mix m = MixOf(v, twin[s], chanStart[v.channel], copies[s]);
+                const float r = v.stage >= kSustain ? v.gain / hot[t].gain : v.target / hot[t].target;
+                sh.ratio[i] = r;
+                sh.mix[k].l += r * m.l;
+                sh.mix[k].r += r * m.r;
+                sh.mix[k].twinL += r * m.twinL;
+                sh.mix[k].twinR += r * m.twinR;
+                sh.lead[i] = uint16_t(k);
+                break;
+            }
+        }
+    }
+    // Moves `s` on by the block its lead `t` has rendered.  False = finished.
+    bool Follow(uint32_t s, uint32_t t, float ratio) {
+        Voice& v = hot[s];
+        const Voice& o = hot[t];
+        if (v.stage != kSustain) v.gain = o.gain * ratio;
+        v.stage = o.stage;
+        if (v.stage == kDone) return false;
+        v.pos = o.pos;
+        v.left = o.left;
+        if (v.stage == kRelease) v.relLeft -= stretchFrames;
+        if (v.flags & kFilter) {
+            v.fa0 = o.fa0; v.fb1 = o.fb1; v.fb2 = o.fb2; v.z1 = o.z1; v.z2 = o.z2;
+            v.lowFilter = o.lowFilter;
+            twin[s].z1 = twin[t].z1; twin[s].z2 = twin[t].z2;
+        }
+        if (cold[s].vibStep != 0.0f) { cold[s].vibPhase = cold[t].vibPhase; cold[s].vibDelay = cold[t].vibDelay; }
+        const ChanState& st = chanStart[v.channel];
+        v.level = Loud(v.gain, v.gainL, v.gainR, twin[s], st.mixL, st.mixR);
+        return true;
+    }
+
+    // Renders one voice or ghost over the stretch, with the gains `shared`
+    // when it renders for others too.  Returns false when it finished.
     bool RenderItem(Voice& v, Twin& pair, uint32_t copies, uint32_t start, uint32_t startOrd, uint32_t release, bool fast,
                     uint32_t end, uint32_t fadeLeft, bool kill, float& vibPhase, uint32_t& vibDelay,
-                    float vibCents, float vibStep, VoiceRotationState* r, bool muted,
+                    float vibCents, float vibStep, VoiceRotationState* r, bool muted, const Mix* shared,
                     float* outL, float* outR, float* const* busL, float* const* busR) {
         Twin* const tw = pair ? &pair : nullptr;
         const uint32_t halves = tw ? 2u : 1u;
-        const float many = float(copies);   // the copies of a note sound as one, that many times as loud
         const uint8_t c = v.channel;
         const std::vector<Op>& list = ops[c];
         ChanState st = chanStart[c];
         size_t op = 0u;
         while (op < list.size() && list[op].ordinal < startOrd) st = list[op++].state;
+        const auto mix = [&](RunArgs& a) { (shared ? *shared : MixOf(v, pair, st, copies)).To(a); };
         // Low-rate tails (performance mode): a fading voice no event touches
         // this block renders every other frame (half rate: twice the step,
         // the squared release decay) or every fourth (quarter rate) into the
@@ -1464,11 +1610,8 @@ struct Core::Impl {
             h.floor = floorGain;
             h.outL = quarter ? quarterL : halfL;
             h.outR = quarter ? quarterR : halfR;
-            h.mixL = v.gainL * st.mixL * many;
-            h.mixR = v.gainR * st.mixR * many;
             h.twin = tw;
-            h.twinL = pair.gainL * st.mixL * many;
-            h.twinR = pair.gainR * st.mixR * many;
+            mix(h);
             const float step = v.step, decay = v.releaseDecay;
             const uint32_t rel = v.relLeft, relLow = rel == UINT32_MAX ? rel : rel / f;
             v.step = step * float(f);
@@ -1558,10 +1701,7 @@ struct Core::Impl {
             }
             a.outL = L + cursor;
             a.outR = R + cursor;
-            a.mixL = v.gainL * st.mixL * many;
-            a.mixR = v.gainR * st.mixR * many;
-            a.twinL = pair.gainL * st.mixL * many;
-            a.twinR = pair.gainR * st.mixR * many;
+            mix(a);
             const uint32_t want = next - cursor;
             const uint32_t got = run(v, a, want);
             counted += uint64_t(got) * halves;
@@ -1581,10 +1721,7 @@ struct Core::Impl {
         const uint32_t n = (std::min)(fadeLeft, frames - stop);
         a.outL = L + stop;
         a.outR = R + stop;
-        a.mixL = v.gainL * st.mixL * many;
-        a.mixR = v.gainR * st.mixR * many;
-        a.twinL = pair.gainL * st.mixL * many;
-        a.twinR = pair.gainR * st.mixR * many;
+        mix(a);
         a.fade = float(fadeLeft) / float(kGhostFadeFrames);
         a.fadeStep = 1.0f / float(kGhostFadeFrames);
         const uint32_t got = run(v, a, n);
@@ -1615,11 +1752,13 @@ struct Core::Impl {
                 quarterR = quarterL + quarter + 8u;
             }
         }
-        const size_t first = size_t(job) * kJobVoices;
-        const size_t last = (std::min)(items.size(), first + kJobVoices);
+        const size_t first = size_t(job) * jobVoices;
+        const size_t last = (std::min)(items.size(), first + jobVoices);
         std::vector<uint32_t>& gone = retired[job];
         gone.clear();
-        uint32_t nReleasing = 0u, nHeld = 0u;
+        uint32_t nReleasing = 0u, nHeld = 0u, nFollowing = 0u;
+        const bool share = Shares();
+        if (share) Share(items.data() + first, uint32_t(last - first), busL != nullptr);
         for (size_t i = first; i < last; ++i) {
             const uint32_t item = items[i];
             if (item & 0x80000000u) {
@@ -1627,7 +1766,7 @@ struct Core::Impl {
                 VoiceRotationState* r = g.rotation != kNone ? &rot[g.rotation] : nullptr;
                 const bool alive = RenderItem(g.v, g.twin, g.copies, g.startFrame, g.startOrdinal, g.releaseFrame,
                                               g.fastRelease, g.endFrame, g.fadeLeft, g.kill, g.vibPhase,
-                                              g.vibDelay, g.vibCents, g.vibStep, r, false, outL, outR,
+                                              g.vibDelay, g.vibCents, g.vibStep, r, false, nullptr, outL, outR,
                                               busL, busR);
                 if (!alive) g.fadeLeft = 0u, g.kill = true;
                 continue;
@@ -1637,13 +1776,17 @@ struct Core::Impl {
             VoiceCold& c = cold[s];
             VoiceRotationState* r = c.rotation != kNone ? &rot[c.rotation] : nullptr;
             const uint64_t pos0 = hot[s].pos;
-            const bool alive = RenderItem(hot[s], twin[s], copies[s], touched ? startFrame[s] : 0u,
+            const size_t k = i - first, lead = share ? sharing.lead[k] : k;
+            const Mix* const shared = share && sharing.leads[k] ? &sharing.mix[k] : nullptr;
+            const bool alive = lead != k ? Follow(s, items[first + lead], sharing.ratio[k])
+                             : RenderItem(hot[s], twin[s], copies[s], touched ? startFrame[s] : 0u,
                                           touched ? startOrdinal[s] : 0u,
                                           touched ? releaseFrame[s] : kNone,
                                           touched && fastRelease[s], kNone, 0u, false, c.vibPhase,
                                           c.vibDelay, c.vibCents, c.vibStep, r,
-                                          touched && mute[s], outL, outR, busL, busR);
+                                          touched && mute[s], shared, outL, outR, busL, busR);
             if (!alive) { gone.push_back(s); continue; }
+            nFollowing += lead != k;
             // Past its onset once the sample has played kHeldOnsetFrames or
             // wrapped at its loop (the position alone falls back on a wrap).
             if ((hot[s].pos >> 32) >= kHeldOnsetFrames || hot[s].pos < pos0) hot[s].flags |= kPastOnset;
@@ -1655,6 +1798,7 @@ struct Core::Impl {
         }
         releasing += nReleasing;
         held += nHeld;
+        following += nFollowing;
         if (halfL && halfCount) Upsample<2u>(halfL, half, outL), Upsample<2u>(halfR, half, outR);
         if (quarterL && quarterCount) Upsample<4u>(quarterL, quarter, outL), Upsample<4u>(quarterR, quarter, outR);
         halfVoiceBlocks += halfCount;
@@ -1741,10 +1885,12 @@ struct Core::Impl {
         items.clear();
         items.insert(items.end(), active.begin(), active.end());
         for (uint32_t g = 0u; g < ghosts.size(); ++g) items.push_back(g | 0x80000000u);
-        uint32_t jobs = uint32_t((items.size() + kJobVoices - 1u) / kJobVoices);
+        jobVoices = Shares() ? (std::min)(kMaxJobVoices, (std::max)(kJobVoices, uint32_t(items.size() / kFewestJobs))) : kJobVoices;
+        uint32_t jobs = uint32_t((items.size() + jobVoices - 1u) / jobVoices);
         if (retired.size() < (std::max)(jobs, 1u)) retired.resize((std::max)(jobs, 1u));
         releasing = 0u;
         held = 0u;
+        following = 0u;
         if (gpu) {
             jobs = GpuRender(L, R, busL, busR);
         } else if (jobs) {
@@ -1779,7 +1925,7 @@ struct Core::Impl {
         framesDone += frames;
         stats.active = Voices();
         stats.pairs = pairs;
-        stats.rendered = uint32_t(active.size());
+        stats.rendered = uint32_t(active.size()) - following;
         stats.ghosts = uint32_t(ghosts.size());
         stats.mixed = step > 1u ? stats.active / step : stats.active;
         lastOffered = offered;

@@ -1188,6 +1188,105 @@ static void StackedNotesMatchSeparate() {
     }
 }
 
+// Voices that differ only in loudness, pan and channel render once for all of
+// them.  Against each voice rendering for itself: chords over channels with
+// their own volume and pan, let go together or apart, held by pedals, bent
+// apart and back, cut by all-sound-off, in every kernel, with each envelope
+// stage, filters, vibrato, pairs and the shortcuts.
+static void SharedVoicesMatchSeparate() {
+    std::vector<RenderEvent> ev;
+    uint32_t r = 5u;
+    const auto roll = [&r](uint32_t n) { r = r * 1664525u + 1013904223u; return (r >> 12) % n; };
+    for (uint8_t c = 0u; c < 4u; ++c) {
+        ev.push_back(CC(7, uint8_t(70u + 15u * c), 0, c));
+        ev.push_back(CC(10, uint8_t(20u + 29u * c), 0, c));
+    }
+    for (uint32_t i = 0u; i < 60u; ++i) {
+        const uint32_t at = 10u + i * 130u;
+        const uint8_t key = uint8_t(50u + roll(14u));
+        const bool together = roll(2u) == 0u;
+        for (uint8_t c = 0u; c < 4u; ++c) {
+            ev.push_back(On(key, at, c, uint8_t(40u + roll(80u))));
+            ev.push_back(Off(key, at + 900u + (together ? 0u : 170u * roll(8u)), c));
+            if (roll(3u) == 0u) {   // the same key again, softer or louder
+                ev.push_back(On(key, at, c, uint8_t(40u + roll(80u))));
+                ev.push_back(Off(key, at + 1500u, c));
+            }
+        }
+        const uint8_t c = uint8_t(roll(4u));
+        if (i % 7u == 2u) ev.push_back(CC(7, uint8_t(60u + roll(60u)), at + 40u, c));
+        if (i % 11u == 3u) {
+            ev.push_back(Ev(RenderEventType::PitchBend, c, 0, 70, at + 50u));
+            ev.push_back(Ev(RenderEventType::PitchBend, c, 0, 64, at + 400u));
+        }
+        if (i % 9u == 4u) ev.push_back(CC(64, 127, at + 20u, c));
+        if (i % 9u == 8u) for (uint8_t ch = 0u; ch < 4u; ++ch) ev.push_back(CC(64, 0, at + 60u, ch));
+        if (i == 30u) ev.push_back(CC(1, 90, at, 1));
+        if (i == 45u) ev.push_back(CC(120, 0, at + 33u, 2));
+    }
+    for (uint8_t c = 0u; c < 4u; ++c) ev.push_back(CC(64, 0, 9000, c));
+    std::stable_sort(ev.begin(), ev.end(),
+                     [](const RenderEvent& a, const RenderEvent& b) { return a.frameOffset < b.frameOffset; });
+    // plain, full envelopes, vibrato, filter, pair, filtered pair, one-shot, shortcuts, filtered shortcuts
+    for (int kind = 0; kind < 9; ++kind) {
+        TestFont font(6000, true, kind == 2 ? 40 : 0, 40000u);
+        SFSampleRegion& region = font.data->regions[0];
+        region.releaseVolEnv = -1200;
+        if (kind == 1 || kind >= 7) {
+            region.attackVolEnv = -7000; region.holdVolEnv = -7500; region.decayVolEnv = -1500; region.sustainVolEnv = 200;
+        }
+        if (kind == 3 || kind == 5 || kind == 8) { region.filterType = uint8_t(FilterType::LowPass2Pole); region.initialFilterFc = 7000; }
+        if (kind == 6) region.loopMode = 0u;
+        if (kind == 4 || kind == 5 || kind >= 7) MakeStereo(font, -500, 500, 1u);
+        if (kind == 1 || kind == 8) {   // loud notes play the same sample with another decay and release
+            SF2Data& d = *font.data;
+            const uint32_t n = d.regionCount;
+            for (uint32_t i = 0u; i < n; ++i) {
+                SFSampleRegion& loud = d.regions[n + i] = d.regions[i];
+                d.regions[i].velHi = 79u;
+                loud.velLo = 80u;
+                loud.decayVolEnv = -2400;
+                loud.releaseVolEnv = -2400;
+            }
+            d.regionCount = d.presetRegionCount[0] = 2u * n;
+        }
+        for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
+            CoreConfig cfg = Config(4096u, b, b == RenderBackend::AVX2 ? 3u : 1u);
+            cfg.performance = cfg.quarterRateTails = cfg.halfRateTails = cfg.shrunkSamples = kind >= 7;
+            cfg.lowRateHeld = cfg.lowRateFiltered = kind >= 7;
+            Core shared, separate;
+            CHECK(shared.Init(cfg, font.fonts));
+            cfg.shareVoices = false;
+            CHECK(separate.Init(cfg, font.fonts));
+            uint64_t saved = 0u;
+            size_t next = 0u;
+            float worst = 0.0f, peak = 0.0f;
+            for (uint32_t f = 0u; f < 40960u; f += 256u) {
+                std::vector<RenderEvent> part;
+                while (next < ev.size() && ev[next].frameOffset < f + 256u) { part.push_back(ev[next++]); part.back().frameOffset -= f; }
+                float l[2][256], rr[2][256];
+                shared.Render(part.data(), uint32_t(part.size()), l[0], rr[0], 256u);
+                separate.Render(part.data(), uint32_t(part.size()), l[1], rr[1], 256u);
+                for (int k = 0; k < 256; ++k) {
+                    worst = std::max(worst, std::max(std::fabs(l[0][k] - l[1][k]), std::fabs(rr[0][k] - rr[1][k])));
+                    peak = std::max(peak, std::fabs(l[1][k]));
+                }
+                CHECK(shared.Stats().active == separate.Stats().active);
+                CHECK(shared.Stats().releasing == separate.Stats().releasing);
+                CHECK(shared.Stats().held == separate.Stats().held);
+                saved += separate.Stats().rendered - shared.Stats().rendered;
+            }
+            if (worst > 2e-5f * peak) std::printf("  kind %d backend %d: %g of peak %g\n", kind, int(b), worst, peak);
+            CHECK(peak > 0.01f);
+            CHECK(worst <= 2e-5f * peak);
+            CHECK(shared.Stats().active == 0u);
+            CHECK(shared.Stats().launches == separate.Stats().launches);
+            if (saved <= 1000u && !g_gpu) std::printf("  kind %d backend %d: saved only %llu\n", kind, int(b), static_cast<unsigned long long>(saved));
+            CHECK(saved > 1000u || g_gpu);
+        }
+    }
+}
+
 // One event standing for many copies does exactly what the copies would do one
 // after another, also where only some fit under the voice limit.
 static void CountedNotesMatchOneByOne() {
@@ -1533,6 +1632,7 @@ int main() {
         {"LookAheadMatchesNextBlock", LookAheadMatchesNextBlock},
         {"StackedNotesMatchSeparate", StackedNotesMatchSeparate},
         {"StacksCountEveryCopy", StacksCountEveryCopy},
+        {"SharedVoicesMatchSeparate", SharedVoicesMatchSeparate},
         {"CountedNotesMatchOneByOne", CountedNotesMatchOneByOne},
         {"UnequalHalvesStaySingle", UnequalHalvesStaySingle},
         {"PairsCountAsTwoVoices", PairsCountAsTwoVoices},
@@ -1549,7 +1649,8 @@ int main() {
             // Half-rate tails are a CPU shortcut: the GPU renders every voice at full rate.
             if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose || t.fn == FilteredTailsStayClose ||
                 t.fn == HeldNotesGoLowRate || t.fn == ShrunkSamplesStayClose || t.fn == StealCutDropsTheVictim ||
-                t.fn == StereoPairsMatchSingles || t.fn == LookAheadMatchesNextBlock) continue;   // the GPU never pairs
+                t.fn == StereoPairsMatchSingles || t.fn == LookAheadMatchesNextBlock ||
+                t.fn == SharedVoicesMatchSeparate) continue;   // the GPU never pairs
             const int before = g_failures;
             t.fn();
             std::printf("%s %s [gpu]\n", g_failures == before ? "ok  " : "FAIL", t.name);
