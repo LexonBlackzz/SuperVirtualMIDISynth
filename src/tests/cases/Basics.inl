@@ -93,11 +93,12 @@ void TestBankProgramState() {
 
     cache.ControlChange(0, 0, 2);
     cache.ControlChange(0, 32, 7);
+    Check(cache.GetBank(0) == 0, "a bank select waits for the program change");
+
+    cache.ProgramChange(0, 41);
     Check(cache.GetBankMSB(0) == 2, "bank MSB is tracked");
     Check(cache.GetBankLSB(0) == 7, "bank LSB is tracked");
     Check(cache.GetBank(0) == 263, "combined bank is tracked");
-
-    cache.ProgramChange(0, 41);
     cache.SetSelectedPreset(0, 19);
     Check(cache.GetProgram(0) == 41, "program is tracked");
     Check(cache.GetSelectedPreset(0) == 19, "selected preset is tracked");

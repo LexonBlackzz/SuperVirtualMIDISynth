@@ -258,7 +258,7 @@ public:
             };
             if (event && event->type == SND_SEQ_EVENT_SYSEX &&
                 event->data.ext.ptr && event->data.ext.len != 0u) {
-                (void)svms::TranslateXGSystemExclusive(
+                (void)svms::TranslateSystemExclusive(
                     static_cast<const uint8_t*>(event->data.ext.ptr),
                     static_cast<uint32_t>(event->data.ext.len), pushMessage);
             } else if (event) {

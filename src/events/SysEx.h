@@ -20,7 +20,7 @@ inline uint32_t MakeMidiProgramChange(uint8_t channel,
         (static_cast<uint32_t>(program & 0x7fu) << 8u);
 }
 
-// Translate an SMF SysEx payload. The initial F0 byte is not stored in an SMF
+// Yamaha XG, from an SMF SysEx payload. The initial F0 byte is not stored in an SMF
 // event, while the terminating F7 normally is.
 template <typename Emit>
 bool TranslateXGSystemExclusivePayload(const uint8_t* data, uint32_t size,
@@ -125,12 +125,113 @@ bool TranslateXGSystemExclusivePayload(const uint8_t* data, uint32_t size,
     return true;
 }
 
+// Translate an SMF SysEx payload (GM, GS or XG; the bytes after F0, F7 included)
+// into engine messages. False: not one of those.
 template <typename Emit>
-bool TranslateXGSystemExclusive(const uint8_t* data, uint32_t size,
-                                Emit&& emit) {
-    if (!data || size < 9u || data[0] != 0xf0u)
+bool TranslateSystemExclusivePayload(const uint8_t* data, uint32_t size,
+                                     Emit&& emit) {
+    if (!data || size < 5u || data[size - 1u] != 0xf7u) return false;
+
+    // Universal non-realtime mode messages: GM1 on/off and GM2 on.  MSGS
+    // returns to its basic GM/GS state for these, just as it does for GS
+    // Reset. Device ID is intentionally accepted as either broadcast or a
+    // concrete 7-bit device number.
+    if (data[0] == 0x7eu && data[2] == 0x09u && data[3] >= 0x01u && data[3] <= 0x03u) {
+        emit(kInternalResetMessage);
+        return true;
+    }
+    // Universal realtime Master Volume (14-bit, LSB then MSB) and Fine/Coarse
+    // Tuning: fine is the MIDI Tuning Standard's centered 14-bit value, coarse
+    // shares XG's centered 7-bit semitones.
+    if (size >= 6u && data[0] == 0x7fu && data[2] == 0x04u) {
+        const uint16_t value = static_cast<uint16_t>(
+            (data[4] & 0x7fu) | ((data[5] & 0x7fu) << 7u));
+        if (size >= 7u && data[3] == 0x01u) {
+            emit(MakeInternalMasterVolumeMessage(value));
+            return true;
+        }
+        if (size >= 7u && data[3] == 0x03u) {
+            emit(MakeInternalMasterFineTuneMessage(value));
+            return true;
+        }
+        if (data[3] == 0x04u) {
+            emit(MakeInternalMasterTransposeMessage(data[4] & 0x7fu));
+            return true;
+        }
+    }
+
+    // Roland GS Data Set 1 (DT1).  Verify the Roland checksum, then map the
+    // MSGS-relevant system and part parameters onto exact-frame engine/MIDI
+    // events. Bulk packets work too because the 7-bit GS address advances
+    // for every data byte.
+    if (size >= 10u && data[0] == 0x41u && data[2] == 0x42u && data[3] == 0x12u) {
+        uint32_t checksumSum = 0u;
+        for (uint32_t i = 4u; i + 1u < size; ++i)
+            checksumSum += data[i] & 0x7fu;
+        if ((checksumSum & 0x7fu) != 0u) return true;
+
+        uint8_t address0 = data[4] & 0x7fu;
+        uint8_t address1 = data[5] & 0x7fu;
+        uint8_t address2 = data[6] & 0x7fu;
+        const uint32_t dataEnd = size - 2u; // checksum, F7
+        for (uint32_t i = 7u; i < dataEnd; ++i) {
+            const uint8_t value = data[i] & 0x7fu;
+            if (address0 == 0x40u && address1 == 0x00u) {
+                if (address2 == 0x7fu && value == 0u) {
+                    emit(kInternalResetMessage);
+                } else if (address2 == 0x04u) {
+                    emit(MakeInternalMasterVolumeMessage(
+                        static_cast<uint16_t>(value * 129u)));
+                }
+            } else if (address0 == 0x40u && (address1 & 0x70u) == 0x10u) {
+                const uint8_t part = address1 & 0x0fu;
+                const uint8_t channel = part == 0u ? 9u
+                    : (part <= 9u ? static_cast<uint8_t>(part - 1u) : part);
+                const auto cc = [&](uint8_t controller, uint8_t to) {
+                    emit(MakeMidiControlChange(channel, controller, to));
+                };
+                switch (address2) {
+                    case 0x00u: cc(0u, value); break;
+                    case 0x01u: emit(MakeMidiProgramChange(channel, value)); break;
+                    case 0x10u:   // bend range: 40 is none, 58 two octaves
+                        if (value >= 0x40u && value <= 0x58u) {
+                            cc(101u, 0u);
+                            cc(100u, 0u);
+                            cc(6u, static_cast<uint8_t>(value - 0x40u));
+                            cc(38u, 0u);
+                            cc(101u, 127u);
+                            cc(100u, 127u);
+                        }
+                        break;
+                    case 0x15u:
+                        emit(MakeInternalRhythmPartMessage(channel, value));
+                        break;
+                    case 0x19u: cc(7u, value); break;
+                    case 0x1cu: cc(10u, value == 0u ? 64u : value); break;
+                    default: break;
+                }
+            }
+
+            if (++address2 == 0x80u) {
+                address2 = 0u;
+                if (++address1 == 0x80u) {
+                    address1 = 0u;
+                    address0 = static_cast<uint8_t>((address0 + 1u) & 0x7fu);
+                }
+            }
+        }
+        return true;
+    }
+
+    return TranslateXGSystemExclusivePayload(data, size, static_cast<Emit&&>(emit));
+}
+
+template <typename Emit>
+bool TranslateSystemExclusive(const uint8_t* data, uint32_t size,
+                              Emit&& emit) {
+    if (!data || size < 6u || data[0] != 0xf0u)
         return false;
-    return TranslateXGSystemExclusivePayload(
+    return TranslateSystemExclusivePayload(
         data + 1u, size - 1u, static_cast<Emit&&>(emit));
 }
 

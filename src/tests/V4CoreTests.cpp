@@ -995,6 +995,63 @@ static void RepeatedControllersAreFree() {
 
 // Diagnostics: the core reports how many voices a pedal holds and how many
 // are releasing.
+// Reset All Controllers lets go of the wheel and the parameter selection, not of
+// what an RPN has set: bend range and tuning stay (RP-015, and what Windows does).
+static void ResetControllersKeepsTuning() {
+    TestFont font(16384, true);
+    std::vector<RenderEvent> plain = {CC(101, 0, 0), CC(100, 0, 0), CC(6, 12, 0),
+                                      CC(101, 0, 0), CC(100, 2, 0), CC(6, 71, 0)};
+    std::vector<RenderEvent> reset = plain;
+    // The wheel goes back to the middle, and the data entry after it has nothing selected.
+    for (const RenderEvent& e : {Ev(RenderEventType::PitchBend, 0, 0, 0, 0), CC(121, 0, 0), CC(6, 40, 0)})
+        reset.push_back(e);
+    for (std::vector<RenderEvent>* ev : {&plain, &reset}) {
+        ev->push_back(On(60, 10));
+        ev->push_back(Ev(RenderEventType::PitchBend, 0, 127, 127, 500));
+    }
+    Core a, b;
+    CHECK(a.Init(Config(), font.fonts) && b.Init(Config(), font.fonts));
+    CHECK(MaxDiff(Play(a, plain, 2048, 512), Play(b, reset, 2048, 512)) == 0.0f);
+}
+
+// A bank select waits for the program change that follows it.
+static void BankWaitsForProgram() {
+    TestFont font;
+    SF2Data& d = *font.data;
+    d.presetCount = 2u;
+    d.presets[1] = d.presets[0];
+    d.presets[1].bank = 8u;
+    d.regions[1] = d.regions[0];
+    d.regions[1].initialAttenuation = 200;
+    d.regionCount = 2u;
+    d.presetRegionStart[1] = 1u;
+    d.presetRegionCount[1] = 1u;
+    const auto level = [&](std::vector<RenderEvent> ev) {
+        ev.push_back(On(60, 10));
+        Core core;
+        CHECK(core.Init(Config(), font.fonts));
+        return Play(core, ev, 512, 512).l[400];
+    };
+    const RenderEvent program = Ev(RenderEventType::ProgramChange, 0, 0, 0, 0);
+    const float first = level({}), other = level({CC(0, 8, 0), program});
+    CHECK(first > 0.01f && other > 0.0f && other < 0.5f * first);
+    CHECK(level({CC(0, 8, 0)}) == first);
+    CHECK(level({CC(0, 8, 0), program, CC(0, 0, 0)}) == other);
+}
+
+// Universal and GS master volume: half way is -12 dB, the curve of CC7 and CC11.
+static void MasterVolumeFollowsTheGmCurve() {
+    TestFont font;
+    const auto level = [&](std::vector<RenderEvent> ev) {
+        ev.push_back(On(60, 10));
+        Core core;
+        CHECK(core.Init(Config(), font.fonts));
+        return Play(core, ev, 512, 512).l[400];
+    };
+    const float full = level({}), half = level({Ev(RenderEventType::MasterVolume, 0, 0, 64, 0)});
+    CHECK(std::fabs(half / full - 0.25f) < 1e-3f);
+}
+
 static void CountsVoiceStates() {
     TestFont font(16384, true);                  // looping: voices sustain
     Core core;
@@ -1767,6 +1824,9 @@ int main() {
         {"Edo31Tunes", Edo31Tunes},
         {"VoiceLimitChangesLive", VoiceLimitChangesLive},
         {"UnrolledLoopsAreExact", UnrolledLoopsAreExact},
+        {"ResetControllersKeepsTuning", ResetControllersKeepsTuning},
+        {"BankWaitsForProgram", BankWaitsForProgram},
+        {"MasterVolumeFollowsTheGmCurve", MasterVolumeFollowsTheGmCurve},
         {"CountsVoiceStates", CountsVoiceStates},
         {"RepeatedControllersAreFree", RepeatedControllersAreFree},
         {"HalfRateTailsStayClose", HalfRateTailsStayClose},

@@ -10,6 +10,12 @@ namespace svms {
 
 static constexpr float kDefaultPitchBendRangeSemitones = 2.0f;
 
+// Gain of a 14-bit master volume (Universal, GS and XG SysEx), on the curve of CC7 and CC11.
+inline float SysExMasterGain(uint32_t value14, const RuntimeConfigSnapshot& cfg) {
+    const float v = static_cast<float>(value14) / 16383.0f;
+    return cfg.gmVolumeCurve ? v * v : v;
+}
+
 class ChannelCache {
 public:
     ChannelCache();
@@ -76,6 +82,8 @@ private:
     uint8_t channelProgram_[kChannelCount];
     uint8_t channelBankMSB_[kChannelCount];
     uint8_t channelBankLSB_[kChannelCount];
+    uint8_t nextBankMSB_[kChannelCount];   // selected, used from the next program change on
+    uint8_t nextBankLSB_[kChannelCount];
     uint16_t channelSelectedPreset_[kChannelCount];
     uint8_t channelRhythmPart_[kChannelCount];
     bool noteActive_[kChannelCount][kNoteCount];
@@ -107,8 +115,8 @@ inline void ChannelCache::Reset() {
         channelModWheel_[ch] = 0;
         channelPressure_[ch] = 0;
         channelProgram_[ch] = 0;
-        channelBankMSB_[ch] = 0;
-        channelBankLSB_[ch] = 0;
+        channelBankMSB_[ch] = nextBankMSB_[ch] = 0;
+        channelBankLSB_[ch] = nextBankLSB_[ch] = 0;
         channelSelectedPreset_[ch] = 0;
         channelRhythmPart_[ch] = ch == 9u ? 1u : 0u;
         for (uint32_t n = 0; n < kNoteCount; ++n) {
@@ -159,8 +167,8 @@ inline void ChannelCache::ControlChange(uint8_t channel, uint8_t controller, uin
             affectsCache = channelPan_[channel] != value;
             channelPan_[channel] = value;
             break;
-        case 0:  channelBankMSB_[channel] = value; break;
-        case 32: channelBankLSB_[channel] = value; break;
+        case 0:  nextBankMSB_[channel] = value; break;
+        case 32: nextBankLSB_[channel] = value; break;
         case 64:
             affectsCache = channelSustain_[channel] != value;
             channelSustain_[channel] = value;
@@ -255,6 +263,8 @@ inline void ChannelCache::ControlChange(uint8_t channel, uint8_t controller, uin
 inline void ChannelCache::ProgramChange(uint8_t channel, uint8_t program) {
     if (channel < kChannelCount) {
         channelProgram_[channel] = program;
+        channelBankMSB_[channel] = nextBankMSB_[channel];
+        channelBankLSB_[channel] = nextBankLSB_[channel];
     }
 }
 
@@ -265,15 +275,11 @@ inline void ChannelCache::SetSelectedPreset(uint8_t channel, uint16_t presetInde
 
 inline void ChannelCache::ResetControllers(uint8_t channel) {
     if (channel >= kChannelCount) return;
-    // Volume (CC7) and pan (CC10) survive Reset All Controllers: a song that sets its mix and then
-    // resets the channel must keep that mix.
+    // Volume (CC7), pan (CC10) and what RPNs have set (bend range, tuning) survive Reset All
+    // Controllers: a song that sets up a channel and then resets it must keep the set-up.
     channelExpression_[channel] = 127;
     channelPitchBend_[channel] = 8192;
     channelRpnMSB_[channel] = channelRpnLSB_[channel] = 127;
-    channelBendRangeSemitones_[channel] = 2;
-    channelBendRangeCents_[channel] = 0;
-    channelFineTune_[channel] = 8192;
-    channelCoarseTune_[channel] = 64;
     channelSustain_[channel] = 0;
     channelSostenuto_[channel] = 0;
     // Reset All Controllers returns the mod wheel to zero per the MIDI

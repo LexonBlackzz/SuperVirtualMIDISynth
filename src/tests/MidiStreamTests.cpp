@@ -297,6 +297,38 @@ bool TestStoreSysExIsOneChunk() {
     if (!found) std::printf("FAIL sysex chunk: no chunk of track 4 holds the whole SysEx\n");
     return found;
 }
+// GM, GS and XG messages in a file reach a render as the engine's own events.
+bool TestSysExReachesARender() {
+    std::vector<uint8_t> o = {'M','T','h','d',0,0,0,6,0,1,0,1,1,0xe0}, b;
+    const std::vector<std::vector<uint8_t>> sent = {
+        {0x7e, 0x7f, 0x09, 0x01, 0xf7},                                     // GM on
+        {0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7f, 0x00, 0x41, 0xf7},       // GS reset
+        {0x7f, 0x7f, 0x04, 0x01, 0x00, 0x40, 0xf7},                         // master volume, half
+        {0x41, 0x10, 0x42, 0x12, 0x40, 0x1a, 0x15, 0x01, 0x10, 0xf7},       // channel 11 plays drums
+        {0x41, 0x10, 0x42, 0x12, 0x40, 0x1a, 0x15, 0x02, 0x10, 0xf7},       // the same, bad checksum
+        {0x41, 0x10, 0x42, 0x12, 0x40, 0x11, 0x10, 0x4c, 0x53, 0xf7},       // channel 1 bends by 12
+        {0x43, 0x10, 0x4c, 0x08, 0x02, 0x07, 0x01, 0xf7}};                  // XG: channel 3 plays drums
+    for (const std::vector<uint8_t>& m : sent) {
+        b.push_back(1); b.push_back(0xf0); PutVlq(b, uint32_t(m.size())); b.insert(b.end(), m.begin(), m.end());
+    }
+    EndOfTrack(b); PutTrack(o, b);
+    const std::vector<uint32_t> want = {
+        svms::kInternalResetMessage, svms::kInternalResetMessage, svms::MakeInternalMasterVolumeMessage(0x2000),
+        svms::MakeInternalRhythmPartMessage(10, 1), 0x0065b0u, 0x0064b0u, 0x0c06b0u, 0x0026b0u, 0x7f65b0u, 0x7f64b0u,
+        svms::MakeInternalRhythmPartMessage(2, 1)};
+    const std::wstring path = TempPath(L"sysex.mid");
+    if (!WriteBytes(path, o)) return false;
+    const Decoded d = DecodeAll(path, nullptr);
+    RemoveFile(path);
+    bool ok = d.ok;
+    for (const auto* got : {&d.serial, &d.parallel}) {
+        ok = ok && got->size() == want.size();
+        for (size_t i = 0; ok && i < want.size(); ++i) ok = (*got)[i].message == want[i];
+    }
+    if (!ok) std::printf("FAIL sysex: %zu and %zu events, expected %zu %s\n", d.serial.size(), d.parallel.size(),
+                         want.size(), d.error.c_str());
+    return ok;
+}
 bool TestForcedStoreErrorsMatch() {
     svms::MidiChunkParams defaults;
     const std::wstring path = TempPath(L"store_d.mid");
@@ -551,6 +583,7 @@ int RunStoreTests() {
     if (!TestStoreDedupsIdenticalTracks()) return 21;
     if (!TestStoreSysExIsOneChunk()) return 22;
     if (!TestForcedStoreErrorsMatch()) return 23;
+    if (!TestSysExReachesARender()) return 28;
     if (!TestParallelStoreMatchesSerial()) return 24;
     if (!TestStoreArenaFitsSmallMidi()) return 25;
     if (!TestStoreSurvivesFailedBlock()) return 26;

@@ -403,7 +403,7 @@ bool Run(const MappedMidiFile& file, uint32_t rate, MidiStreamDecoder::Sink sink
             if (!processMessage(item.event.message)) return false;
         } else if (item.event.sysex) {
             bool accepted = true;
-            (void)TranslateXGSystemExclusivePayload(
+            (void)TranslateSystemExclusivePayload(
                 item.event.sysexData, item.event.sysexSize,
                 [&](uint32_t message) {
                     if (accepted) accepted = processMessage(message);
@@ -570,7 +570,7 @@ void ParseWindow(std::vector<PTrack>& tracks, WinWorker& w, uint64_t a,
                     w.events.push_back({off, e.message});
             }
             else if (e.sysex) {
-                (void)TranslateXGSystemExclusivePayload(
+                (void)TranslateSystemExclusivePayload(
                     e.sysexData, e.sysexSize,
                     [&](uint32_t m) { w.events.push_back({off, m}); });
             }

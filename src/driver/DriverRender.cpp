@@ -1578,9 +1578,8 @@ void Driver::DispatchRenderEvent(const RenderEvent& event, uint32_t blockCursor,
         case RenderEventType::MasterVolume: {
             const uint16_t value = static_cast<uint16_t>(
                 event.data1 | (static_cast<uint16_t>(event.data2) << 7u));
-            self->sysexMasterVolume_ =
-                static_cast<float>(value) / 16383.0f;
             if (self->channelCache && self->configSnapshot) {
+                self->sysexMasterVolume_ = SysExMasterGain(value, *self->configSnapshot);
                 const float effective = self->configSnapshot->masterVolume *
                     self->sysexMasterVolume_;
                 self->channelCache->SetMasterVolume(effective);
@@ -2488,21 +2487,6 @@ void Driver::HandleControlChange(uint8_t channel, uint8_t controller, uint8_t va
          controller == 38u || controller == 96u || controller == 97u ||
          controller == 100u || controller == 101u)) {
         ++channelLaunchRevision_[channel];
-    }
-
-    if ((controller == 0 || controller == 32) && channelCache &&
-        activeSoundFontStack_ &&
-        channel < kChannelCount) {
-        uint32_t presetIndex = 0u;
-        uint8_t soundFontIndex = 0u;
-        if (ResolveChannelPreset(activeSoundFontStack_, *channelCache, channel,
-                                 &soundFontIndex, &presetIndex)) {
-            channelSoundFontIndex_[channel] = soundFontIndex;
-            channelCache->SetSelectedPreset(channel,
-                                            static_cast<uint16_t>(presetIndex));
-        } else {
-            channelCache->SetSelectedPreset(channel, UINT16_MAX);
-        }
     }
 
     if (controller == 64) {

@@ -87,12 +87,12 @@ inline constexpr uint32_t QueuedCopies(uint32_t message) noexcept {
 
 // Controllers whose effect is pure channel state — a later value fully
 // replaces an earlier one. Eligible for the opt-in compiler-side collapse of
-// superseded same-(channel,controller) events (CC7/10/11 mix, CC0/32 bank
-// select, RPN data entry 6/38, filter/tone row CCs 71-74, FX sends 91/93).
+// superseded same-(channel,controller) events (CC7/10/11 mix, RPN data entry
+// 6/38, FX sends 91/93). Not what a note reads only when it starts (bank select,
+// filter and envelope CCs 71-74): a note between two values needs the first.
 inline constexpr bool IsCollapsibleController(uint8_t controller) noexcept {
     switch (controller) {
-        case 0: case 6: case 7: case 10: case 11: case 32: case 38:
-        case 71: case 72: case 73: case 74: case 91: case 93:
+        case 6: case 7: case 10: case 11: case 38: case 91: case 93:
             return true;
         default: return false;
     }

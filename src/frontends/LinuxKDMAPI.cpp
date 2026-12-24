@@ -949,7 +949,7 @@ SVMS_Result NativeSendSystemExclusive(SVMS_Session session,
         return SVMS_RESULT_INVALID_ARGUMENT;
     const uint64_t timestamp = MonotonicNanoseconds();
     bool accepted = true;
-    const bool translated = svms::TranslateXGSystemExclusive(
+    const bool translated = svms::TranslateSystemExclusive(
         data, size, [&](uint32_t message) {
             if (accepted) {
                 accepted = Runtime().SubmitAtCancellable(
@@ -1209,7 +1209,7 @@ static int SendDirectSystemExclusive(const void* bytes, uint32_t size) {
     const uint8_t* data = static_cast<const uint8_t*>(bytes);
     const uint64_t timestamp = MonotonicNanoseconds();
     bool accepted = true;
-    (void)svms::TranslateXGSystemExclusive(
+    (void)svms::TranslateSystemExclusive(
         data, size, [&](uint32_t message) {
             if (accepted)
                 accepted = Runtime().SubmitAt(message, timestamp,

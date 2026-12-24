@@ -2263,7 +2263,6 @@ private:
 #endif
         const bool sustain = channels_.IsSustainActive(channel);
         channels_.ControlChange(channel, controller, value);
-        if (controller == 0 || controller == 32) RefreshPreset(channel);
         if (controller == 64 && value < 64) ReleaseSustain(channel);
 #if defined(SVMS_GPU_STAGE)
         if (blipOn_ && channel < kChannelCount && (controller == 120 || controller == 123))
@@ -2389,8 +2388,7 @@ private:
             return;
         }
         if ((message & 0xffffc000u) == kInternalMasterVolumeTag) {
-            sysexMasterVolume_ = static_cast<float>(message & 0x3fffu) /
-                16383.0f;
+            sysexMasterVolume_ = SysExMasterGain(message & 0x3fffu, cfg_);
             channels_.SetMasterVolume(master_ * sysexMasterVolume_);
             channels_.RebuildCache(cfg_, static_cast<float>(engineRate_));
             for (uint8_t channel = 0; channel < kChannelCount; ++channel) {

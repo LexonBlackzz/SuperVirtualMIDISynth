@@ -1310,7 +1310,6 @@ struct Core::Impl {
             break;
         default: break;
         }
-        if (cc == 0u || cc == 32u) RefreshPreset(c);
         if (cc == 64u && value < 64u) PedalUp(c, kHeldSustain, frame);
         if (cc == 66u) {
             const bool on = value >= 64u;
@@ -1378,7 +1377,7 @@ struct Core::Impl {
             }
             break;
         case RenderEventType::MasterVolume:
-            masterVolume = float(e.data1 | (e.data2 << 7)) / 16383.0f;
+            masterVolume = SysExMasterGain(e.data1 | (e.data2 << 7), live);
             channels.SetMasterVolume(live.masterVolume * masterVolume);
             channels.RebuildCache(live, float(cfg.sampleRate));
             for (uint8_t ch = 0; ch < kChannelCount; ++ch) PushOp(ch, frame, ordinal);

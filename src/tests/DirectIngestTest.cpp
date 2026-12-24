@@ -162,7 +162,15 @@ static void TestBatchFold() {
     }
 }
 
+// Collapse keeps the last value of a controller in a page. What a note reads only
+// when it starts (bank, filter, envelope) would then be wrong for the notes before it.
+static void CollapseKeepsWhatNotesStartWith() {
+    for (int cc : {0, 32, 71, 72, 73, 74}) CHECK(!IsCollapsibleController(uint8_t(cc)));
+    for (int cc : {7, 10, 11}) CHECK(IsCollapsibleController(uint8_t(cc)));
+}
+
 int main() {
+    CollapseKeepsWhatNotesStartWith();
     TestBatchFold();
     const DirectCompileContext ctx{1000000u, 10000000, 48000u, 1024u};
     std::mt19937_64 rng(12345);

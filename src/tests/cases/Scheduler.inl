@@ -60,8 +60,8 @@ void TestPitchAndDeterministicRender() {
     Check(NearlyEqual(cache.GetPitchBendSemitones(0), 12.015625f),
           "coarse and fine tuning compensate an exact full-down wheel");
     cache.ResetControllers(0);
-    Check(NearlyEqual(cache.GetPitchBendSemitones(0), 0.0f),
-          "reset controllers restores channel tuning and pitch wheel");
+    Check(NearlyEqual(cache.GetPitchBendSemitones(0), 24.015625f),
+          "reset controllers centers the wheel and keeps the channel tuning");
 
     float leftA[32], rightA[32], leftB[32], rightB[32];
     RenderDeterministic(leftA, rightA, 32);
@@ -905,7 +905,7 @@ void TestXGSystemExclusiveTranslation() {
     const uint8_t masterTune[] = {
         0xf0u, 0x43u, 0x10u, 0x4cu, 0x00u, 0x00u, 0x00u,
         0x00u, 0x04u, 0x00u, 0x00u, 0xf7u};
-    Check(svms::TranslateXGSystemExclusive(
+    Check(svms::TranslateSystemExclusive(
               masterTune, static_cast<uint32_t>(sizeof(masterTune)), emit) &&
               messages.size() == 1u && messages[0] ==
                   svms::MakeInternalMasterFineTuneMessage(8192u),
@@ -915,7 +915,7 @@ void TestXGSystemExclusiveTranslation() {
     const uint8_t transpose[] = {
         0xf0u, 0x43u, 0x10u, 0x4cu, 0x00u, 0x00u, 0x06u,
         0x58u, 0xf7u};
-    Check(svms::TranslateXGSystemExclusive(
+    Check(svms::TranslateSystemExclusive(
               transpose, static_cast<uint32_t>(sizeof(transpose)), emit) &&
               messages.size() == 1u && messages[0] ==
                   svms::MakeInternalMasterTransposeMessage(88u),
@@ -925,7 +925,7 @@ void TestXGSystemExclusiveTranslation() {
     const uint8_t partBankProgram[] = {
         0xf0u, 0x43u, 0x10u, 0x4cu, 0x08u, 0x02u, 0x01u,
         0x7fu, 0x05u, 0x28u, 0xf7u};
-    Check(svms::TranslateXGSystemExclusive(
+    Check(svms::TranslateSystemExclusive(
               partBankProgram,
               static_cast<uint32_t>(sizeof(partBankProgram)), emit) &&
               messages.size() == 3u &&
@@ -938,7 +938,7 @@ void TestXGSystemExclusiveTranslation() {
     const uint8_t partMode[] = {
         0xf0u, 0x43u, 0x10u, 0x4cu, 0x08u, 0x04u, 0x07u,
         0x02u, 0xf7u};
-    Check(svms::TranslateXGSystemExclusive(
+    Check(svms::TranslateSystemExclusive(
               partMode, static_cast<uint32_t>(sizeof(partMode)), emit) &&
               messages.size() == 1u && messages[0] ==
                   svms::MakeInternalRhythmPartMessage(4u, 2u),
@@ -948,7 +948,7 @@ void TestXGSystemExclusiveTranslation() {
     const uint8_t noteShift[] = {
         0xf0u, 0x43u, 0x10u, 0x4cu, 0x08u, 0x03u, 0x08u,
         0x46u, 0xf7u};
-    Check(svms::TranslateXGSystemExclusive(
+    Check(svms::TranslateSystemExclusive(
               noteShift, static_cast<uint32_t>(sizeof(noteShift)), emit) &&
               messages.size() == 5u &&
               messages[0] == svms::MakeMidiControlChange(3u, 101u, 0u) &&
