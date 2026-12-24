@@ -938,6 +938,42 @@ static void VelocityMovesCutoff() {
     CHECK(MaxDiff(modded, run(4335, 0, 50)) > 0.0f);
 }
 
+// Notes that fill the voice limit early in a long block must not shut out
+// the ones after them: the block length may not be heard.
+static void LongBlocksLetLateNotesIn() {
+    TestFont font;
+    auto run = [&](uint32_t block, bool loud) {
+        Core core;
+        CHECK(core.Init(Config(64u), font.fonts));
+        std::vector<RenderEvent> ev;
+        for (uint32_t i = 0u; i < 64u; ++i) ev.push_back(On(uint8_t(50u + i), i * 8u, 0, 20));
+        if (loud) ev.push_back(On(120u, 3000u, 1, 127));
+        return Play(core, ev, 4096u, block);
+    };
+    const Out longBlock = run(4096u, true), without = run(4096u, false);
+    CHECK(longBlock.l[3500] > without.l[3500] * 1.2f);
+    CHECK(MaxDiff(longBlock, run(256u, true)) < 1e-5f);
+    CHECK(MaxDiff(without, run(256u, false)) < 1e-5f);
+}
+
+// A voice a note may not take must not stand in the way of the others: here
+// the quietest is a bass note, then a hard hit on a quiet channel.
+static void ProtectedVoicesDoNotBlockTheRest() {
+    TestFont font;
+    auto run = [&](bool bass, bool loud) {
+        Core core;
+        CHECK(core.Init(Config(64u), font.fonts));
+        std::vector<RenderEvent> ev;
+        if (!bass) ev.push_back(CC(7u, 20u, 0u, 2));
+        ev.push_back(bass ? On(30u, 0u, 2, 20) : On(60u, 0u, 2, 127));
+        for (uint32_t i = 0u; i < 63u; ++i) ev.push_back(On(uint8_t(50u + i), 0u, 0, 40));
+        if (loud) ev.push_back(On(120u, 1000u, 1, 127));
+        return Play(core, ev, 2048u, 512u).l[1500];
+    };
+    CHECK(run(true, true) > run(true, false) + 0.1f);
+    CHECK(run(false, true) > run(false, false) + 0.1f);
+}
+
 // The level of a constant sample 0.1 s into a note.
 static float LevelAfterTenth(const TestFont& font, uint8_t key, uint8_t vel, bool released = false) {
     Core core;
@@ -1887,6 +1923,8 @@ int main() {
         {"StealCutDropsTheVictim", StealCutDropsTheVictim},
         {"OpenFiltersSkipInPerformance", OpenFiltersSkipInPerformance},
         {"VelocityMovesCutoff", VelocityMovesCutoff},
+        {"LongBlocksLetLateNotesIn", LongBlocksLetLateNotesIn},
+        {"ProtectedVoicesDoNotBlockTheRest", ProtectedVoicesDoNotBlockTheRest},
         {"FadesTakeTheirTime", FadesTakeTheirTime},
         {"HighKeysFadeFaster", HighKeysFadeFaster},
         {"VelocityMovesAttack", VelocityMovesAttack},

@@ -121,6 +121,9 @@ struct Ghost {
 
 inline constexpr uint32_t kGhostFadeFrames = 64u;
 inline constexpr uint32_t kVibratoWindow = 64u;
+// Once the voice limit is reached, a stretch takes at most a kFloodShare-th of
+// it in new notes; cuts fall on kFloodStep frames.
+inline constexpr uint32_t kFloodShare = 4u, kFloodStep = 64u;
 inline constexpr uint32_t kNone = UINT32_MAX;
 
 }  // namespace svms::core

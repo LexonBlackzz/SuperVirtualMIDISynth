@@ -52,6 +52,7 @@ namespace {
 
 constexpr uint32_t kClasses = 128u;     // exclusive classes tracked per channel
 constexpr uint32_t kBuckets = 128u;     // steal-score buckets (quarter octaves)
+constexpr uint32_t kQueues = 13u;       // steal queues: release tails, then lane by lane high keys and bass
 constexpr uint32_t kJobVoices = 512u;   // voices per worker job
 constexpr uint32_t kUnrollFrames = 2048u; // short loops are copied out to at least this
 constexpr uint32_t kMergeMs = 20u;      // performance mode: one note per key per this many ms
@@ -553,9 +554,9 @@ struct Core::Impl {
     // Steal rank per slot (0 = never a victim, else level bucket + 1), set
     // by the mix job that rendered the voice, when it is still in cache, and
     // cleared when the plan touches the slot.
-    std::vector<uint8_t> rank;
-    std::vector<uint32_t> candidates;               // steal order, quietest first
-    uint32_t candidateAt = 0u;
+    std::vector<uint16_t> rank;
+    std::vector<uint32_t> candidates;               // the queues end to end, each quietest first
+    struct Queue { uint32_t at = 0u, end = 0u; } queues[kQueues];
     bool candidatesBuilt = false;
     std::vector<Ghost> ghosts;
     uint32_t stretchFrames = 0u;
@@ -783,25 +784,28 @@ struct Core::Impl {
 
     // The block's steal order: carried voices quietest first (bucketed by
     // quarter octaves of level, the oldest first in each), built the first time
-    // a block steals.
-    static uint8_t Rank(const Voice& v) {
+    // a block steals.  Voices the rules treat alike share a queue, so one that
+    // a note may not take holds up only its own kind.
+    static float Score(const Voice& v) { return v.stage >= kRelease ? v.level * 0.45f : v.level; }
+    static uint16_t Rank(const Voice& v) {
         if (v.stage <= kHold) return 0u;   // never a victim
-        const float level = v.stage >= kRelease ? v.level * 0.45f : v.level;
-        if (!(level > 1e-9f)) return 1u;
-        const int b = int(std::log2(level) * 4.0f) + 120;
-        return uint8_t((b < 0 ? 0 : (b >= int(kBuckets) ? int(kBuckets) - 1 : b)) + 1);
+        const uint32_t queue = v.stage >= kRelease ? 0u : 1u + 2u * Lane(v.velocity) + (v.key < 48u ? 1u : 0u);
+        const float level = Score(v);
+        const int b = level > 1e-9f ? int(std::log2(level) * 4.0f) + 120 : 0;
+        return uint16_t(queue * kBuckets + uint32_t(b < 0 ? 0 : (b >= int(kBuckets) ? int(kBuckets) - 1 : b)) + 1u);
     }
     void BuildCandidates() {
         candidatesBuilt = true;
         candidates.clear();
-        candidateAt = 0u;
-        uint32_t count[kBuckets + 1]{};
+        uint32_t count[kQueues * kBuckets + 1u]{};
         Compact();
         auto key = [&](uint32_t s) { return uint32_t(rank[s]); };
         for (uint32_t s : active) ++count[key(s)];
-        for (uint32_t b = 1u; b <= kBuckets; ++b) count[b] += count[b - 1u];
+        for (uint32_t b = 1u; b <= kQueues * kBuckets; ++b) count[b] += count[b - 1u];
         const uint32_t skip = count[0];
-        candidates.resize(count[kBuckets] - skip);
+        for (uint32_t q = 0u; q < kQueues; ++q)
+            queues[q] = Queue{count[q * kBuckets] - skip, count[(q + 1u) * kBuckets] - skip};
+        candidates.resize(count[kQueues * kBuckets] - skip);
         for (uint32_t s : active)
             if (const uint32_t k = key(s)) candidates[count[k - 1u]++ - skip] = s;
     }
@@ -900,17 +904,33 @@ struct Core::Impl {
         Join(s);
         return s;
     }
-    // The next voice in the steal order, if the note may take it.
-    uint32_t Quietest(const Incoming& in, uint32_t except) {
+    // Takes the quietest voice at the head of the first `n` queues that `may` go.
+    template <typename May>
+    uint32_t Pop(uint32_t n, uint32_t except, May may) {
         if (!candidatesBuilt) BuildCandidates();
-        while (candidateAt < candidates.size()) {
-            const uint32_t c = candidates[candidateAt];
-            if (activePos[c] == kNone || warm[c].stamp == block || c == except) { ++candidateAt; continue; }
-            if (!MayTake(c, in)) return kNone;
-            ++candidateAt;
-            return c;
+        uint32_t best = kNone;
+        for (uint32_t i = 0u; i < n; ++i) {
+            Queue& q = queues[i];
+            for (; q.at < q.end; ++q.at) {
+                const uint32_t c = candidates[q.at];
+                if (activePos[c] != kNone && warm[c].stamp != block && c != except) break;
+            }
+            if (q.at < q.end && may(candidates[q.at]) &&
+                (best == kNone || Score(hot[candidates[q.at]]) < Score(hot[candidates[queues[best].at]])))
+                best = i;
         }
-        return kNone;
+        return best == kNone ? kNone : candidates[queues[best].at++];
+    }
+    uint32_t Quietest(const Incoming& in, uint32_t except) {
+        // Release tails and the lanes below the note's; in its own and higher
+        // ones only a voice of its key is up for it, when it is next in line.
+        const uint32_t s = Pop(1u + 2u * Lane(in.velocity), except, [&](uint32_t c) { return MayTake(c, in); });
+        const uint32_t own = keyHead[in.channel * kNoteCount + in.key];
+        if (s != kNone || own == kNone || own == except || rank[own] == 0u || !MayTake(own, in)) return s;
+        Queue& q = queues[(rank[own] - 1u) / kBuckets];
+        if (q.at >= q.end || candidates[q.at] != own) return kNone;
+        ++q.at;
+        return own;
     }
     void Evict(uint32_t s, uint32_t frame) {
         stats.steals += Units(s);
@@ -1836,17 +1856,20 @@ struct Core::Impl {
             BuildCandidates();
             if (Voices() > voiceBudget) {
                 const size_t shed = Voices() - voiceBudget;
-                for (size_t i = 0u; i < shed && candidateAt < candidates.size();) {
-                    const uint32_t s = candidates[candidateAt++];
+                for (size_t i = 0u; i < shed;) {
+                    const uint32_t s = Pop(kQueues, kNone, [](uint32_t) { return true; });
+                    if (s == kNone) break;
                     i += Units(s);
                     Release(s, 0u, true);
                 }
             }
             if (step > 1u) {
                 const size_t muted = candidates.size() - candidates.size() / step;
-                for (size_t i = candidateAt; i < candidateAt + muted && i < candidates.size(); ++i) {
-                    Touch(candidates[i]);
-                    warm[candidates[i]].mute = true;
+                for (size_t i = 0u; i < muted; ++i) {
+                    const uint32_t s = Pop(kQueues, kNone, [](uint32_t) { return true; });
+                    if (s == kNone) break;
+                    Touch(s);
+                    warm[s].mute = true;
                 }
             }
         }
@@ -1933,9 +1956,9 @@ struct Core::Impl {
         stats.rendered = uint32_t(active.size()) - following;
         stats.ghosts = uint32_t(ghosts.size());
         stats.mixed = step > 1u ? stats.active / step : stats.active;
-        lastOffered = offered;
-        lastAdmitted = admitted;
-        lastOthers = others;
+        lastOffered += offered;
+        lastAdmitted += admitted;
+        lastOthers += others;
         stats.postSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - rendered).count();
     }
     uint64_t lastOffered = 0u, lastAdmitted = 0u, lastOthers = 0u;
@@ -2280,12 +2303,27 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
     if (m.extra == 0u && launches == 0u) offs = 0u;
     if (launches + offs) m.Grow(m.active.size() + 2u * (launches + offs));
 
-    // Split at resets.
-    uint32_t from = 0u, first = 0u;
+    // Split at resets, and where notes flood the voice limit: a voice launched
+    // in a stretch cannot make room for later notes of the same stretch, so in
+    // one long stretch the first notes would keep every slot until its end.
+    m.lastOffered = m.lastAdmitted = m.lastOthers = 0u;
+    uint32_t from = 0u, first = 0u, step = 0u;
+    uint64_t started = 0u;
     for (uint32_t i = 0u; i <= count; ++i) {
         const bool end = i == count;
-        if (!end && events[i].type != RenderEventType::Reset) continue;
-        const uint32_t at = end ? frames : (std::min)(events[i].frameOffset, frames - 1u);
+        const bool reset = !end && events[i].type == RenderEventType::Reset;
+        uint32_t at = end ? frames : (std::min)(events[i].frameOffset, frames - 1u);
+        if (!end && !reset) {
+            const uint32_t before = step;
+            step = at & ~(kFloodStep - 1u);
+            const bool flood = step > before && step > from && started * kFloodShare >= m.cfg.maxVoices &&
+                               m.Voices() + 2u * started > m.cfg.maxVoices;
+            if (flood) at = step;
+            const uint32_t starts = events[i].type != RenderEventType::NoteOn || events[i].data2 == 0u ? 0u
+                                    : (std::max)(1u, uint32_t(events[i].count));
+            started = flood ? starts : started + starts;
+            if (!flood) continue;
+        }
         if (at > from) {
             float* bl[kChannelCount];
             float* br[kChannelCount];
@@ -2294,9 +2332,9 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
             m.Stretch(events + first, i - first, from, left + from, right + from,
                       at - from, busLeft ? bl : nullptr, busRight ? br : nullptr);
         }
-        if (!end) m.ResetAll();
+        if (reset) { m.ResetAll(); started = 0u; }
         from = at;
-        first = i + 1u;
+        first = reset ? i + 1u : i;
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     m.cap.Update(seconds, double(frames) / m.cfg.sampleRate, m.lastOffered, m.lastAdmitted, 0.5,
