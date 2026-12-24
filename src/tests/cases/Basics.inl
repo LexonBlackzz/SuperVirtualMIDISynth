@@ -230,7 +230,7 @@ void TestSf2FilterCutoffModulators() {
     put16(ibag, 0); put16(ibag, 0);          // global: cutoff 4335, velocity +12400
     put16(ibag, 1); put16(ibag, 1);          // keys 0-63: a CC7 modulator only
     put16(ibag, 3); put16(ibag, 2);          // keys 64-127: velocity +6000, key +600, velocity on the attack
-    put16(ibag, 7); put16(ibag, 5);
+    put16(ibag, 9); put16(ibag, 5);
     mod(imod, 0x0002u, 12400);
     mod(imod, 0x0087u, 5000);
     mod(imod, 0x0002u, 6000);
@@ -240,6 +240,7 @@ void TestSf2FilterCutoffModulators() {
     put16(igen, 8); put16(igen, 4335);
     put16(igen, 43); put16(igen, 0u | (63u << 8)); put16(igen, 53); put16(igen, 0);
     put16(igen, 43); put16(igen, 64u | (127u << 8)); put16(igen, 39); put16(igen, 20); put16(igen, 40); put16(igen, 38);
+    put16(igen, 24); put16(igen, uint16_t(int16_t(-1200))); put16(igen, 28); put16(igen, uint16_t(int16_t(-500)));
     put16(igen, 53); put16(igen, 0);
     put16(igen, 0); put16(igen, 0);
     for (int i = 0; i < 246; ++i) put16(smpl, uint16_t(int16_t(i < 200 ? 8000 : 0)));
@@ -279,6 +280,10 @@ void TestSf2FilterCutoffModulators() {
           "a velocity modulator on the attack time reaches its region");
     Check(high.keyToHold == 20 && high.keyToDecay == 38 && low.keyToDecay == 0,
           "the key's effect on hold and decay reaches its region");
+    Check(low.freqVibLfo == 3638 && high.freqVibLfo == 2438,
+          "an LFO speed counts from 8.176 Hz, which is also the default");
+    Check(high.modGen[7] == -500 && low.modGen[7] == -12000 && low.modGen[1] == 0 && low.modGen[8] == 0,
+          "the modulation envelope's times reach their region");
     Check(svms::SF2NoteOnSource(0x0102u, 60, 127) == 0.0f && svms::SF2NoteOnSource(0x0102u, 60, 0) == 1.0f &&
               svms::SF2NoteOnSource(0x0202u, 60, 0) == -1.0f && svms::SF2NoteOnSource(0x0402u, 60, 127) == 1.0f &&
               svms::SF2NoteOnSource(0x0C02u, 60, 63) == 0.0f && svms::SF2NoteOnSource(0x0C02u, 60, 64) == 1.0f,

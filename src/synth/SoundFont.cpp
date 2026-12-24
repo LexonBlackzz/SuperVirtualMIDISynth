@@ -463,6 +463,8 @@ struct ZoneGenState {
     bool hasModLfoToFilterFc;
     bool hasModEnvToFilterFc;
     bool hasModLfoToVolume;
+    int16_t modGen[12] = {-12000, 0, 0, 0, -12000, -12000, -12000, -12000, 0, -12000, 0, 0};
+    uint16_t hasModGen = 0;     // a bit per entry
     int16_t keyToHold = 0, keyToDecay = 0;
     bool hasKeyToHold = false, hasKeyToDecay = false;
     bool hasExclusiveClass;
@@ -499,7 +501,19 @@ struct ZoneGenState {
            hasExclusiveClass(false) {}
 };
 
+// `src` in place of `dst`, or on top of it.
+static void MergeModGens(ZoneGenState& dst, const ZoneGenState& src, bool add) {
+    for (int i = 0; i < 12; ++i)
+        if (src.hasModGen & (1u << i))
+            dst.modGen[i] = static_cast<int16_t>(add ? dst.modGen[i] + src.modGen[i] : src.modGen[i]);
+    dst.hasModGen |= src.hasModGen;
+}
+
 static void applyGenSet(ZoneGenState& st, const SF2Generator& gen) {
+    if (gen.genOper >= Gen_DelayModLFO && gen.genOper <= Gen_KeynumToModEnvDecay) {
+        st.modGen[gen.genOper - Gen_DelayModLFO] = static_cast<int16_t>(gen.amount);
+        st.hasModGen |= static_cast<uint16_t>(1u << (gen.genOper - Gen_DelayModLFO));
+    }
     switch (gen.genOper) {
         case Gen_KeyRange:
             st.keyLo = static_cast<uint8_t>(gen.amount & 0xFF);
@@ -715,6 +729,7 @@ static void mergeZoneInto(ZoneGenState& dst, const ZoneGenState& src) {
     if (src.hasReleaseVolEnv) { dst.releaseVolEnv = dst.hasReleaseVolEnv ? dst.releaseVolEnv + src.releaseVolEnv : src.releaseVolEnv; dst.hasReleaseVolEnv = true; }
     if (src.hasHoldVolEnv) { dst.holdVolEnv = dst.hasHoldVolEnv ? dst.holdVolEnv + src.holdVolEnv : src.holdVolEnv; dst.hasHoldVolEnv = true; }
     if (src.hasDelayVolEnv) { dst.delayVolEnv = dst.hasDelayVolEnv ? dst.delayVolEnv + src.delayVolEnv : src.delayVolEnv; dst.hasDelayVolEnv = true; }
+    MergeModGens(dst, src, false);
     if (src.hasKeyToHold) { dst.keyToHold = static_cast<int16_t>(dst.keyToHold + src.keyToHold); dst.hasKeyToHold = true; }
     if (src.hasKeyToDecay) { dst.keyToDecay = static_cast<int16_t>(dst.keyToDecay + src.keyToDecay); dst.hasKeyToDecay = true; }
     if (src.hasInitialAttenuation) { dst.initialAttenuation = static_cast<int16_t>(dst.initialAttenuation + src.initialAttenuation); dst.hasInitialAttenuation = true; }
@@ -761,6 +776,7 @@ static void overlayZone(ZoneGenState& dst, const ZoneGenState& src) {
     SVMS_OVERRIDE(releaseVolEnv, hasReleaseVolEnv)
     SVMS_OVERRIDE(holdVolEnv, hasHoldVolEnv)
     SVMS_OVERRIDE(delayVolEnv, hasDelayVolEnv)
+    MergeModGens(dst, src, false);
     SVMS_OVERRIDE(keyToHold, hasKeyToHold)
     SVMS_OVERRIDE(keyToDecay, hasKeyToDecay)
     SVMS_OVERRIDE(initialFilterFc, hasInitialFilterFc)
@@ -818,6 +834,7 @@ static void addPresetLevel(ZoneGenState& dst, const ZoneGenState& p) {
     SVMS_ADD(releaseVolEnv, hasReleaseVolEnv)
     SVMS_ADD(holdVolEnv, hasHoldVolEnv)
     SVMS_ADD(delayVolEnv, hasDelayVolEnv)
+    MergeModGens(dst, p, true);
     SVMS_ADD(keyToHold, hasKeyToHold)
     SVMS_ADD(keyToDecay, hasKeyToDecay)
     SVMS_ADD(initialFilterFc, hasInitialFilterFc)
@@ -1020,6 +1037,7 @@ static void AppendCompiledRegion(SF2Data* data, uint32_t presetIndex,
     region.releaseVolEnv = ClampEnvelopeTimecents(merged.releaseVolEnv);
     region.holdVolEnv = ClampEnvelopeTimecents(merged.holdVolEnv);
     region.delayVolEnv = ClampEnvelopeTimecents(merged.delayVolEnv);
+    std::memcpy(region.modGen, merged.modGen, sizeof(region.modGen));
     region.keyToHold = merged.keyToHold;
     region.keyToDecay = merged.keyToDecay;
     region.initialAttenuation = merged.initialAttenuation;
@@ -1045,7 +1063,8 @@ static void AppendCompiledRegion(SF2Data* data, uint32_t presetIndex,
     region.vibLfoToPitch = merged.hasVibLfoToPitch
         ? merged.vibLfoToPitch : 50;
     region.delayVibLfo = ClampEnvelopeTimecents(merged.delayVibLfo);
-    region.freqVibLfo = merged.freqVibLfo;
+    // A font counts from 8.176 Hz, the region from 1 Hz.
+    region.freqVibLfo = static_cast<int16_t>((std::min)(32767, merged.freqVibLfo + 3638));
     region.modEnvToPitch = merged.modEnvToPitch;
     region.modLfoToFilterFc = merged.modLfoToFilterFc;
     region.modEnvToFilterFc = merged.modEnvToFilterFc;

@@ -473,7 +473,7 @@ struct Core::Impl {
                    a.vibCents == b.vibCents && a.vibStep == b.vibStep && a.vibDelay == b.vibDelay &&
                    a.fa0 == b.fa0 && a.fb1 == b.fb1 && a.fb2 == b.fb2 && a.filter == b.filter &&
                    a.unrolled == b.unrolled && a.openFilter == b.openFilter && a.sharpFilter == b.sharpFilter &&
-                   a.fc == b.fc && a.q == b.q;
+                   a.fc == b.fc && a.q == b.q && std::memcmp(&a.mod, &b.mod, sizeof(a.mod)) == 0;
         };
         for (uint32_t i = 0u; i < n; ++i) {
             for (uint32_t j = i + 1u; j < n; ++j) {
@@ -554,6 +554,8 @@ struct Core::Impl {
     // Steal rank per slot (0 = never a victim, else level bucket + 1), set
     // by the mix job that rendered the voice, when it is still in cache, and
     // cleared when the plan touches the slot.
+    std::vector<Modulation> mods;       // per slot, while warm[s].mod; empty when no font modulates
+    std::vector<Modulation> ghostMods;
     std::vector<uint16_t> rank;
     std::vector<uint32_t> candidates;               // the queues end to end, each quietest first
     struct Queue { uint32_t at = 0u, end = 0u; } queues[kQueues];
@@ -580,9 +582,19 @@ struct Core::Impl {
     CoreStats stats;
 
     // ---------------------------------------------------------------- setup
+    bool Modulates() const {
+        for (uint32_t f = 0u; f < fonts.count; ++f)
+            for (uint32_t r = 0u; fonts.data[f] && r < fonts.data[f]->regionCount; ++r) {
+                const SFSampleRegion& g = fonts.data[f]->regions[r];
+                if (g.modEnvToPitch || g.modLfoToPitch || g.modLfoToVolume) return true;
+            }
+        return false;
+    }
     bool Allocate(uint32_t voices) {
         voices = (std::max)(1u, voices);
         try {
+            mods.assign(Modulates() ? voices : 0u, Modulation{});
+            ghostMods.clear();
             hot.assign(voices, Voice{});
             cold.assign(voices, VoiceCold{});
             warm.assign(voices, VoiceWarm{});
@@ -624,6 +636,7 @@ struct Core::Impl {
             cold.resize(n);
             warm.resize(n);
             if (cfg.rotationMode) rot.resize(n);
+            if (!mods.empty()) mods.resize(n);
             rank.resize(n, 0u);
             activePos.resize(n, kNone);
             std::vector<uint32_t> free;
@@ -829,6 +842,10 @@ struct Core::Impl {
         g.twin = w.twin;
         g.copies = w.copies;
         const bool touched = w.stamp == block;
+        if (w.mod) {
+            g.mod = uint32_t(ghostMods.size());
+            try { ghostMods.push_back(mods[s]); } catch (...) { g.mod = kNone; }
+        }
         g.gpuSrc = touched && w.startOrdinal != 0u ? kNone : s;   // launched this block: not on the GPU yet
         g.startFrame = touched ? w.startFrame : 0u;
         g.startOrdinal = touched ? w.startOrdinal : 0u;
@@ -989,6 +1006,8 @@ struct Core::Impl {
         c.exclusiveClass = in.exclusiveClass;
         VoiceWarm& w = warm[s];
         w.vibCents = in.vibCents; w.vibStep = in.vibStep; w.vibPhase = 0.0f; w.vibDelay = in.vibDelay;
+        w.mod = in.mod && s < mods.size();
+        if (w.mod) mods[s] = in.mod;
         w.stamp = 0u;   // a slot freed this block still holds its last voice's release
         c.part = kNone;
         if (!rot.empty()) {
@@ -1085,6 +1104,7 @@ struct Core::Impl {
         warm[p].releaseFrame = kNone;
         warm[p].fastRelease = false;
         if (warm[p].twin) ++pairs;
+        if (warm[p].mod) mods[p] = mods[s];
         cold[p] = cold[s];
         cold[p].keyPrev = cold[p].keyNext = cold[p].part = kNone;
         rank[p] = rank[s];
@@ -1536,7 +1556,7 @@ struct Core::Impl {
                 Prefetch(&warm[next]);
             }
             const uint32_t s = list[i];
-            if ((s & 0x80000000u) || warm[s].stamp == block) continue;
+            if ((s & 0x80000000u) || warm[s].stamp == block || warm[s].mod) continue;
             const Voice& v = hot[s];
             // (A release that ends this block ends at a frame of its own.)
             if (!quiet[v.channel] || !(v.target > 0.0f) || (v.stage >= kSustain && !(v.gain > 0.0f)) ||
@@ -1590,7 +1610,7 @@ struct Core::Impl {
     // when it renders for others too.  Returns false when it finished.
     bool RenderItem(Voice& v, Twin& pair, uint32_t copies, uint32_t start, uint32_t startOrd, uint32_t release, bool fast,
                     uint32_t end, uint32_t fadeLeft, bool kill, float& vibPhase, uint32_t& vibDelay,
-                    float vibCents, float vibStep, VoiceRotationState* r, bool muted, const Mix* shared,
+                    float vibCents, float vibStep, Modulation* m, VoiceRotationState* r, bool muted, const Mix* shared,
                     float* outL, float* outR, float* const* busL, float* const* busR) {
         Twin* const tw = pair ? &pair : nullptr;
         const uint32_t halves = tw ? 2u : 1u;
@@ -1599,7 +1619,11 @@ struct Core::Impl {
         ChanState st = chanStart[c];
         size_t op = 0u;
         while (op < list.size() && list[op].ordinal < startOrd) st = list[op++].state;
-        const auto mix = [&](RunArgs& a) { (shared ? *shared : MixOf(v, pair, st, copies)).To(a); };
+        float swoop = 1.0f, tremolo = 1.0f;   // what the modulation makes of pitch and level
+        const auto mix = [&](RunArgs& a) {
+            (shared ? *shared : MixOf(v, pair, st, copies)).To(a);
+            if (tremolo != 1.0f) { a.mixL *= tremolo; a.mixR *= tremolo; a.twinL *= tremolo; a.twinR *= tremolo; }
+        };
         // Low-rate tails (performance mode): a fading voice no event touches
         // this block renders every other frame (half rate: twice the step,
         // the squared release decay) or every fourth (quarter rate) into the
@@ -1618,7 +1642,7 @@ struct Core::Impl {
         // Frames the stage still counts down (UINT32_MAX: none).
         const uint32_t stageLeft = v.stage == kRelease ? v.relLeft : v.stage == kDecay ? v.left : UINT32_MAX;
         if (halfL && start == 0u && release == kNone && end >= stretchFrames && list.empty() &&
-            !r && !muted && !busL && (stretchFrames & 1u) == 0u &&
+            !r && !m && !muted && !busL && (stretchFrames & 1u) == 0u &&
             (!filtered || (v.lowFilter != UINT32_MAX && lowFilters[v.lowFilter & kLowFilterIndex].ok)) &&
             !(vibStep != 0.0f && vibCents > 0.0f && st.depth > 0.0f) &&
             lowStage && (stageLeft == UINT32_MAX || stageLeft >= 4u) &&
@@ -1698,28 +1722,41 @@ struct Core::Impl {
         float ratio = Ratio(st, v.bendScale);
         uint32_t window = 0u;
         while (true) {
-            if (!released && cursor >= release) { StartRelease(v, fast, fastReleaseFrames, fastReleaseDecay); released = true; }
+            if (!released && cursor >= release) {
+                StartRelease(v, fast, fastReleaseFrames, fastReleaseDecay);
+                released = true;
+                if (m && m->releasedAt == kNone) m->releasedAt = (std::max)(1u, m->age);
+            }
             bool changed = false;
             while (op < list.size() && list[op].frame <= cursor && cursor < stop) {
                 st = list[op++].state;
                 changed = true;
             }
-            if (changed) { ratio = Ratio(st, v.bendScale); v.step = v.baseStep * ratio; window = 0u; }
+            if (changed) { ratio = Ratio(st, v.bendScale); v.step = v.baseStep * ratio * swoop; window = 0u; }
             if (cursor >= stop) break;
             uint32_t next = stop;
             if (!released && release < next) next = release;
             if (op < list.size() && list[op].frame < next) next = list[op].frame;
+            if (m) {
+                const uint32_t grid = m->Grid(), at = m->age & ~(grid - 1u);
+                const float lfo = m->Lfo(at);
+                swoop = std::exp2((m->Envelope(at) * m->envCents + lfo * m->lfoCents) / 1200.0f);
+                tremolo = std::exp2(lfo * m->lfoOctaves);
+                v.step = v.baseStep * ratio * swoop;
+                window = 0u;
+                if (cursor + (at + grid - m->age) < next) next = cursor + (at + grid - m->age);
+            }
             // Vibrato steps the pitch once per 64-frame window while the
             // channel's depth is up; the LFO runs on either way.
             if (vib && st.depth > 0.0f) {
                 if (window == 0u) {
                     window = kVibratoWindow;
-                    v.step = VibratoStep(v.baseStep * ratio, st.depth * vibCents, vibPhase, vibDelay);
+                    v.step = VibratoStep(v.baseStep * ratio * swoop, st.depth * vibCents, vibPhase, vibDelay);
                 }
                 if (cursor + window < next) next = cursor + window;
             } else if (window != 0u) {
                 window = 0u;
-                v.step = v.baseStep * ratio;
+                v.step = v.baseStep * ratio * swoop;
             }
             a.outL = L + cursor;
             a.outR = R + cursor;
@@ -1732,10 +1769,12 @@ struct Core::Impl {
                 AdvanceLfo(vibPhase, vibDelay, vibStep, want);
                 window -= want < window ? want : window;
             }
+            if (m) m->age += want;
             if (v.stage == kDone) return false;
             (void)got;
             cursor = next;
         }
+        if (m && m->Over()) v.step = v.baseStep * ratio;
         v.level = Loud(v.gain, v.gainL, v.gainR, pair, st.mixL, st.mixR);
         if (end >= frames) return true;
         // A ghost past its end frame: fade out (or stop on a kill).
@@ -1792,7 +1831,8 @@ struct Core::Impl {
                 VoiceRotationState* r = g.rotation != kNone ? &rot[g.rotation] : nullptr;
                 const bool alive = RenderItem(g.v, g.twin, g.copies, g.startFrame, g.startOrdinal, g.releaseFrame,
                                               g.fastRelease, g.endFrame, g.fadeLeft, g.kill, g.vibPhase,
-                                              g.vibDelay, g.vibCents, g.vibStep, r, false, nullptr, outL, outR,
+                                              g.vibDelay, g.vibCents, g.vibStep, g.mod != kNone ? &ghostMods[g.mod] : nullptr,
+                                              r, false, nullptr, outL, outR,
                                               busL, busR);
                 if (!alive) g.fadeLeft = 0u, g.kill = true;
                 continue;
@@ -1808,8 +1848,10 @@ struct Core::Impl {
                              : RenderItem(hot[s], w.twin, w.copies, touched ? w.startFrame : 0u,
                                           touched ? w.startOrdinal : 0u, touched ? w.releaseFrame : kNone,
                                           touched && w.fastRelease, kNone, 0u, false, w.vibPhase, w.vibDelay,
-                                          w.vibCents, w.vibStep, r, touched && w.mute, shared, outL, outR, busL, busR);
+                                          w.vibCents, w.vibStep, w.mod ? &mods[s] : nullptr, r, touched && w.mute, shared,
+                                          outL, outR, busL, busR);
             if (!alive) { gone.push_back(s); continue; }
+            if (w.mod && mods[s].Over()) w.mod = false;
             nFollowing += lead != k;
             // Past its onset once the sample has played kHeldOnsetFrames or
             // wrapped at its loop (the position alone falls back on a wrap).
@@ -1932,6 +1974,7 @@ struct Core::Impl {
             for (uint32_t s : retired[j]) Free(s);
         Compact();
         size_t keep = 0u;
+        uint32_t keepMods = 0u;
         for (size_t i = 0u; i < ghosts.size(); ++i) {
             Ghost& g = ghosts[i];
             if (g.kill || g.fadeLeft == 0u) continue;
@@ -1945,9 +1988,11 @@ struct Core::Impl {
             g.releaseFrame = kNone;   // applied during the render
             g.endFrame = 0u;
             g.gpuSrc = GI_GHOST | uint32_t(i);
+            if (g.mod != kNone) { ghostMods[keepMods] = ghostMods[g.mod]; g.mod = keepMods++; }
             ghosts[keep++] = g;
         }
         ghosts.resize(keep);
+        ghostMods.resize(keepMods);
         gpuPrevGhosts = uint32_t(keep);
         for (uint8_t c = 0; c < kChannelCount; ++c) chan[c] = Snapshot(c);
         framesDone += frames;
@@ -2268,6 +2313,7 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
         m.ghosts.clear();
         if (m.fontsPending) {
             m.fonts = m.pendingFonts;
+            try { m.mods.assign(m.Modulates() ? m.hot.size() : 0u, Modulation{}); } catch (...) { m.mods.clear(); }
             m.launched.clear();
             m.launchedLayers.clear();
             m.unrolled.clear();

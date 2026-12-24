@@ -102,6 +102,11 @@ struct SFSampleRegion {
     SFFilterMod filterFcMods[2];
     SFFilterMod attackMod;       // note-on modulator onto the attack time
     int16_t keyToHold, keyToDecay;   // timecents per key below 60
+    // Generators 21 to 32 as the font has them: the modulation LFO's delay
+    // and speed (cents above 8.176 Hz), two unused, then the modulation
+    // envelope's delay, attack, hold, decay, sustain, release and what the
+    // key does to its hold and decay.
+    int16_t modGen[12];
 };
 
 // An SF2 modulator source (velocity, key number or none) at note-on, through

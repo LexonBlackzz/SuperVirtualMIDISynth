@@ -42,6 +42,25 @@ static float EnvelopeSeconds(int32_t timecents, float cents) {
 // (as SFZ fonts keep it), which the same slope reaches in 80 % of the time.
 constexpr float kSf2FadeTime = 9.226f / 11.5129f;
 
+float Modulation::Envelope(uint32_t at) const {
+    if (at >= releasedAt)
+        return (std::max)(0.0f, Envelope(releasedAt - 1u) - releaseStep * float(at - releasedAt));
+    if (at < delay) return 0.0f;
+    at -= delay;
+    if (at < attack)   // SF2's convex curve
+        return at == 0u ? 0.0f : (std::max)(0.0f, 1.0f + (40.0f / 96.0f) * std::log10(float(at) / float(attack)));
+    at -= attack;
+    if (at < hold) return 1.0f;
+    return (std::max)(sustain, 1.0f - decayStep * float(at - hold));
+}
+
+float Modulation::Lfo(uint32_t at) const {
+    if (at < lfoDelay) return 0.0f;
+    const double turns = double(at - lfoDelay) * double(lfoStep);
+    const float t = float(turns - std::floor(turns)) * 4.0f;
+    return t < 1.0f ? t : (t < 3.0f ? 2.0f - t : t - 4.0f);
+}
+
 uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
                          const ChannelCache& channels, const SoundCtl& ctl,
                          uint32_t sampleRate, float velocityGain, uint8_t key,
@@ -111,6 +130,23 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
         v.vibCents = float(r.vibLfoToPitch);
         v.vibStep = std::pow(2.0f, float(r.freqVibLfo) / 1200.0f) / rate;
         v.vibDelay = Frames(TimecentsToSeconds(r.delayVibLfo), rate);
+
+        Modulation& m = v.mod;
+        m.envCents = float(r.modEnvToPitch);
+        m.lfoCents = float(r.modLfoToPitch);
+        m.lfoOctaves = float(r.modLfoToVolume) / 200.0f * std::log2(10.0f);   // centibels
+        if (m) {
+            const int16_t* g = r.modGen;
+            m.lfoDelay = Frames(TimecentsToSeconds(g[0]), rate);
+            m.lfoStep = 8.176f * std::pow(2.0f, float(g[1]) / 1200.0f) / rate;
+            m.delay = Frames(TimecentsToSeconds(g[4]), rate);
+            m.attack = Frames(TimecentsToSeconds(g[5]), rate);
+            m.hold = Frames(EnvelopeSeconds(g[6], float(g[10]) * below60), rate);
+            m.decayStep = 1.0f / float((std::max)(1u, Frames(EnvelopeSeconds(g[7], float(g[11]) * below60), rate)));
+            m.sustain = 1.0f - float((std::max)(0, (std::min)(1000, int(g[8])))) / 1000.0f;
+            m.releaseStep = 1.0f / float((std::max)(1u, Frames(TimecentsToSeconds(g[9]), rate)));
+            if (m.envCents == 0.0f) m.sustain = 0.0f;
+        }
 
         const bool lowPass = r.filterType == uint8_t(FilterType::LowPass2Pole);
         // Note-on modulators (velocity, key) move the region's cutoff.

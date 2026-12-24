@@ -50,6 +50,7 @@ struct TestFont {
         r.loopStartOffset = int32_t(frames / 4u); r.loopEndOffset = int32_t(3u * frames / 4u);
         r.initialFilterFc = 13500;
         r.vibLfoToPitch = vib;
+        for (const int g : {0, 4, 5, 6, 7, 9}) r.modGen[g] = -12000;
         r.delayVibLfo = -12000;
         r.exclusiveClass = 0; r.offByClass = 0;
         d.regionCount = 1u;
@@ -1025,6 +1026,59 @@ static void VelocityMovesAttack() {
     CHECK(LevelAfterTenth(font, 60, 127) == full);
 }
 
+// The modulation envelope bends the pitch: an octave up at the start, home
+// again after its decay, and back up again never.
+static void SwoopsMoveThePitch() {
+    if (g_gpu) return;   // the GPU stage plays notes unmodulated
+    auto run = [&](uint8_t key, int16_t cents, uint32_t block, bool release = false) {
+        TestFont font(12000, true);
+        SFSampleRegion& r = font.data->regions[0];
+        r.modEnvToPitch = cents;
+        r.modGen[7] = -3986;   // decays in a tenth of a second
+        r.modGen[8] = 1000;
+        r.releaseVolEnv = 0;
+        Core core;
+        CHECK(core.Init(Config(16u), font.fonts));
+        std::vector<RenderEvent> ev = {On(key, 0u)};
+        if (release) ev.push_back(Off(key, 2000u));
+        return Play(core, ev, 14400u, block);
+    };
+    const Out swoop = run(60u, 1200, 512u), octave = run(72u, 0, 512u);
+    for (uint32_t i = 0u; i < 64u; ++i) CHECK(swoop.l[i] == octave.l[i]);
+    auto cycles = [](const Out& o, uint32_t from, uint32_t to) {
+        uint32_t n = 0u;
+        for (uint32_t i = from + 1u; i < to; ++i) n += o.l[i - 1u] < 0.0f && o.l[i] >= 0.0f;
+        return n;
+    };
+    // Cents fall in a straight line: 1.44 times the pitch on average on the way.
+    const uint32_t down = cycles(swoop, 0u, 4800u);
+    CHECK(down >= 68u && down <= 70u);
+    CHECK(cycles(swoop, 4800u, 14400u) == 96u);
+    // Whatever the block length, also across a release.
+    CHECK(MaxDiff(swoop, run(60u, 1200, 100u)) < 1e-5f);
+    CHECK(MaxDiff(run(60u, 1200, 512u, true), run(60u, 1200, 333u, true)) < 1e-5f);
+}
+
+// Tremolo: 10 dB up and down with the modulation LFO, 8.176 Hz when a font
+// does not say how fast.
+static void TremoloMovesTheLevel() {
+    if (g_gpu) return;
+    auto run = [&](int16_t depth, uint32_t block) {
+        TestFont font;
+        font.data->regions[0].modLfoToVolume = depth;
+        font.data->regions[0].modGen[0] = -12000;
+        Core core;
+        CHECK(core.Init(Config(16u), font.fonts));
+        return Play(core, {On(60u, 0u)}, 8192u, block);
+    };
+    const Out plain = run(0, 512u), tremolo = run(100, 512u);
+    const uint32_t quarter = uint32_t(48000.0f / 8.176f / 4.0f);
+    CHECK(std::fabs(Decibels(tremolo.l[quarter], plain.l[quarter]) - 10.0f) < 0.2f);
+    CHECK(std::fabs(Decibels(tremolo.l[quarter * 2u], plain.l[quarter * 2u])) < 0.2f);
+    CHECK(std::fabs(Decibels(tremolo.l[quarter * 3u], plain.l[quarter * 3u]) + 10.0f) < 0.2f);
+    CHECK(MaxDiff(tremolo, run(100, 100u)) < 1e-5f);
+}
+
 // Short loops are copied out end to end; the output must not change beyond
 // rounding, across pitches, a bend and a stolen voice's ghost.
 static void UnrolledLoopsAreExact() {
@@ -1928,6 +1982,8 @@ int main() {
         {"FadesTakeTheirTime", FadesTakeTheirTime},
         {"HighKeysFadeFaster", HighKeysFadeFaster},
         {"VelocityMovesAttack", VelocityMovesAttack},
+        {"SwoopsMoveThePitch", SwoopsMoveThePitch},
+        {"TremoloMovesTheLevel", TremoloMovesTheLevel},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
         {"StereoPairsMatchSingles", StereoPairsMatchSingles},
         {"LookAheadMatchesNextBlock", LookAheadMatchesNextBlock},

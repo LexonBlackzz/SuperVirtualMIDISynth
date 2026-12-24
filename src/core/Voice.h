@@ -9,6 +9,24 @@
 
 namespace svms::core {
 
+// A note's modulation envelope and LFO: how they move its pitch and level.
+// A function of the note's age alone, so it does not depend on the blocks.
+struct Modulation {
+    float envCents = 0.0f, lfoCents = 0.0f, lfoOctaves = 0.0f;   // at full swing; octaves of gain
+    float lfoStep = 0.0f, decayStep = 1.0f, releaseStep = 1.0f, sustain = 0.0f;
+    uint32_t lfoDelay = 0u, delay = 0u, attack = 0u, hold = 0u;
+    uint32_t age = 0u, releasedAt = UINT32_MAX;
+    explicit operator bool() const { return envCents != 0.0f || lfoCents != 0.0f || lfoOctaves != 0.0f; }
+
+    // Pitch and level step on a grid of this many frames of the note's age.
+    uint32_t Grid() const { return lfoOctaves != 0.0f ? 16u : 64u; }
+    float Envelope(uint32_t at) const;   // 0 to 1
+    float Lfo(uint32_t at) const;        // -1 to 1
+    // Nothing moves any more: the note is a plain one from here on.
+    bool Over() const { return lfoCents == 0.0f && lfoOctaves == 0.0f && sustain <= 0.0f && Envelope(age) <= 0.0f &&
+                               (releasedAt != UINT32_MAX || age >= delay + attack + hold); }
+};
+
 // Everything one region contributes to a launch, already resolved for the
 // note, velocity and channel controls at the launch frame.
 struct VoiceInit {
@@ -31,6 +49,7 @@ struct VoiceInit {
     int16_t fc = 0, q = 0;                     // the low-pass's cutoff (cents) and resonance (cB) when `filter`
     uint32_t twinStart = UINT32_MAX;           // the other half of a stereo pair (Twin), UINT32_MAX = none
     float twinL = 0.0f, twinR = 0.0f;
+    Modulation mod;
 };
 
 // The second half of a stereo pair: two layers of a note that differ only in
@@ -89,6 +108,7 @@ struct alignas(64) VoiceWarm {
     // Its events in block `stamp`.
     uint32_t stamp = 0u, startFrame = 0u, startOrdinal = 0u, releaseFrame = UINT32_MAX;
     bool fastRelease = false, mute = false;
+    bool mod = false;                   // its Modulation runs (Core::mods)
 };
 static_assert(sizeof(VoiceWarm) == 64, "one cache line");
 
@@ -113,6 +133,7 @@ struct Ghost {
     float vibCents = 0.0f, vibStep = 0.0f, vibPhase = 0.0f;
     uint32_t vibDelay = 0u;
     uint32_t rotation = UINT32_MAX;
+    uint32_t mod = UINT32_MAX;     // its Modulation in Core::ghostMods
     // GPU stage: where the ghost's record is on the GPU (GpuLayout.h ghost
     // sources); kNone = launched this block, so `v` itself is uploaded.
     uint32_t gpuSrc = UINT32_MAX;

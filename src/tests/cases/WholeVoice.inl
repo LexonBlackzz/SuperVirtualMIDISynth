@@ -100,7 +100,7 @@ void TestVibratoModulationAudible() {
         svms::sf2_build_regions(data.get());
         Check(data->regionCount == 1 &&
                   data->regions[0].vibLfoToPitch == 50 &&
-                  data->regions[0].freqVibLfo == 0,
+                  data->regions[0].freqVibLfo == 3638,   // 8.176 Hz
               "regions without vibrato generators use SF2 default modulator values");
     }
 
