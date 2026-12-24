@@ -938,6 +938,57 @@ static void VelocityMovesCutoff() {
     CHECK(MaxDiff(modded, run(4335, 0, 50)) > 0.0f);
 }
 
+// The level of a constant sample 0.1 s into a note.
+static float LevelAfterTenth(const TestFont& font, uint8_t key, uint8_t vel, bool released = false) {
+    Core core;
+    CHECK(core.Init(Config(16u), font.fonts));
+    std::vector<RenderEvent> ev = {On(key, 0u, 0, vel)};
+    if (released) ev.push_back(Off(key, 1000u));
+    return Play(core, ev, 8192u, 512u).l[released ? 5800u : 4800u];
+}
+static float Decibels(float a, float b) { return 20.0f * std::log10(a / b); }
+
+// An envelope's time is the time to -100 dB: a second long, it is at -10 after a tenth.
+static void FadesTakeTheirTime() {
+    TestFont font;
+    const float full = LevelAfterTenth(font, 60, 127);
+    font.data->regions[0].releaseVolEnv = 0;
+    CHECK(std::fabs(Decibels(LevelAfterTenth(font, 60, 127, true), full) + 10.0f) < 0.02f);
+    font.data->regions[0].decayVolEnv = 0;
+    font.data->regions[0].sustainVolEnv = 1000;
+    CHECK(std::fabs(Decibels(LevelAfterTenth(font, 60, 127), full) + 10.0f) < 0.02f);
+}
+
+// Keys above 60 hold and decay for less time, keys below for more.
+static void HighKeysFadeFaster() {
+    TestFont font;
+    const float full = LevelAfterTenth(font, 60, 127);
+    SFSampleRegion& r = font.data->regions[0];
+    r.decayVolEnv = 0;
+    r.sustainVolEnv = 1000;
+    r.keyToDecay = 100;
+    CHECK(std::fabs(Decibels(LevelAfterTenth(font, 60, 127), full) + 10.0f) < 0.02f);
+    CHECK(std::fabs(Decibels(LevelAfterTenth(font, 72, 127), full) + 20.0f) < 0.02f);
+    CHECK(std::fabs(Decibels(LevelAfterTenth(font, 48, 127), full) + 5.0f) < 0.02f);
+    r.holdVolEnv = -4800;   // a sixteenth of a second at key 60, an eighth at 48
+    r.keyToHold = 100;
+    CHECK(std::fabs(Decibels(LevelAfterTenth(font, 60, 127), full) + 3.75f) < 0.02f);
+    CHECK(LevelAfterTenth(font, 48, 127) == full);
+}
+
+// A velocity modulator on the attack: a hard hit gets there sooner.
+static void VelocityMovesAttack() {
+    TestFont font;
+    const float full = LevelAfterTenth(font, 60, 127);
+    SFSampleRegion& r = font.data->regions[0];
+    r.attackVolEnv = 0;
+    CHECK(std::fabs(LevelAfterTenth(font, 60, 127) / full - 0.1f) < 0.001f);
+    r.attackMod = SFFilterMod{0x0002u, 0u, -1200};
+    CHECK(std::fabs(LevelAfterTenth(font, 60, 127) / full - 0.2f) < 0.001f);
+    r.attackMod.amount = -4800;
+    CHECK(LevelAfterTenth(font, 60, 127) == full);
+}
+
 // Short loops are copied out end to end; the output must not change beyond
 // rounding, across pitches, a bend and a stolen voice's ghost.
 static void UnrolledLoopsAreExact() {
@@ -1836,6 +1887,9 @@ int main() {
         {"StealCutDropsTheVictim", StealCutDropsTheVictim},
         {"OpenFiltersSkipInPerformance", OpenFiltersSkipInPerformance},
         {"VelocityMovesCutoff", VelocityMovesCutoff},
+        {"FadesTakeTheirTime", FadesTakeTheirTime},
+        {"HighKeysFadeFaster", HighKeysFadeFaster},
+        {"VelocityMovesAttack", VelocityMovesAttack},
         {"NoteMergeBoundsVoices", NoteMergeBoundsVoices},
         {"StereoPairsMatchSingles", StereoPairsMatchSingles},
         {"LookAheadMatchesNextBlock", LookAheadMatchesNextBlock},

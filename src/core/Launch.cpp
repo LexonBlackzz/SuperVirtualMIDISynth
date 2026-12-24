@@ -32,6 +32,16 @@ static uint32_t Frames(float seconds, float rate) {
     return seconds > 0.0f ? uint32_t(seconds * rate) : 0u;
 }
 
+// An envelope time in seconds, moved by `cents` (key number or velocity).
+static float EnvelopeSeconds(int32_t timecents, float cents) {
+    const float tc = float(timecents) + cents;
+    return TimecentsToSeconds(int16_t((std::max)(-12000.0f, (std::min)(8000.0f, tc))));
+}
+
+// SF2 counts decay and release to -100 dB. The envelope code counts to -80
+// (as SFZ fonts keep it), which the same slope reaches in 80 % of the time.
+constexpr float kSf2FadeTime = 9.226f / 11.5129f;
+
 uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
                          const ChannelCache& channels, const SoundCtl& ctl,
                          uint32_t sampleRate, float velocityGain, uint8_t key,
@@ -50,6 +60,8 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
 
     const float rate = float(sampleRate ? sampleRate : 44100u);
     const uint32_t base = fonts.sampleBase[font];
+    const float fadeTime = data->isSfz ? 1.0f : kSf2FadeTime;
+    const float below60 = 60.0f - float(key);
     for (uint32_t i = 0u; i < count; ++i) {
         const SFSampleRegion& r = *regions[i];
         if (!sf2_validate_region(data, &r)) return 0u;
@@ -77,20 +89,20 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
         v.initialGain = velocityGain * attenuation;
         v.sustain = (std::min)(1.0f, SustainAttenuationToGain((std::max)(0.0f, float(r.sustainVolEnv))));
         v.delay = Frames(TimecentsToSeconds(r.delayVolEnv), rate);
-        v.hold = Frames(TimecentsToSeconds(r.holdVolEnv), rate);
-        float attack = TimecentsToSeconds(r.attackVolEnv);
+        v.hold = Frames(EnvelopeSeconds(r.holdVolEnv, float(r.keyToHold) * below60), rate);
+        float attack = EnvelopeSeconds(r.attackVolEnv, SF2NoteOnModCents(r.attackMod, key, velocity));
         if (ctl.attack != 0)
             attack = (std::max)(0.001f, attack) * std::pow(2.0f, float(ctl.attack) / 1200.0f);
         v.attack = attack > 0.0001f ? uint32_t(attack * rate) : 0u;
         v.attackStep = v.attack ? v.initialGain / float(v.attack) : 0.0f;
-        const float decay = TimecentsToSeconds(r.decayVolEnv);
+        const float decay = EnvelopeSeconds(r.decayVolEnv, float(r.keyToDecay) * below60) * fadeTime;
         v.decay = decay > 0.0001f ? uint32_t(decay * rate) : 0u;
         if (v.decay) {
             const float slope = -9.226f / float(v.decay);
             v.decaySlope = std::exp(slope);
             if (v.sustain > 0.0f && v.sustain < 1.0f) v.decay = uint32_t(std::log(v.sustain) / slope);
         }
-        float release = TimecentsToSeconds(r.releaseVolEnv);
+        float release = TimecentsToSeconds(r.releaseVolEnv) * fadeTime;
         if (ctl.release != 0) release *= std::pow(2.0f, float(ctl.release) / 1200.0f);
         v.releaseDecay = MakeReleaseDecay(release, sampleRate);
         v.release = MakeReleaseSamples(release, sampleRate);

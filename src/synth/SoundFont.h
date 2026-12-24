@@ -100,6 +100,8 @@ struct SFSampleRegion {
     // off_by so membership alone does not acquire SF2 self-choke semantics.
     int16_t offByClass;
     SFFilterMod filterFcMods[2];
+    SFFilterMod attackMod;       // note-on modulator onto the attack time
+    int16_t keyToHold, keyToDecay;   // timecents per key below 60
 };
 
 // An SF2 modulator source (velocity, key number or none) at note-on, through
@@ -120,13 +122,15 @@ inline float SF2NoteOnSource(uint16_t src, uint8_t key, uint8_t velocity) {
     return (src & 0x200u) ? 2.0f * y - 1.0f : y;
 }
 
+inline float SF2NoteOnModCents(const SFFilterMod& m, uint8_t key, uint8_t velocity) {
+    return m.amount == 0 ? 0.0f : float(m.amount) * SF2NoteOnSource(m.src, key, velocity) *
+                                      SF2NoteOnSource(m.amtSrc, key, velocity);
+}
+
 // Cents the region's note-on modulators add to its filter cutoff.
 inline int32_t SF2FilterFcModCents(const SFSampleRegion& r, uint8_t key, uint8_t velocity) {
     float cents = 0.0f;
-    for (const SFFilterMod& m : r.filterFcMods)
-        if (m.amount != 0)
-            cents += float(m.amount) * SF2NoteOnSource(m.src, key, velocity) *
-                     SF2NoteOnSource(m.amtSrc, key, velocity);
+    for (const SFFilterMod& m : r.filterFcMods) cents += SF2NoteOnModCents(m, key, velocity);
     return int32_t(std::lround(cents));
 }
 
