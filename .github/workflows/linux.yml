@@ -19,8 +19,12 @@ jobs:
     name: Ubuntu 18.04 binary
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # all commits: they number the build
 
       # ccache directory lives in the workspace so the container can use it.
       # Restore and save are separate steps so a failing build or test run
@@ -84,8 +88,15 @@ jobs:
           key: linux-bionic-ccache-${{ github.sha }}
 
       - name: Upload Linux binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SVMS-V3-linux-x86_64-ubuntu18.04
           path: build/SVMS-V3-linux-x86_64-ubuntu18.04.tar.gz
           if-no-files-found: error
+
+      - name: Put it on the download page
+        if: github.event_name == 'push' && github.ref == 'refs/heads/v3'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh .github/publish.sh build/SVMS-V3-linux-x86_64-ubuntu18.04.tar.gz
