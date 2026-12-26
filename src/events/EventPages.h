@@ -13,13 +13,17 @@
 #include <new>
 #include <vector>
 
-#if defined(__SSE2__) || defined(_M_X64)
-#include <emmintrin.h>
-#endif
-
 namespace svms {
 
-static constexpr uint32_t kCompiledEventPageCapacity = 8192u;
+// Events the compiler thread orders and merges at a time.
+static constexpr uint32_t kCompilerChunkEvents = 8192u;
+// One page holds a whole chunk, or half of one whose events are too far apart
+// to pack. The compiler closes a chunk whenever the ring runs empty, so many
+// pages stay part empty, but smaller pages made intake up to 25% slower: a
+// shard that gets small batches then never runs out of pages, and instead of
+// catching up in full chunks it wakes twice as often while the audio renders.
+static constexpr uint32_t kCompiledEventPageCapacity = kCompilerChunkEvents;
+static constexpr uint32_t kWideEventPageCapacity = kCompiledEventPageCapacity / 2u;
 static constexpr uint32_t kInvalidEventPage = UINT32_MAX;
 
 inline bool ScheduledEventEarlier(const ScheduledRenderEvent& a,
@@ -31,11 +35,71 @@ inline bool ScheduledEventEarlier(const ScheduledRenderEvent& a,
     return static_cast<int32_t>(a.sequence - b.sequence) < 0;
 }
 
-struct alignas(64) CompiledEventPage {
-    uint32_t count = 0u;
-    uint32_t reserved[15]{};
-    ScheduledRenderEvent events[kCompiledEventPageCapacity];
+// A queued event in 8 bytes: frame and sequence are offsets from the page's.
+struct PackedRenderEvent {
+    uint16_t frame;
+    uint16_t sequence;
+    uint8_t type, channel, data1, data2;
 };
+static_assert(sizeof(PackedRenderEvent) == 8u);
+
+struct alignas(64) CompiledEventPage {
+    static constexpr uint32_t kSequenceBias = 0x8000u;
+
+    uint32_t count;
+    uint32_t baseSequence;
+    int64_t baseFrame;
+    bool wide;   // whole 16-byte events, half as many
+    alignas(64) unsigned char payload[kCompiledEventPageCapacity * sizeof(PackedRenderEvent)];
+
+    ScheduledRenderEvent Event(uint32_t index) const noexcept {
+        ScheduledRenderEvent event;
+        if (wide) {
+            std::memcpy(&event, payload + index * sizeof(event), sizeof(event));
+            return event;
+        }
+        PackedRenderEvent packed;
+        std::memcpy(&packed, payload + index * sizeof(packed), sizeof(packed));
+        event.targetFrame = baseFrame + packed.frame;
+        event.sequence = baseSequence + packed.sequence;
+        event.type = static_cast<RenderEventType>(packed.type);
+        event.channel = packed.channel;
+        event.data1 = packed.data1;
+        event.data2 = packed.data2;
+        return event;
+    }
+
+    // Stores the first of `total` (> 0) sorted events and returns how many.
+    // Events too far apart for the offsets (more than 65535 frames, or
+    // sequences 32768 from the first) end the page; if that would leave it less
+    // than half full, it holds whole events instead. So every page but the last
+    // of a run holds at least kWideEventPageCapacity events.
+    uint32_t Fill(const ScheduledRenderEvent* events, uint32_t total) noexcept {
+        baseFrame = events[0].targetFrame;
+        baseSequence = events[0].sequence - kSequenceBias;
+        wide = false;
+        const uint32_t limit = (std::min)(total, kCompiledEventPageCapacity);
+        for (count = 0u; count < limit; ++count) {
+            const ScheduledRenderEvent& event = events[count];
+            const uint64_t frame = static_cast<uint64_t>(event.targetFrame) -
+                                   static_cast<uint64_t>(baseFrame);
+            const uint32_t sequence = event.sequence - baseSequence;
+            if ((frame | sequence) > 0xffffu) break;
+            const PackedRenderEvent packed{
+                static_cast<uint16_t>(frame), static_cast<uint16_t>(sequence),
+                static_cast<uint8_t>(event.type), event.channel, event.data1, event.data2};
+            std::memcpy(payload + count * sizeof(packed), &packed, sizeof(packed));
+        }
+        if (count < limit && count < kWideEventPageCapacity) {
+            wide = true;
+            count = (std::min)(total, kWideEventPageCapacity);
+            std::memcpy(payload, events, count * sizeof(ScheduledRenderEvent));
+        }
+        return count;
+    }
+};
+static_assert(sizeof(ScheduledRenderEvent) * kWideEventPageCapacity <=
+              sizeof(PackedRenderEvent) * kCompiledEventPageCapacity);
 
 // Stable allocation-free radix ordering for one compiler page. targetFrame is
 // the primary key and the modular ingress sequence is the equal-frame key.
@@ -210,7 +274,7 @@ public:
             sizeof(CompiledEventPage) * static_cast<size_t>(pageCount),
             std::align_val_t{64}, std::nothrow));
         scratch_ = static_cast<ScheduledRenderEvent*>(::operator new(
-            sizeof(ScheduledRenderEvent) * kCompiledEventPageCapacity,
+            sizeof(ScheduledRenderEvent) * kCompilerChunkEvents * 2u,
             std::align_val_t{64}, std::nothrow));
         if (!pages_ || !scratch_ || !ready_.ConfigureCapacity(pageCount) ||
             !recycled_.ConfigureCapacity(pageCount)) {
@@ -227,7 +291,7 @@ public:
         compilerFreeTop_ = pageCount;
         for (uint32_t i = 0u; i < pageCount; ++i) {
             // Header only: constructing the page would zero-fill its whole
-            // 128 KiB event array and make every page resident up front.
+            // event array and make every page resident up front.
             // Pages are fully written by the compiler before being read.
             pages_[i].count = 0u;
             compilerFree_[i] = pageCount - 1u - i;
@@ -244,12 +308,11 @@ public:
         return true;
     }
 
-    bool PublishFromCompiler(uint32_t pageIndex, uint32_t count) noexcept {
-        if (pageIndex >= pageCount_ || count == 0u ||
-            count > kCompiledEventPageCapacity) {
-            return false;
-        }
-        pages_[pageIndex].count = count;
+    // Publishes a page that Fill has written.
+    bool PublishFromCompiler(uint32_t pageIndex) noexcept {
+        if (pageIndex >= pageCount_ || pages_[pageIndex].count == 0u) return false;
+        // Once pushed, the audio thread may already have recycled the page.
+        const uint32_t count = pages_[pageIndex].count;
         if (!ready_.Push(pageIndex)) return false;
         readyEventCount_.fetch_add(count, std::memory_order_release);
         const uint32_t pagesReady = ready_.Size();
@@ -285,6 +348,8 @@ public:
     const CompiledEventPage& Page(uint32_t index) const noexcept {
         return pages_[index];
     }
+    // The compiler thread's own: where it builds a chunk, and room to sort it.
+    ScheduledRenderEvent* ChunkStage() noexcept { return scratch_ + kCompilerChunkEvents; }
     ScheduledRenderEvent* SortScratch() noexcept { return scratch_; }
     uint32_t PageCount() const noexcept { return pageCount_; }
     uint32_t StorageEventCapacity() const noexcept {
@@ -303,10 +368,6 @@ public:
 
 private:
     void ReleaseStorage() noexcept {
-        if (pages_) {
-            for (uint32_t i = 0u; i < pageCount_; ++i)
-                pages_[i].~CompiledEventPage();
-        }
         ::operator delete(pages_, std::align_val_t{64});
         ::operator delete(scratch_, std::align_val_t{64});
         pages_ = nullptr;
@@ -330,9 +391,20 @@ private:
 
 // Audio-thread-owned k-way merge over immutable compiler pages. Tree leaves
 // hold page cursors, and internal nodes hold the page whose current head wins.
-// Future payloads remain where the compiler wrote them.
+// Future payloads remain where the compiler wrote them; a cursor keeps its
+// head's key, so comparing pages does not touch them.
 class PagedEventScheduler {
 public:
+    // Consecutive events of one page.
+    struct Run {
+        const CompiledEventPage* page = nullptr;
+        uint32_t offset = 0u;
+        uint32_t count = 0u;
+        ScheduledRenderEvent operator[](uint32_t i) const noexcept {
+            return page->Event(offset + i);
+        }
+    };
+
     bool Configure(CompiledEventPagePool* pool,
                    uint32_t eventCapacity) noexcept {
         pool_ = pool;
@@ -368,45 +440,28 @@ public:
         if (!pool_ || freeTop_ == 0u) return false;
         uint32_t pageIndex = kInvalidEventPage;
         if (!pool_->TakeReadyForAudio(pageIndex)) return false;
+        return ImportPage(pageIndex);
+    }
+
+    // Audio thread: schedule a page it holds (one from the ready queue, or one
+    // it filled itself). A page that does not fit is recycled: that needs more
+    // events than the pool has room for, so normal operation cannot reach it.
+    bool ImportPage(uint32_t pageIndex) noexcept {
+        if (!pool_) return false;
         const uint32_t count = pool_->Page(pageIndex).count;
-        if (count == 0u || size_ + count > capacity_) {
-            // A page can be temporarily refused only when logical scheduled
-            // capacity is exhausted. It remains safe to recycle because the
-            // pool itself is sized from that same capacity plus two pages;
-            // normal operation cannot reach this branch.
+        if (count == 0u || freeTop_ == 0u || size_ + count > capacity_) {
             pool_->RecycleFromAudio(pageIndex);
             return false;
         }
         const uint32_t slot = freeSlots_[--freeTop_];
-        cursors_[slot] = {pageIndex, 0u, count, true};
+        cursors_[slot] = {};
+        cursors_[slot].pageIndex = pageIndex;
+        cursors_[slot].count = count;
+        cursors_[slot].head = pool_->Page(pageIndex).Event(0u);
         size_ += count;
         highWater_ = (std::max)(highWater_, size_);
         ++activePages_;
         UpdateLeaf(slot);
-        // The payload was written by the compiler moments ago and is still
-        // likely L3-resident; pull its head lines in while the tree update
-        // retires so the first dispatch scan does not stall.
-        PrefetchPageHead(pageIndex);
-        return true;
-    }
-
-    // Audio thread: schedule a page the audio thread itself holds (sorted, its
-    // `count` events), without going through the ready queue. A page that does
-    // not fit is recycled, as ImportReadyPage does.
-    bool ImportPage(uint32_t pageIndex, uint32_t count) noexcept {
-        if (!pool_ || count == 0u || freeTop_ == 0u ||
-            size_ + count > capacity_) {
-            if (pool_) pool_->RecycleFromAudio(pageIndex);
-            return false;
-        }
-        pool_->Page(pageIndex).count = count;
-        const uint32_t slot = freeSlots_[--freeTop_];
-        cursors_[slot] = {pageIndex, 0u, count, true};
-        size_ += count;
-        highWater_ = (std::max)(highWater_, size_);
-        ++activePages_;
-        UpdateLeaf(slot);
-        PrefetchPageHead(pageIndex);
         return true;
     }
 
@@ -417,92 +472,49 @@ public:
     }
 
     bool PopBefore(int64_t endFrame, ScheduledRenderEvent& out) noexcept {
-        const ScheduledRenderEvent* run = nullptr;
-        if (PeekRunBefore(endFrame, 1u, run) == 0u) return false;
-        out = *run;
+        const Run run = PeekRunBefore(endFrame, 1u);
+        if (run.count == 0u) return false;
+        out = run[0u];
         ConsumeRun(1u);
         return true;
     }
 
-    // Direct-dispatch fast path for the common case: the tree root strictly
-    // owns every event before endFrame because every OTHER active page head
-    // already sits at or past endFrame. The whole block's events are then a
-    // contiguous slice of one immutable payload — no merge-tree traffic and
-    // no cross-page comparisons. Returns false (touching nothing) when
-    // another page interleaves into the block or no event is due; the caller
-    // then falls back to PeekRunBefore/ConsumeRun, which remain the exact
-    // semantic contract. Dispatch the returned slice, then ConsumeRun once.
-    bool ExclusiveRunBefore(int64_t endFrame, uint32_t maximumCount,
-                            const ScheduledRenderEvent*& events,
-                            uint32_t& runCount) noexcept {
-        events = nullptr;
-        runCount = 0u;
-        if (tree_.empty() || maximumCount == 0u) return false;
+    // The longest contiguous prefix of the winning page (at most
+    // `maximumCount`) that is due before `endFrame` and ahead of every other
+    // page head. Consumers walk the immutable payload directly and then update
+    // the tree once for the entire run (ConsumeRun).
+    Run PeekRunBefore(int64_t endFrame, uint32_t maximumCount) const noexcept {
+        if (tree_.empty() || maximumCount == 0u) return {};
         const uint32_t slot = tree_[1u];
-        if (slot == kInvalidEventPage) return false;
+        if (slot == kInvalidEventPage) return {};
         const PageCursor& cursor = cursors_[slot];
-        const CompiledEventPage& page = pool_->Page(cursor.pageIndex);
-        if (page.events[cursor.offset].targetFrame >= endFrame) return false;
-        for (uint32_t s = 0u; s < cursors_.size(); ++s) {
-            if (s == slot || !cursors_[s].active) continue;
-            const PageCursor& other = cursors_[s];
-            // Short-circuit on the first interleaving page head.
-            if (pool_->Page(other.pageIndex).events[other.offset]
-                    .targetFrame < endFrame) {
-                return false;
-            }
-        }
-        const uint32_t available = cursor.count - cursor.offset;
-        const uint32_t limit = (std::min)(available, maximumCount);
-        uint32_t count = 0u;
-        const ScheduledRenderEvent* begin = page.events + cursor.offset;
-        while (count < limit && begin[count].targetFrame < endFrame) ++count;
-        if (count == 0u) return false;
-        events = begin;
-        runCount = count;
-        return true;
-    }
-
-    // Return the longest contiguous prefix of the current winning page that
-    // remains ahead of every other page head. Consumers can walk the immutable
-    // payload directly and then update the tree once for the entire run.
-    uint32_t PeekRunBefore(int64_t endFrame, uint32_t maximumCount,
-                           const ScheduledRenderEvent*& events) const noexcept {
-        events = nullptr;
-        if (tree_.empty() || maximumCount == 0u) return 0u;
-        const uint32_t slot = tree_[1u];
-        if (slot == kInvalidEventPage) return 0u;
-        const PageCursor& cursor = cursors_[slot];
-        const CompiledEventPage& page = pool_->Page(cursor.pageIndex);
-        if (page.events[cursor.offset].targetFrame >= endFrame) return 0u;
+        if (cursor.head.targetFrame >= endFrame) return {};
 
         uint32_t runner = kInvalidEventPage;
-        uint32_t node = leafCount_ + slot;
-        while (node > 1u) {
-            const uint32_t sibling = node ^ 1u;
-            runner = BetterSlot(runner, tree_[sibling]);
-            node >>= 1u;
-        }
-        const ScheduledRenderEvent* runnerEvent = nullptr;
-        if (runner != kInvalidEventPage) {
-            const PageCursor& other = cursors_[runner];
-            runnerEvent = &pool_->Page(other.pageIndex).events[other.offset];
-        }
+        for (uint32_t node = leafCount_ + slot; node > 1u; node >>= 1u)
+            runner = BetterSlot(runner, tree_[node ^ 1u]);
 
-        const uint32_t available = cursor.count - cursor.offset;
-        const uint32_t limit = (std::min)(available, maximumCount);
-        uint32_t count = 0u;
-        const ScheduledRenderEvent* begin = page.events + cursor.offset;
-        while (count < limit && begin[count].targetFrame < endFrame &&
-               (!runnerEvent ||
-                ScheduledEventEarlier(begin[count], *runnerEvent))) {
-            ++count;
+        Run run{&pool_->Page(cursor.pageIndex), cursor.offset, 1u};
+        // A page is in order, so "due and ahead" holds up to some event and not
+        // after it: step on in doubling strides, then halve them. The head
+        // itself always counts, also when it ties with the runner.
+        const uint32_t limit = (std::min)(cursor.count - cursor.offset, maximumCount);
+        for (uint32_t stride = 1u; stride != 0u;) {
+            bool taken = run.count + stride <= limit;
+            if (taken) {
+                const ScheduledRenderEvent last = run[run.count + stride - 1u];
+                taken = last.targetFrame < endFrame &&
+                    (runner == kInvalidEventPage ||
+                     ScheduledEventEarlier(last, cursors_[runner].head));
+            }
+            if (taken) {
+                run.count += stride;
+                stride <<= 1u;
+            } else {
+                stride >>= 1u;
+            }
         }
-        // The root always wins against the runner, including the equal-key
-        // deterministic left-page tie, so at least its head is consumable.
-        if (count == 0u) count = 1u;
-        events = begin;
-        return count;
+        return run;
     }
 
     void ConsumeRun(uint32_t count) noexcept {
@@ -516,13 +528,14 @@ public:
         size_ -= count;
         if (cursor.offset == cursor.count) {
             const uint32_t pageIndex = cursor.pageIndex;
-            cursor = PageCursor{};
+            cursor.pageIndex = kInvalidEventPage;
             freeSlots_[freeTop_++] = slot;
             --activePages_;
             UpdateLeaf(slot);
             const bool recycled = pool_->RecycleFromAudio(pageIndex);
             (void)recycled;
         } else {
+            cursor.head = pool_->Page(cursor.pageIndex).Event(cursor.offset);
             UpdateLeaf(slot);
         }
     }
@@ -535,7 +548,7 @@ public:
     void Reset() noexcept {
         if (pool_) {
             for (PageCursor& cursor : cursors_) {
-                if (cursor.active)
+                if (cursor.pageIndex != kInvalidEventPage)
                     pool_->RecycleFromAudio(cursor.pageIndex);
             }
         }
@@ -555,36 +568,18 @@ private:
         uint32_t pageIndex = kInvalidEventPage;
         uint32_t offset = 0u;
         uint32_t count = 0u;
-        bool active = false;
+        ScheduledRenderEvent head{};
     };
-
-#if defined(__SSE2__) || defined(_M_X64)
-    void PrefetchPageHead(uint32_t pageIndex) noexcept {
-        const CompiledEventPage& page = pool_->Page(pageIndex);
-        _mm_prefetch(reinterpret_cast<const char*>(&page.events[0]),
-                     _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(&page.events[0]) + 64,
-                     _MM_HINT_T0);
-    }
-#else
-    void PrefetchPageHead(uint32_t) noexcept {}
-#endif
 
     uint32_t BetterSlot(uint32_t a, uint32_t b) const noexcept {
         if (a == kInvalidEventPage) return b;
         if (b == kInvalidEventPage) return a;
-        const PageCursor& ca = cursors_[a];
-        const PageCursor& cb = cursors_[b];
-        const ScheduledRenderEvent& ea =
-            pool_->Page(ca.pageIndex).events[ca.offset];
-        const ScheduledRenderEvent& eb =
-            pool_->Page(cb.pageIndex).events[cb.offset];
-        return ScheduledEventEarlier(eb, ea) ? b : a;
+        return ScheduledEventEarlier(cursors_[b].head, cursors_[a].head) ? b : a;
     }
 
     void UpdateLeaf(uint32_t slot) noexcept {
         uint32_t node = leafCount_ + slot;
-        tree_[node] = cursors_[slot].active ? slot : kInvalidEventPage;
+        tree_[node] = cursors_[slot].pageIndex != kInvalidEventPage ? slot : kInvalidEventPage;
         while (node > 1u) {
             node >>= 1u;
             tree_[node] = BetterSlot(tree_[node << 1u],

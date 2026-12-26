@@ -304,7 +304,7 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
     // With the event compiler, pre-compiled pages are imported into the paged
     // scheduler; without it the loop below pops and compiles raw ingress here.
     const uint32_t importedPages = self->useEventCompiler_
-        ? self->FlushDirectPage() + self->pagedScheduler_.ImportAllReady()
+        ? self->FlushDirectStage() + self->pagedScheduler_.ImportAllReady()
         : 0u;
     if (self->useEventCompiler_) {
         self->telemetry_.scheduledHighWater = (std::max)(
@@ -587,21 +587,9 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
     };
     if (self->useEventCompiler_) {
         for (;;) {
-            const ScheduledRenderEvent* run = nullptr;
-            uint32_t runCount = 0u;
-            // Direct-dispatch fast path: when the merge root exclusively
-            // owns everything due before this block's end, read the events
-            // straight from the immutable payload — no tree walk and no
-            // cross-page comparisons. The merge loop below remains the
-            // exact fallback whenever another page interleaves.
-            if (!self->pagedScheduler_.ExclusiveRunBefore(
-                    self->virtualRenderSample_ + numFrames,
-                    eventBudget - examinedCount, run, runCount)) {
-                runCount = self->pagedScheduler_.PeekRunBefore(
-                    self->virtualRenderSample_ + numFrames,
-                    eventBudget - examinedCount, run);
-                if (runCount == 0u) break;
-            }
+            const PagedEventScheduler::Run run = self->pagedScheduler_.PeekRunBefore(
+                self->virtualRenderSample_ + numFrames, eventBudget - examinedCount);
+            if (run.count == 0u) break;
             // Runs are frame-ordered, so late events come first. Only late
             // events that are actually dispatched count against the cap:
             // obsolete note-ons skipped by admitScheduled cost nothing
@@ -613,20 +601,21 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
             // cap while the render sat half idle and the host waited on a
             // full ingress ring. They stay bounded by the event budget.
             uint32_t taken = 0u;
-            for (; taken < runCount; ++taken) {
-                if (run[taken].targetFrame < self->virtualRenderSample_) {
-                    const bool counts = run[taken].type != RenderEventType::NoteOff &&
-                                        run[taken].type != RenderEventType::StaleNoteOffBatch;
+            for (; taken < run.count; ++taken) {
+                const ScheduledRenderEvent event = run[taken];
+                if (event.targetFrame < self->virtualRenderSample_) {
+                    const bool counts = event.type != RenderEventType::NoteOff &&
+                                        event.type != RenderEventType::StaleNoteOffBatch;
                     if (counts && lateDispatched >= lateBudget) break;
                     const uint32_t before = admittedThisBlock;
-                    admitScheduled(run[taken]);
+                    admitScheduled(event);
                     if (counts) lateDispatched += admittedThisBlock - before;
                 } else {
-                    admitScheduled(run[taken]);
+                    admitScheduled(event);
                 }
             }
             self->pagedScheduler_.ConsumeRun(taken);
-            if (taken < runCount || examinedCount == eventBudget) break;
+            if (taken < run.count || examinedCount == eventBudget) break;
         }
     } else {
         ScheduledRenderEvent scheduledOut{};

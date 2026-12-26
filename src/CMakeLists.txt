@@ -2017,6 +2017,12 @@ if(SVMS_BUILD_TESTS)
         target_include_directories(svms_v3_direct_ingest_test PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME svms_v3_direct_ingest COMMAND svms_v3_direct_ingest_test)
+        add_executable(svms_v3_event_pages_test tests/EventPagesTest.cpp)
+        target_compile_definitions(svms_v3_event_pages_test PRIVATE
+            NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+        target_include_directories(svms_v3_event_pages_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME svms_v3_event_pages COMMAND svms_v3_event_pages_test)
         # Needs a live audio device (set SVMS_TEST_CONFIG_PATH to a master_volume 0 config); not a ctest.
         add_executable(svms_v3_direct_e2e tests/DirectE2E.cpp)
         target_compile_definitions(svms_v3_direct_e2e PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)

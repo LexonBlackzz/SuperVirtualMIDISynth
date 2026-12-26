@@ -367,19 +367,13 @@ bool Driver::Initialize() {
                                         uint32_t blockCapacity) -> bool {
         if (!midiIngress_.ConfigureCapacity(ringCapacity)) return false;
         if (!compiledPages_.ConfigureCapacity(ringCapacity)) return false;
-        directState_.store(0u, std::memory_order_relaxed);
+        ResetDirectStages();
         if (!pagedScheduler_.Configure(&compiledPages_, ringCapacity))
             return false;
-        try {
-            eventScheduler_.ConfigureCapacity(ringCapacity);
-        } catch (...) {
-            return false;
-        }
         // A block dispatches only what the scheduler holds, so a buffer
         // larger than its capacity is never written past that point.
         const uint32_t actualBlockCapacity = (std::min)(
-            blockCapacity, (std::max)(pagedScheduler_.Capacity(),
-                                      eventScheduler_.Capacity()));
+            blockCapacity, pagedScheduler_.Capacity());
         if (static_cast<size_t>(actualBlockCapacity) >
             (std::numeric_limits<size_t>::max)() / sizeof(svms::RenderEvent)) {
             return false;
@@ -856,6 +850,16 @@ bool Driver::Initialize() {
     }
 #endif
 
+    // Only without a compiler thread does the callback keep events here itself.
+    if (!useEventCompiler_) {
+        try {
+            eventScheduler_.ConfigureCapacity(cfg.eventRingCapacity);
+        } catch (...) {
+            LOG("FAILED: Could not allocate the event scheduler");
+            return false;
+        }
+    }
+
     initialized = true;
     parked_ = false;
     LOG("Initialize SUCCESS");
@@ -966,7 +970,7 @@ void Driver::Shutdown() {
     midiIngress_.DrainAvailable();
     fastOwnerThreadId_.store(0u, std::memory_order_relaxed);
     pagedScheduler_.Reset();
-    directState_.store(0u, std::memory_order_relaxed);
+    ResetDirectStages();
     eventScheduler_.Reset();
     scheduledSizePublished_.store(0, std::memory_order_release);
     if (eventBuffer) {

@@ -79,7 +79,7 @@ public:
 
 private:
     static constexpr uint32_t kChannels = 16u;
-    // A compiler page holds 8192 events, so a run never has more than 8192
+    // A compiler chunk holds 8192 events, so a run never has more than 8192
     // distinct keys; twice that keeps the open-addressing probe short.
     static constexpr uint32_t kSlotCount = 16384u;
 
@@ -264,7 +264,7 @@ private:
     bool hoist_ = true;
 };
 
-// How far a fold may reach back in a player's batch: the page the compiler
+// How far a fold may reach back in a player's batch: the chunk the compiler
 // thread merges. The order of note-ons decides which of them fit under the
 // voice limit, so a copy never moves further ahead than it does there.
 inline constexpr uint32_t kBatchFoldReach = 8192u;

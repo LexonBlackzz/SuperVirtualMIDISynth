@@ -54,7 +54,7 @@ struct RenderEvent {
     uint32_t count = 1u;
 };
 
-// A merged note-on travels through the 16-byte scheduled-event pages as a
+// A merged note-on travels through the scheduled-event pages as a
 // NoteOn whose type byte carries the count: kMergedNoteOnTypeBase + count - 2.
 // Any consumer that does not know the encoding sees an unknown event type and
 // ignores it, so a missed consumer drops the note rather than misreading it.

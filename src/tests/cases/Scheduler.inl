@@ -268,7 +268,7 @@ void TestPagedSchedulerOrderingAndRecycling() {
         uint32_t pageIndex = svms::kInvalidEventPage;
         Check(pool.AcquireForCompiler(pageIndex),
               "compiler obtains a free immutable page");
-        auto& page = pool.Page(pageIndex);
+        svms::ScheduledRenderEvent* chunk = pool.ChunkStage();
         for (uint32_t i = 0u; i < pageEvents; ++i) {
             svms::ScheduledRenderEvent event{};
             const uint32_t logicalSequence = pageNumber * pageEvents + i;
@@ -277,11 +277,12 @@ void TestPagedSchedulerOrderingAndRecycling() {
                 (logicalSequence * 97u + pageNumber * 13u) % 41u) - 9;
             event.channel = static_cast<uint8_t>(logicalSequence & 15u);
             event.data1 = static_cast<uint8_t>(logicalSequence & 127u);
-            page.events[i] = event;
+            chunk[i] = event;
             expected.push_back(event);
         }
-        svms::SortCompiledEventPage(page.events, pool.SortScratch(), pageEvents);
-        Check(pool.PublishFromCompiler(pageIndex, pageEvents),
+        svms::SortCompiledEventPage(chunk, pool.SortScratch(), pageEvents);
+        Check(pool.Page(pageIndex).Fill(chunk, pageEvents) == pageEvents &&
+                  pool.PublishFromCompiler(pageIndex),
               "compiler publishes one sorted immutable page");
     }
 

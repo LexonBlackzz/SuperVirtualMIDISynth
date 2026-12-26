@@ -158,7 +158,9 @@ private:
 // (stored = sequence - index), so all-zero memory is a valid empty ring.
 // The storage comes straight from the OS zero-page allocator and is never
 // touched at configure time: resident memory follows what has actually been
-// used, not the configured capacity.
+// used, not the configured capacity. On Windows it is only address space until
+// the first push: a player that sends from one thread uses FastProducerRing and
+// never needs these.
 template <typename T>
 class DynamicMPSCQueue {
     static_assert(std::is_trivially_copyable_v<T>);
@@ -198,6 +200,7 @@ public:
             static_cast<unsigned char*>(block) + color);
         Release();
         block_ = block;
+        blockBytes_ = sizeof(Cell) * static_cast<size_t>(rounded) + 4096u;
         cells_ = replacement;
         capacity_ = rounded;
         capacityMask_ = rounded - 1u;
@@ -207,7 +210,7 @@ public:
     }
 
     bool TryPush(const T& value) noexcept {
-        if (!cells_) return false;
+        if (!Backed()) return false;
         uint64_t position = enqueue_.load(std::memory_order_relaxed);
         for (;;) {
             const uint64_t index = position & capacityMask_;
@@ -236,7 +239,7 @@ public:
 
     bool TryPushBatch(const T* values, uint32_t count) noexcept {
         if (count == 0u) return true;
-        if (!cells_ || !values || count > capacity_) return false;
+        if (!values || count > capacity_ || !Backed()) return false;
         uint64_t position = enqueue_.load(std::memory_order_relaxed);
         for (;;) {
             bool retry = false;
@@ -273,7 +276,7 @@ public:
     }
 
     bool TryPop(T& value) noexcept {
-        if (!cells_) return false;
+        if (!backed_.load(std::memory_order_acquire)) return false;
         const uint64_t position = dequeue_.load(std::memory_order_relaxed);
         const uint64_t index = position & capacityMask_;
         Cell& cell = cells_[static_cast<size_t>(index)];
@@ -300,15 +303,27 @@ public:
     uint32_t CapacityValue() const noexcept { return capacity_; }
 
 private:
-    // Zero-filled, demand-paged, >= 64-byte aligned. Cell is trivially
+    // Zero-filled once Backed, demand-paged, >= 64-byte aligned. Cell is trivially
     // copyable with an all-zero valid state, so no construction is needed.
     static void* AllocateZeroed(size_t bytes) noexcept {
 #ifdef _WIN32
-        return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT,
-                            PAGE_READWRITE);
+        return VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_READWRITE);
 #else
         return std::calloc(1u, bytes);
 #endif
+    }
+    // Producers: puts memory behind the storage at the first push. Several may
+    // do it at once: committing twice changes nothing. Without memory the push
+    // fails like one into a full queue, and the next one tries again.
+    bool Backed() noexcept {
+        if (backed_.load(std::memory_order_acquire)) return true;
+        if (!cells_) return false;
+#ifdef _WIN32
+        if (!VirtualAlloc(block_, blockBytes_, MEM_COMMIT, PAGE_READWRITE))
+            return false;
+#endif
+        backed_.store(true, std::memory_order_release);
+        return true;
     }
     static void FreeZeroed(void* p) noexcept {
 #ifdef _WIN32
@@ -319,13 +334,16 @@ private:
     }
 
     void Release() noexcept {
+        backed_.store(false, std::memory_order_relaxed);
         FreeZeroed(block_);
         block_ = nullptr;
         cells_ = nullptr;
         capacity_ = 0u;
     }
 
+    std::atomic<bool> backed_{false};
     void* block_ = nullptr;
+    size_t blockBytes_ = 0u;
     Cell* cells_ = nullptr;
     uint32_t capacity_ = 0u;
     uint32_t capacityMask_ = 0u;
