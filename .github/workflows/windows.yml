@@ -3,7 +3,7 @@ name: Windows
 on:
   workflow_dispatch:
   push:
-    branches: [v3, main]
+    branches: [v4.5]
     paths:
       - ".github/workflows/windows.yml"
       - "build.bat"
@@ -20,10 +20,40 @@ jobs:
   windows-x64:
     name: Windows x64 Release
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    permissions:
+      contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # all commits: they number the build
+
+      # Without nvcc and glslc, build.bat makes a DLL that can't use the GPU, and says so only in passing.
+      - name: Get the compilers for the GPU kernels
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/gpu/cuda" "$RUNNER_TEMP/gpu/vulkan/Include" "$RUNNER_TEMP/gpu/vulkan/Bin"
+          cd "$RUNNER_TEMP/gpu"
+          nvidia=https://developer.download.nvidia.com/compute/cuda/redist
+          curl -sSf --retry 5 $nvidia/redistrib_13.4.3.json -o all.json
+          for part in cuda_nvcc cuda_crt cuda_cudart libnvvm; do
+            path=$(jq -r ".$part[\"windows-x86_64\"].relative_path" all.json | tr -d '\r')
+            sum=$(jq -r ".$part[\"windows-x86_64\"].sha256" all.json | tr -d '\r')
+            curl -sSf --retry 5 "$nvidia/$path" -o part.zip
+            echo "$sum *part.zip" | sha256sum -c
+            7z x -opart part.zip > /dev/null
+            cp -r part/*/. cuda/
+            rm -r part part.zip
+          done
+          /c/msys64/usr/bin/pacman -Sy --noconfirm mingw-w64-ucrt-x86_64-shaderc mingw-w64-ucrt-x86_64-vulkan-headers
+          # (only these: Visual Studio must not see MinGW's other headers)
+          cp -r /c/msys64/ucrt64/include/{vulkan,vk_video} vulkan/Include/
+          cp /c/msys64/ucrt64/bin/{glslc.exe,*.dll} vulkan/Bin/
+          echo "CUDA_PATH=$(cygpath -m "$PWD/cuda")" >> "$GITHUB_ENV"
+          echo "VULKAN_SDK=$(cygpath -m "$PWD/vulkan")" >> "$GITHUB_ENV"
+          cuda/bin/nvcc.exe --version | tail -2
+          vulkan/Bin/glslc.exe --version | head -1
 
       # Compiler cache backed by the GitHub Actions cache. With a launcher set,
       # CMake switches Release to /Z7 and drops the driver PCH (both needed for
@@ -39,13 +69,41 @@ jobs:
           CMAKE_CXX_COMPILER_LAUNCHER: sccache
         run: call build.bat
 
+      - name: Is GPU support in it?
+        shell: bash
+        run: |
+          grep -E "^SVMS_(NVCC|BIN2C|GLSLC|VULKAN_INCLUDE):" build/V3/CMakeCache.txt
+          ! grep -E "^SVMS_(NVCC|BIN2C|GLSLC|VULKAN_INCLUDE):.*NOTFOUND" build/V3/CMakeCache.txt
+
       - name: Run tests
         shell: pwsh
         run: ctest --test-dir build/V3 --output-on-failure
 
       - name: Upload Windows binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SVMS-V3-windows-x64
           path: build/V3/bin/
           if-no-files-found: error
+
+      - name: Pack what people need
+        shell: bash
+        run: |
+          mkdir download
+          cp build/V3/bin/winmm.dll download/SuperVirtualMIDISynth_V4_x64.dll
+          cp build/V3/bin/{SVMSConfigurator,svms_v3_render}.exe download/
+          (cd download && 7z a ../SuperVirtualMIDISynth_V4_windows_x64.zip . > /dev/null)
+          ls -l download *.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SuperVirtualMIDISynth_V4_windows_x64
+          path: download/
+          if-no-files-found: error
+
+      - name: Put it on the download page
+        if: github.event_name == 'push' && github.ref == 'refs/heads/v4.5'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh .github/publish.sh SuperVirtualMIDISynth_V4_windows_x64.zip
