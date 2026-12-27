@@ -9,8 +9,9 @@ built-in synth, with no code changes. Programs that want more control can use
 the native SVMS API, a KDMAPI-compatible facade, or a pluggable backend router.
 
 V3 is under active development. Interfaces, configuration fields and audio
-behavior may change before the first stable release, and there are no official
-binary releases yet. Build it from source.
+behavior may change before the first stable release. The newest build is always at
+[latest-build-v4](https://github.com/LexonBlackzz/SuperVirtualMIDISynth/releases/tag/latest-build-v4)
+(the Linux one has no GPU rendering), or build it from source.
 
 ## Features
 
