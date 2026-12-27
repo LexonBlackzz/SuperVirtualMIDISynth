@@ -91,7 +91,7 @@ jobs:
         run: |
           mkdir download
           cp build/V3/bin/winmm.dll download/SuperVirtualMIDISynth_V4_x64.dll
-          cp build/V3/bin/{SVMSConfigurator,svms_v3_render}.exe download/
+          cp build/V3/bin/{SVMSAPI.dll,SVMSConfigurator.exe,svms_v3_render.exe} download/
           (cd download && 7z a ../SuperVirtualMIDISynth_V4_windows_x64.zip . > /dev/null)
           ls -l download *.zip
 
