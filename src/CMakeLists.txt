@@ -2027,6 +2027,12 @@ if(SVMS_BUILD_TESTS)
         target_include_directories(svms_v3_event_bench PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}")
 
+        add_executable(svms_v3_raw_ring_bench tests/RawRingBench.cpp)
+        target_compile_definitions(svms_v3_raw_ring_bench PRIVATE
+            NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_include_directories(svms_v3_raw_ring_bench PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}")
+
         add_executable(svms_policy_lab tests/PolicyLab.cpp events/MidiStream.cpp events/MidiChunkStore.cpp events/MidiArchive.cpp)
         target_compile_definitions(svms_policy_lab PRIVATE
             NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
