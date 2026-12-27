@@ -230,6 +230,9 @@ static void Upsample(const float* lo, uint32_t n, float* out) {
 }
 
 struct Core::Impl {
+    Impl() { ForgetPrograms(); }
+    void ForgetPrograms() { for (auto& p : programs) p.store(255u, std::memory_order_relaxed); }
+    std::atomic<uint8_t> programs[kChannelCount];   // as Core::Program
     CoreConfig cfg;
     CoreFonts fonts, pendingFonts;
     // Short loops, copied end to end until the loop is at least
@@ -656,6 +659,7 @@ struct Core::Impl {
 
     void ResetChannels() {
         channels.Reset();
+        ForgetPrograms();
         channels.SetMasterVolume(live.masterVolume * masterVolume);
         channels.RebuildCache(live, float(cfg.sampleRate));
         std::memset(ctl, 0, sizeof(ctl));
@@ -1401,7 +1405,11 @@ struct Core::Impl {
             ControlChange(c, e.data1, e.data2, frame, ordinal);
             break;
         case RenderEventType::ProgramChange:
-            if (c < kChannelCount) { channels.ProgramChange(c, e.data1); RefreshPreset(c); }
+            if (c < kChannelCount) {
+                channels.ProgramChange(c, e.data1);
+                RefreshPreset(c);
+                programs[c].store(e.data1, std::memory_order_relaxed);
+            }
             break;
         case RenderEventType::PitchBend:
             if (c < kChannelCount) {
@@ -2404,5 +2412,8 @@ const char* Core::BackendName() const { return impl_->gpu ? impl_->gpu->Name() :
 const char* Core::GpuError() const { return impl_->gpuError.c_str(); }
 RenderBackend Core::Backend() const { return impl_->cfg.backend; }
 uint32_t Core::Threads() const { return impl_->threads; }
+uint8_t Core::Program(uint32_t channel) const {
+    return channel < kChannelCount ? impl_->programs[channel].load(std::memory_order_relaxed) : 255u;
+}
 
 }  // namespace svms::core

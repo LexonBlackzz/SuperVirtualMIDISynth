@@ -1338,7 +1338,8 @@ public:
         c.backend = o.backend;
         c.rotationMode = o.phaseRotationMode;
         c.tuningEdo = o.tuningEdo;
-        c.gpu = o.gpuApi == 1u || o.gpuApi == 3u;   // the v4 GPU stage is Vulkan only
+        c.gpu = core::kGpuStageOffered && (o.gpuApi == 1u || o.gpuApi == 3u);   // the v4 GPU stage is Vulkan only
+        if (o.gpuApi != 0u && !c.gpu) std::fprintf(stderr, "v4 renders on the CPU: the GPU setting is ignored\n");
         c.live.masterVolume = 1.0f;   // the host applies master volume after
         // Performance mode offline: SVMS_CORRECTNESS_MODE=0, as for the driver.
         if (const char* mode = std::getenv("SVMS_CORRECTNESS_MODE")) c.performance = mode[0] == '0';

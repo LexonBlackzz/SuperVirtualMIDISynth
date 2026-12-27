@@ -7,6 +7,8 @@
 #include <cmath>
 #include <nlohmann/json.hpp>
 
+#include "synth/Config.h"
+
 namespace svms::cfg {
 
 struct SoundFontRouteValue {
@@ -144,9 +146,9 @@ struct ConfigValues {
     bool largePages = false;
     // Keep the engine (SoundFont, GPU) loaded after the last client closes.
     bool keepLoaded = false;
-    // Experimental v4 synthesis core (synth.core "v4"; needs restart).  It has
-    // no fixed voice ceiling.
-    bool v4Core = false;
+    // The synthesis core (synth.core; needs restart): v4, which has no fixed
+    // voice ceiling, or the deprecated v3.
+    bool v4Core = kDefaultV4Core;
     // Experimental: skip the steal-fade tail of voices stolen on their birth
     // frame and launch chains of such steals lazily (needs restart).
     bool dropZeroLifeVictims = false;

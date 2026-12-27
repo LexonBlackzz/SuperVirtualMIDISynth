@@ -32,6 +32,11 @@ struct CoreFonts {
                                       -1, -1, -1, -1, -1, -1, -1, -1};
 };
 
+// Whether synth.gpu_api can turn the v4 GPU stage on.  Not in 0.14: after a storm
+// of notes one side of the limiter's output sometimes went silent (see the test
+// svms_v4_gpu_driver).  The stage itself, its tests and its bench are still built.
+inline constexpr bool kGpuStageOffered = false;
+
 struct CoreConfig {
     uint32_t maxVoices = 1000u;                // the user's limit, any size
     uint32_t initialVoices = 4096u;            // the pool starts here and grows on demand
@@ -123,6 +128,7 @@ public:
 
     RenderBackend Backend() const;
     uint32_t Threads() const;
+    uint8_t Program(uint32_t channel) const;             // the last one chosen, 255: none yet (any thread)
 
     struct Impl;
 private:

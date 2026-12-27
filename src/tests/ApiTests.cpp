@@ -139,7 +139,9 @@ bool Prepare(const char* mode) {
     g_sf2 = g_dir + "api_test.sf2";
     g_config = g_dir + "config.json";
     if (!WriteTestSoundFont(g_sf2)) return false;
-    WriteFile(g_config, "{\"schema_version\": 1, \"synth\": {\"soundfont\": \"" +
+    // (v4 with a GPU setting left over from v3)
+    const std::string core = std::string(mode) == "actions_v4" ? "\"core\": \"v4\", \"gpu_api\": 3" : "\"core\": \"v3\"";
+    WriteFile(g_config, "{\"schema_version\": 1, \"synth\": {" + core + ", \"soundfont\": \"" +
                             JsonPath(g_sf2) + "\"}}\n");
     SetEnvironmentVariableA("SVMS_TEST_LOCAL_CONFIG_PATH", g_config.c_str());
     SetEnvironmentVariableA("SVMS_TEST_CONFIG_PATH", g_config.c_str());
@@ -495,6 +497,16 @@ nlohmann::json RunAction(SVMS_Session s, const char* name, const char* args,
     return nlohmann::json::parse(buffer, nullptr, false);
 }
 
+void GpuIsNotOfferedOnV4() {
+    SVMS_Session s = 0;
+    CHECK(SVMS_Open(SVMS_OPEN_SHARED, nullptr, &s) == SVMS_RESULT_OK);
+    if (!s) return;
+    CHECK(Metrics(s, "cpu.load")["core"] == "v4");
+    CHECK(SVMS_Set(s, "synth.gpu_api", "3") == SVMS_RESULT_UNSUPPORTED);
+    CHECK(Metrics(s, "gpu.mode")["metrics"]["gpu.mode"] == 0);   // the config asks for Vulkan
+    SVMS_Close(s);
+}
+
 void ActionsOnSharedEngine() {
     SVMS_Session s = 0;
     CHECK(SVMS_Open(SVMS_OPEN_SHARED, nullptr, &s) == SVMS_RESULT_OK);
@@ -844,6 +856,9 @@ int main(int argc, char** argv) {
         MetricsOnSharedEngine(dll);
     } else if (mode == "actions") {
         ActionsOnSharedEngine();
+    } else if (mode == "actions_v4") {
+        ActionsOnSharedEngine();
+        GpuIsNotOfferedOnV4();
     } else if (mode == "restart") {
         RestartOnSharedEngine(dll);
         RestartOfflineSession();

@@ -553,10 +553,10 @@ void ConfiguratorApp::DrawCoreSwitch() {
         ui::PushText(0, 14.0f);
         ImGui::PushStyleColor(ImGuiCol_Text, ui::Tok().muted);
         ImGui::TextWrapped("%s", toV4
-            ? "v4 is a newer, shorter synth core with no voice ceiling. It is experimental: no "
-              "per-key cap or ghost budget yet, and it renders on the GPU through Vulkan only. Its settings pages look different. "
+            ? "v4 is the new synth core: faster, and with no voice ceiling. It has no per-key cap or "
+              "ghost budget yet, and it does not render on the GPU. Its settings pages look different. "
               "You can switch back at any time here on Home."
-            : "v3 is the established core, with every feature and setting. "
+            : "v3 is deprecated: v4 replaces it. It still has every older feature and setting. "
               "You can switch to v4 again at any time here on Home.");
         ImGui::TextWrapped("Applies when the playing app reopens MIDI.");
         ImGui::PopStyleColor();

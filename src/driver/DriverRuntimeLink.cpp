@@ -800,7 +800,10 @@ svms::RLResult Driver::HandleRuntimeLinkCommand(
         const uint32_t seen = programSeenMask_.load(std::memory_order_relaxed);
         std::string text;
         for (uint32_t c = 0; c < 16u; ++c) {
-            const unsigned program = (((seen >> c) & 1u) != 0u && channelCache) ? channelCache->GetProgram(static_cast<uint8_t>(c)) : 255u;
+            unsigned program = (((seen >> c) & 1u) != 0u && channelCache) ? channelCache->GetProgram(static_cast<uint8_t>(c)) : 255u;
+#if !defined(SVMS_XP_COMPAT)
+            if (v4Core_) program = v4Core_->Program(c);   // (the v3 channel state is idle)
+#endif
             text += (c ? "," : "") + std::to_string(program);
         }
         strncpy_s(resultText, kText, text.c_str(), _TRUNCATE);

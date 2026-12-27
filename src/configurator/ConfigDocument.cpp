@@ -191,7 +191,7 @@ ConfigValues ConfigDocument::Defaults() {
     d.ghostBudget = 0u;
     d.largePages = false;
     d.keepLoaded = false;
-    d.v4Core = false;
+    d.v4Core = kDefaultV4Core;
     d.dropZeroLifeVictims = false;
     d.keyMerge = false;
     d.halfRateTails = false;

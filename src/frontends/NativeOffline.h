@@ -129,7 +129,7 @@ public:
                     c.tuningEdo = engineConfig.tuningEdo;
                     c.live.masterVolume = 1.0f;   // the host applies it after
                     // The v4 GPU stage is Vulkan only; Auto takes the first device.
-                    c.gpu = config->gpu_api == 1u || config->gpu_api == 3u;
+                    c.gpu = core::kGpuStageOffered && (config->gpu_api == 1u || config->gpu_api == 3u);
                     state->v4.reset(new (std::nothrow) core::Core());
                     if (!state->v4 || !state->v4->Init(c, FontsOf(state->synth)))
                         return SVMS_RESULT_NO_RESOURCES;

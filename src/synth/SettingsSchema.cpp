@@ -197,7 +197,7 @@ const SettingRow kSettings[] = {
     {"synth.velocity_ignore_below", "Ignore notes softer than", "Note-ons below this velocity are dropped.", "Sound", "", I, 0, 127, "", BOTH, V0, nullptr},
     {"phase_rotation.mode", "Voice character", "Per-voice phase rotation: off, analytic, sweep, diffuse or random.", "Sound", "", E, NA, NA, "0=Off|1=Analytic|2=Sweep|3=Diffuse|4=Random", BOTH, V0, Param<RT::SetPhaseRotation>},
     // Engine
-    {"synth.core", "Synth core", "Which synth core renders: v3 or the newer v4.", "Engine", "", E, NA, NA, "v3=v3|v4=v4", BOTH, V0, nullptr},
+    {"synth.core", "Synth core", "Which synth core renders: v4, or the deprecated v3.", "Engine", "", E, NA, NA, "v3=v3|v4=v4", BOTH, V0, nullptr},
     {"synth.max_voices", "Voice limit", "Most voices sounding at once.", "Engine", "voices", I, 1, 2147483647, "", BOTH, V0, Live<RLGroupVoices, uint32_t, &LS::maxVoices>},
     {"synth.voice_memory_budget_mb", "Voice memory budget", "Memory the voice pool may use.", "Engine", "MB", I, 0, 65536, "", BOTH, V0, nullptr},
     {"synth.large_pages", "Large pages", "Backs the voice pool with 2 MB pages when Windows allows it.", "Engine", "", B, NA, NA, "", BOTH, V0, nullptr},
@@ -207,8 +207,8 @@ const SettingRow kSettings[] = {
     {"synth.shards", "Shards", "Independent engine cores that plan in parallel; 0 or 1 = one.", "Engine", "", I, 0, 32, "", BOTH, V0, nullptr},
     {"synth.thread_affinity_mode", "Thread placement", "On hybrid CPUs: where render threads run.", "Engine", "", E, NA, NA, "0=Off|1=Performance cores|2=Audio on performance cores, workers on efficiency cores", BOTH, V0, Param<RT::SetThreadAffinityMode>},
     {"synth.yield_to_player", "Yield to the player", "Render threads run just below the host program's own threads.", "Engine", "", B, NA, NA, "", BOTH, V0, nullptr},
-    {"synth.gpu_api", "GPU render stage", "Renders voices on the GPU.", "Engine", "", E, NA, NA, "0=Off|1=Auto|2=OpenGL|3=Vulkan|4=Direct3D 11|5=CUDA", BOTH, V0, nullptr},
-    {"synth.gpu_device", "GPU device", "Which GPU the stage uses.", "Engine", "", I, 0, 15, "", BOTH, V0, nullptr},
+    {"synth.gpu_api", "GPU render stage", "Renders voices on the GPU.", "Engine", "", E, NA, NA, "0=Off|1=Auto|2=OpenGL|3=Vulkan|4=Direct3D 11|5=CUDA", V3, V0, nullptr},
+    {"synth.gpu_device", "GPU device", "Which GPU the stage uses.", "Engine", "", I, 0, 15, "", V3, V0, nullptr},
     {"synth.block_timing", "Block-granular timing", "Events fire at block starts instead of their exact frame.", "MIDI", "", B, NA, NA, "", BOTH, V0, Param<RT::SetBlockTiming>},
     {"synth.unbounded_render", "Unbounded render", "Never skips ahead to catch up after a late block.", "Engine", "", B, NA, NA, "", BOTH, V0, Param<RT::SetUnboundedRender>},
     // MIDI

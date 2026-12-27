@@ -1347,7 +1347,7 @@ EngineConfig EngineConfig::Default() {
     cfg.decimationByLevel = true;  // only matters once decimation is on
     cfg.fastChunkMath = false;  // opt-in: exact sequential chunk math by default
     cfg.leanVoices = true;
-    cfg.v4Core = false;
+    cfg.v4Core = kDefaultV4Core;
     cfg.decimationCullBlocks = 5u;  // only matters once decimation is on
     cfg.threadAffinityMode = 0;  // opt-in: default scheduler placement
     cfg.yieldToPlayer = true;

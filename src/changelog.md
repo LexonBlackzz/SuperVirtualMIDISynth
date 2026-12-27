@@ -10,6 +10,12 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+## 0.14.0 (2026-12-27)
+
+- 2026-12-27 feat(v4): v4 is the default core and v3 is deprecated. A config that names a core keeps it. The Linux front ends and the XP build stay on v3.
+- 2026-12-27 feat(v4): no GPU option on v4 for now. After a storm of notes one side of the limiter's output sometimes went silent, so v4 ignores `synth.gpu_api`, and the Configurator, auto-tune and the API offer it on v3 only. The stage, its tests and its bench are still built (`core::kGpuStageOffered`).
+- 2026-12-27 fix(v4): asking for the channels' programs (`channel_programs`, the Configurator's 3D stage) works on v4. It read v3's idle channel state.
+- 2026-12-27 fix(v4): the Linux library links the v4 core. It could not be loaded: offline sessions refer to the core since 2026-12-19.
 - 2026-12-24 `fix(v4): mod wheel vibrato runs at the font's speed`: a SoundFont counts LFO speeds from 8.176 Hz and I read them as from 1 Hz, so every SF2 vibrato was eight times too slow. Fixed in the loader, so the v3 core in this branch gets it too.
 - 2026-12-24 `feat(v4): pitch swoops and tremolo`: the SoundFont modulation envelope and LFO now move a note's pitch and level (generators 5, 7, 13 and 21 to 32), so 808 kicks and toms drop like they do on the Microsoft synth. It depends only on the note's age, never on the buffer, and notes without it cost nothing extra. Not on the GPU stage yet.
 - 2026-12-24 `fix(v4): at the voice limit a protected voice no longer blocks the ones behind it, and long blocks let late notes in`: notes looked for a voice to replace at the front of one line, so a single soft bass note there (bass is kept from higher notes) turned thousands of loud notes away. Voices the rules treat alike now wait in their own line. A voice also cannot make room for notes of the same block, so in big buffers the first notes kept every slot until its end and the highs pumped 6 dB with the buffer; a flood of notes now splits the block. DYHTM at 100k voices sounds the same at 256 and 8192 frames.

@@ -31,6 +31,14 @@ struct SoundFontRoute {
     bool percussion = false;
 };
 
+// The core of a config that names none.  Windows XP and the Linux front ends
+// have only v3 (Linux renders offline on v4 where asked to).
+#if defined(_WIN32) && !defined(SVMS_XP_COMPAT)
+inline constexpr bool kDefaultV4Core = true;
+#else
+inline constexpr bool kDefaultV4Core = false;
+#endif
+
 struct EngineConfig {
     uint32_t sampleRate;
     uint32_t bufferFrames;
@@ -157,9 +165,9 @@ struct EngineConfig {
     // and stops its audio stream but stays loaded (SoundFont, GPU stage, shards),
     // so the next open starts at once.  A changed config file loads afresh.
     bool keepLoaded;
-    // Experimental synthesis core (synth.core "v4", env SVMS_CORE=v4): a
-    // shorter core with no fixed voice ceiling.  Restart-applied; "v3" (the
-    // default) is the engine as it always was.
+    // The synthesis core (synth.core, env SVMS_CORE): "v4", a shorter core with
+    // no fixed voice ceiling, or "v3", the deprecated one it replaces.
+    // Restart-applied.
     bool v4Core;
     // Experimental: a voice stolen on the frame it was launched has played
     // zero samples; skip the steal-fade tail it would leave, which also lets

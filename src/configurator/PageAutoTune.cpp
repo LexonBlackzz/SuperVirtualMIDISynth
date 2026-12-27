@@ -125,10 +125,12 @@ void DrawSetup(ConfigDocument& doc) {
     ui::BeginCard("##autotune", "Find the fastest settings for this computer",
                   "Plays a heavy test load through SVMS and tries different settings. Your SoundFont, "
                   "reverb and other sound settings stay as they are.");
-    ui::BeginRow("autotuneGpu", "Try GPU rendering", "Also test the Vulkan and CUDA stages on each GPU.",
-                 ImVec2(46.0f * ui::Scale(), 28.0f * ui::Scale()));
-    ui::Toggle("##autotunegpu", &st.useGpu);
-    ui::EndRow();
+    if (!w.v4Core) {   // v4 renders on the CPU
+        ui::BeginRow("autotuneGpu", "Try GPU rendering", "Also test the Vulkan and CUDA stages on each GPU.",
+                     ImVec2(46.0f * ui::Scale(), 28.0f * ui::Scale()));
+        ui::Toggle("##autotunegpu", &st.useGpu);
+        ui::EndRow();
+    }
     ui::BeginRow("autotuneAccuracy", "Accuracy",
                  st.accuracy == 0 ? "Only settings that do not change the sound."
                  : st.accuracy == 1 ? "Adds the render time cap: drops the quietest notes when a block runs late."
@@ -141,7 +143,7 @@ void DrawSetup(ConfigDocument& doc) {
     ui::Segmented("##autotunebuffer", &st.buffer, kBufferLabels, 5);
     ui::EndRow();
 
-    const TunePrefs prefs{st.useGpu, static_cast<Accuracy>(st.accuracy), kBuffers[st.buffer]};
+    const TunePrefs prefs{st.useGpu && !w.v4Core, static_cast<Accuracy>(st.accuracy), kBuffers[st.buffer]};
     const int trials = TuneSearch(MachineInfo{}, prefs, TrialSettings{}).EstimatedTrialsLeft();
     char estimate[96];
     std::snprintf(estimate, sizeof(estimate), "About %d trials, roughly %d minutes.", trials,

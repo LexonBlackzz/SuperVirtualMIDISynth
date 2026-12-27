@@ -1,15 +1,16 @@
 # SuperVirtualMIDISynth
 
 A SoundFont MIDI synthesizer built for Black MIDI: sample-accurate event timing,
-dense note streams, and voice pools from a few hundred up to 524,288 voices.
+dense note streams, and voice pools as large as you set them.
 
 On Windows it ships as a drop-in `winmm.dll`. Any program that calls the normal
 Windows MIDI API (`midiOutOpen`, `midiOutShortMsg`, ...) uses SVMS instead of the
 built-in synth, with no code changes. Programs that want more control can use
 the native SVMS API, a KDMAPI-compatible facade, or a pluggable backend router.
 
-V3 is under active development. Interfaces, configuration fields and audio
-behavior may change before the first stable release. The newest build is always at
+v4 is the engine since version 0.14. v3 is deprecated, and can still be picked on the
+Configurator's Home page. SVMS is under active development: interfaces, configuration
+fields and audio behavior may change before the first stable release. The newest build is always at
 [latest-build-v4](https://github.com/LexonBlackzz/SuperVirtualMIDISynth/releases/tag/latest-build-v4)
 (the Linux one has no GPU rendering), or build it from source.
 

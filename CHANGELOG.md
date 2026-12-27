@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.14.0 (2026-12-27)
+
+**v4 is the new engine, and v3 is deprecated.** SVMS starts on v4 now, unless
+your config already names a core. v3 is still there: switch on the
+Configurator's Home page.
+
+### New in v4
+
+- No voice ceiling: the pool grows up to the limit you set.
+- Much less work per voice: stereo pairs, copies of a note, and voices that
+  differ only in volume render once. On Krash Noets, one CPU thread rendered in
+  15.5 s where v3 took 38.9 s, and v4 has become faster since.
+- AVX-512, next to AVX2 and SSE2.
+- A Performance mode with half- and quarter-rate tails.
+- Closer to the SoundFont standard and to the Microsoft synth: fade times, pitch
+  swoops and tremolo, vibrato speed, volume SysEx and bank selects.
+
+### Also new
+
+- A new, smaller SVMS API: every setting, metric and action by name.
+- Render threads give way to the player when the CPU is full.
+- The Adaptive limiter is the default for new configs.
+- The Configurator's logo shows the real output; click it for an oscilloscope.
+- Builds are made automatically by GitHub.
+
+### Not in v4 yet
+
+- The per-key cap and the ghost budget.
+- GPU rendering. It isn't reliable in v4 yet, so the option is gone there; v3 still
+  has it.
+- Live playing on Linux and the Windows XP build still use v3.
+
 ## 0.13.0 (2026-12-15)
 
 ### New

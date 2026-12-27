@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(SuperVirtualMIDISynthV3 VERSION 0.13.0 LANGUAGES C CXX)
+project(SuperVirtualMIDISynthV3 VERSION 0.14.0 LANGUAGES C CXX)
 
 include(CTest)
 
@@ -458,8 +458,10 @@ if(NOT WIN32)
         ${ALSA_INCLUDE_DIRS})
     target_compile_options(omnimidi PRIVATE
         -Wall -Wextra -Wno-unused-parameter)
+    # (offline sessions can render on the v4 core)
+    set_target_properties(svms_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(omnimidi PRIVATE
-        Threads::Threads ${ALSA_LIBRARIES} ${CMAKE_DL_LIBS})
+        svms_core Threads::Threads ${ALSA_LIBRARIES} ${CMAKE_DL_LIBS})
     set_target_properties(omnimidi PROPERTIES OUTPUT_NAME "svmsapi")
     add_custom_command(TARGET omnimidi POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E rm -f
@@ -1529,7 +1531,7 @@ if(SVMS_BUILD_TESTS)
     add_dependencies(svms_api_tests svmsapi)
     target_include_directories(svms_api_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
-    foreach(mode basic schema settings offline metrics actions restart remote)
+    foreach(mode basic schema settings offline metrics actions actions_v4 restart remote)
         add_test(NAME svms_api_${mode}
                  COMMAND svms_api_tests "$<TARGET_FILE:svmsapi>" ${mode})
         set_tests_properties(svms_api_${mode} PROPERTIES TIMEOUT 120)
@@ -1550,8 +1552,8 @@ if(SVMS_BUILD_TESTS)
         add_dependencies(svms_v3_audio_restart_tests svmsapi)
         add_test(NAME svms_v3_audio_restart
                  COMMAND svms_v3_audio_restart_tests "$<TARGET_FILE:svmsapi>")
-        set_tests_properties(svms_v3_audio_restart PROPERTIES TIMEOUT 180)
-        # The same run on the experimental v4 core.
+        set_tests_properties(svms_v3_audio_restart PROPERTIES TIMEOUT 180 ENVIRONMENT "SVMS_CORE=v3")
+        # The same run on the v4 core.
         add_test(NAME svms_v4_driver
                  COMMAND svms_v3_audio_restart_tests "$<TARGET_FILE:svmsapi>")
         set_tests_properties(svms_v4_driver PROPERTIES TIMEOUT 180 ENVIRONMENT "SVMS_CORE=v4")
