@@ -222,7 +222,7 @@ void QueueCard(ConfigDocument& doc) {
         char warn[160];
         std::snprintf(warn, sizeof(warn),
                       "Large queue: up to ~%.1f GB of address space if it ever fills. Most Black MIDI plays fine at 2M.",
-                      w.eventRingCapacity * 74.0 / 1.0e9);
+                      w.eventRingCapacity * 42.0 / 1.0e9);
         ImGui::Dummy(ImVec2(0.0f, 10.0f * s - ImGui::GetStyle().ItemSpacing.y));
         const ImVec4 amber = ImGui::ColorConvertU32ToFloat4(ui::Tok().acc);
         NoteText(warn, &amber);

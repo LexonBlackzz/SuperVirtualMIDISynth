@@ -10,6 +10,8 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-26 `perf(v4): the event queue takes about half the memory`: a queued event is 8 bytes in the compiled pages instead of 16 (frame and sequence as offsets from the page's first; a page whose events are too far apart keeps them whole and holds half as many). The scheduler that only runs without a compiler thread is no longer allocated beside it, and the lanes for several sending threads are only address space until a second thread sends. Same speed at the same `ring_capacity`; 6M now reserves about what 2M did (922 against 892 MB on my config, 822 against 638 MB in use) and takes in 58 instead of 29M messages/s in an overloaded test. Smaller pages were a third idea and made intake up to 25% slower, so a page stays 8192 events. Output through the driver is bit-identical.
+
 ## 0.14.0 (2026-12-27)
 
 - 2026-12-27 feat(v4): v4 is the default core and v3 is deprecated. A config that names a core keeps it. The Linux front ends and the XP build stay on v3.

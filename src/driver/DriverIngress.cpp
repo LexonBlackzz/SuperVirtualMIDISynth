@@ -9,7 +9,7 @@
 //                              SubmitSplitBatch, SubmitMidiStreamCancellable
 //   4. SysEx                   SubmitSystemExclusiveCancellable (GM/GS/XG ->
 //                              internal engine messages)
-//   5. Direct page feed        SubmitShortBatchDirect, FlushDirectPage:
+//   5. Direct page feed        SubmitShortBatchDirect, FlushDirectStage:
 //                              already-ordered batches skip the ring
 //   6. Compiler thread         EventCompilerLoop: ring -> sorted event pages
 //
@@ -1083,9 +1083,9 @@ bool Driver::AcquireCompilerPage(uint32_t& pageIndex) noexcept {
     return compiledPages_.AcquireForCompiler(pageIndex);
 }
 
-bool Driver::PublishCompilerPage(uint32_t pageIndex, uint32_t count) noexcept {
+bool Driver::PublishCompilerPage(uint32_t pageIndex) noexcept {
     PoolGuard guard(compiledPoolLock_);
-    return compiledPages_.PublishFromCompiler(pageIndex, count);
+    return compiledPages_.PublishFromCompiler(pageIndex);
 }
 
 void Driver::ReturnCompilerPage(uint32_t pageIndex) noexcept {
@@ -1095,17 +1095,17 @@ void Driver::ReturnCompilerPage(uint32_t pageIndex) noexcept {
 
 // Direct page feed. A batch that is already in time order gains nothing from
 // the ring, per-event sequencing and gating, or the compiler thread: compile it
-// here and append it to an open page. Players send small batches every
-// millisecond, so a page per batch would starve the pool; instead one page stays
-// open (directState_), is published when full, and the audio callback takes
-// whatever is in it right before it imports (FlushDirectPage), so no event waits
+// here and append it to an open stage. Players send small batches every
+// millisecond, so a page per batch would starve the pool; instead one stage stays
+// open (directState_), goes into pages when full, and the audio callback takes
+// whatever is in it right before it imports (FlushDirectStage), so no event waits
 // longer than it would behind the compiler thread.
 //
 // The handoff is lock-free so the audio thread never waits on the producer
 // (which runs at a lower priority and can be preempted): the producer writes
 // events past the published count, then CASes the count up; the audio thread
-// detaches the page with a CAS to 0. If that CAS beats the producer's, the
-// producer's write was not published and it simply appends to a fresh page.
+// detaches the stage with a CAS to 0. If that CAS beats the producer's, the
+// producer's write was not published and it simply appends to a fresh stage.
 // CC / pitch-bend collapse works within a batch; priority-velocity shedding as
 // on the ring path. Minimum note length, note-on coalescing and a sharded master
 // make this decline, nothing consumed.
@@ -1125,9 +1125,10 @@ Driver::DirectSubmit Driver::SubmitShortBatchDirect(
     // One direct producer at a time (the stage buffer is theirs alone).
     PoolGuard producer(directProducerLock_);
     if (!directReady_.load(std::memory_order_relaxed)) {
-        directStage_.resize(kCompiledEventPageCapacity);
-        directScratch_.resize(kCompiledEventPageCapacity);
-        audioScratch_.resize(kCompiledEventPageCapacity);
+        directStage_.resize(kCompilerChunkEvents);
+        directScratch_.resize(kCompilerChunkEvents);
+        audioScratch_.resize(kCompilerChunkEvents);
+        for (DirectStage& stage : directStages_) stage.events.resize(kCompilerChunkEvents);
         directMerger_.reset(new NoteMerger());
         audioMerger_.reset(new NoteMerger());
         directReady_.store(true, std::memory_order_release);
@@ -1152,7 +1153,7 @@ Driver::DirectSubmit Driver::SubmitShortBatchDirect(
     // Copies of a note fold before they take page space, as in SubmitSplitBatch.
     const bool fold = FoldsBatch(eventCount);
     const bool hoist = noteMergeHoist_.load(std::memory_order_relaxed);
-    if (fold && directFolded_.empty()) directFolded_.resize(kCompiledEventPageCapacity);
+    if (fold && directFolded_.empty()) directFolded_.resize(kCompilerChunkEvents);
     auto cancelled = [&]() {
         return cancelProducers_.load(std::memory_order_acquire) ||
                (externalCancellation && externalCancellation->load(
@@ -1166,7 +1167,7 @@ Driver::DirectSubmit Driver::SubmitShortBatchDirect(
 
     for (uint32_t cursor = 0u; cursor < eventCount;) {
         const uint32_t take = (std::min)(eventCount - cursor,
-                                         kCompiledEventPageCapacity);
+                                         kCompilerChunkEvents);
         const SVMS_ShortEvent* run = events + cursor;
         uint32_t runCount = take;
         if (fold) {
@@ -1186,47 +1187,58 @@ Driver::DirectSubmit Driver::SubmitShortBatchDirect(
         for (uint32_t done = 0u; done < staged;) {
             uint64_t state = directState_.load(std::memory_order_acquire);
             if (state == 0u) {
-                uint32_t got = kInvalidEventPage;
-                if (!AcquireCompilerPage(got)) {
-                    if (cancelled()) {
-                        cancelledAtomic_.fetch_add(1u, std::memory_order_relaxed);
-                        notAcceptedAtomic_.fetch_add(
-                            (eventCount - cursor) + (staged - done),
-                            std::memory_order_relaxed);
-                        return DirectSubmit::Cancelled;
-                    }
-                    // The audio thread bumps this epoch when it recycles pages.
-                    const uint32_t observed =
-                        compilerWakeEpoch_.load(std::memory_order_acquire);
-                    if (!AcquireCompilerPage(got)) {
-                        WaitForAddressChange(compilerWakeEpoch_, observed);
-                        continue;
-                    }
-                }
-                state = static_cast<uint64_t>(got + 1u) << 32;
+                const uint32_t free =
+                    directStages_[0].busy.load(std::memory_order_acquire) ? 1u : 0u;
+                directStages_[free].busy.store(true, std::memory_order_relaxed);
+                state = static_cast<uint64_t>(free + 1u) << 32;
                 directState_.store(state, std::memory_order_release);
             }
-            const uint32_t pageIndex = static_cast<uint32_t>(state >> 32) - 1u;
+            DirectStage& stage = directStages_[static_cast<uint32_t>(state >> 32) - 1u];
             const uint32_t count = static_cast<uint32_t>(state);
             const uint32_t n = (std::min)(staged - done,
-                                          kCompiledEventPageCapacity - count);
-            std::memcpy(compiledPages_.Page(pageIndex).events + count,
-                        directStage_.data() + done,
+                                          kCompilerChunkEvents - count);
+            // The pages these events need on top of the ones the stage has.
+            const uint32_t firstPage = DirectPagesFor(count);
+            uint32_t endPage = firstPage;
+            auto returnPages = [&]() {
+                while (endPage != firstPage) ReturnCompilerPage(stage.pages[--endPage]);
+            };
+            while (endPage != DirectPagesFor(count + n)) {
+                if (AcquireCompilerPage(stage.pages[endPage])) {
+                    ++endPage;
+                    continue;
+                }
+                if (cancelled()) {
+                    returnPages();
+                    cancelledAtomic_.fetch_add(1u, std::memory_order_relaxed);
+                    notAcceptedAtomic_.fetch_add(
+                        (eventCount - cursor) + (staged - done),
+                        std::memory_order_relaxed);
+                    return DirectSubmit::Cancelled;
+                }
+                // The audio thread bumps this epoch when it recycles pages.
+                const uint32_t observed =
+                    compilerWakeEpoch_.load(std::memory_order_acquire);
+                if (AcquireCompilerPage(stage.pages[endPage])) ++endPage;
+                else WaitForAddressChange(compilerWakeEpoch_, observed);
+            }
+            std::memcpy(stage.events.data() + count, directStage_.data() + done,
                         static_cast<size_t>(n) * sizeof(ScheduledRenderEvent));
             const uint64_t next = (state & ~uint64_t{0xffffffffu}) | (count + n);
             uint64_t expected = state;
             if (!directState_.compare_exchange_strong(
                     expected, next, std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
-                continue; // the audio thread took the page first: redo on a new one
+                returnPages();
+                continue; // the audio thread took the stage first: redo on a new one
             }
             done += n;
-            if (count + n == kCompiledEventPageCapacity) {
+            if (count + n == kCompilerChunkEvents) {
                 expected = next;
                 if (directState_.compare_exchange_strong(
                         expected, 0u, std::memory_order_acq_rel,
                         std::memory_order_acquire)) {
-                    PublishDirectPage(pageIndex, count + n);
+                    PublishDirectStage(stage, count + n);
                 }
             }
         }
@@ -1291,27 +1303,41 @@ uint32_t Driver::CollapseDirectStage(uint32_t count, bool collapseCc,
     return w;
 }
 
-// Producer: sort, merge and publish a full page through the ready queue.
-void Driver::PublishDirectPage(uint32_t pageIndex, uint32_t count) noexcept {
-    CompiledEventPage& page = compiledPages_.Page(pageIndex);
-    SortCompiledEventPage(page.events, directScratch_.data(), count);
+// Sorts and merges a detached stage and packs it into its pages. Returns how
+// many it filled; the stage's other pages go back to the pool.
+uint32_t Driver::PackDirectStage(DirectStage& stage, uint32_t count,
+                                 std::vector<ScheduledRenderEvent>& scratch,
+                                 NoteMerger& merger) noexcept {
+    ScheduledRenderEvent* events = stage.events.data();
+    SortCompiledEventPage(events, scratch.data(), count);
     if (noteMergeEnabled_.load(std::memory_order_relaxed)) {
         uint64_t folded = 0u;
-        count = directMerger_->Merge(
-            page.events, count,
-            noteMergeHoist_.load(std::memory_order_relaxed), folded);
+        count = merger.Merge(events, count,
+                             noteMergeHoist_.load(std::memory_order_relaxed), folded);
         if (folded != 0u)
             noteMergedAtomic_.fetch_add(folded, std::memory_order_relaxed);
     }
-    // The ready queue holds as many pages as the pool owns, so this cannot
-    // fail; if it somehow does, the page goes back rather than blocking.
-    if (!PublishCompilerPage(pageIndex, count)) ReturnCompilerPage(pageIndex);
+    uint32_t filled = 0u;
+    for (uint32_t done = 0u; done < count; ++filled)
+        done += compiledPages_.Page(stage.pages[filled]).Fill(events + done, count - done);
+    return filled;
+}
+
+// Producer: publish a full stage through the ready queue.
+void Driver::PublishDirectStage(DirectStage& stage, uint32_t count) noexcept {
+    const uint32_t filled = PackDirectStage(stage, count, directScratch_, *directMerger_);
+    for (uint32_t i = 0u; i < DirectPagesFor(count); ++i) {
+        // The ready queue holds as many pages as the pool owns, so this cannot
+        // fail; if it somehow does, the page goes back rather than blocking.
+        if (i >= filled || !PublishCompilerPage(stage.pages[i])) ReturnCompilerPage(stage.pages[i]);
+    }
+    stage.busy.store(false, std::memory_order_release);
 }
 
 // Audio thread, once per callback right before the scheduler imports pages:
-// take the open page if it holds events, order it, and hand it straight to the
-// scheduler. Never waits for the producer. Returns pages imported (0 or 1).
-uint32_t Driver::FlushDirectPage() noexcept {
+// take the open stage if it holds events, order it, and hand it straight to the
+// scheduler. Never waits for the producer. Returns pages imported.
+uint32_t Driver::FlushDirectStage() noexcept {
     if (!directReady_.load(std::memory_order_acquire)) return 0u;
     uint64_t state = directState_.load(std::memory_order_acquire);
     for (;;) {
@@ -1321,33 +1347,31 @@ uint32_t Driver::FlushDirectPage() noexcept {
             break;
         }
     }
-    const uint32_t pageIndex = static_cast<uint32_t>(state >> 32) - 1u;
-    uint32_t count = static_cast<uint32_t>(state);
-    CompiledEventPage& page = compiledPages_.Page(pageIndex);
-    SortCompiledEventPage(page.events, audioScratch_.data(), count);
-    if (noteMergeEnabled_.load(std::memory_order_relaxed)) {
-        uint64_t folded = 0u;
-        count = audioMerger_->Merge(
-            page.events, count,
-            noteMergeHoist_.load(std::memory_order_relaxed), folded);
-        if (folded != 0u)
-            noteMergedAtomic_.fetch_add(folded, std::memory_order_relaxed);
+    DirectStage& stage = directStages_[static_cast<uint32_t>(state >> 32) - 1u];
+    const uint32_t count = static_cast<uint32_t>(state);
+    const uint32_t filled = PackDirectStage(stage, count, audioScratch_, *audioMerger_);
+    uint32_t imported = 0u;
+    for (uint32_t i = 0u; i < DirectPagesFor(count); ++i) {
+        if (i >= filled) compiledPages_.RecycleFromAudio(stage.pages[i]);
+        else if (pagedScheduler_.ImportPage(stage.pages[i])) ++imported;
     }
-    return pagedScheduler_.ImportPage(pageIndex, count) ? 1u : 0u;
+    stage.busy.store(false, std::memory_order_release);
+    return imported;
 }
 
 // ── 6. Compiler thread ───────────────────────────────────────────────────
 
 // The compiler thread: pops ingress events in sequence order, compiles each
 // to a ScheduledRenderEvent (exact target frame), applies the opt-in
-// minimum-note-length, CC-collapse and bend-collapse rules, sorts the page,
-// optionally merges identical note-ons, and publishes it to the audio thread.
+// minimum-note-length, CC-collapse and bend-collapse rules, sorts the chunk,
+// optionally merges identical note-ons, and publishes it to the audio thread
+// packed into pages.
 // Sleeps (with a wake epoch) when the ring is empty or no clock epoch exists.
 void Driver::EventCompilerLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     // Small enough to stay cache-friendly, large enough that one 2048-frame
     // Black-MIDI callback arrives as only a handful of ordered runs.
-    static constexpr uint32_t kCompilerChunkCapacity = 8192u;
+    ScheduledRenderEvent* const chunk = compiledPages_.ChunkStage();
     PriorityEventIngress<TimestampedMidiEvent>::OrderedMergeState mergeState{};
 
     auto publishProducerSpace = [this]() {
@@ -1380,15 +1404,20 @@ void Driver::EventCompilerLoop() {
             compilerSleeping_.store(false, std::memory_order_release);
         }
 
+        // Waits for a free page; false when the engine stops.
         uint32_t pageIndex = kInvalidEventPage;
-        while (!AcquireCompilerPage(pageIndex)) {
-            if (cancelProducers_.load(std::memory_order_acquire)) return;
-            const uint32_t observed =
-                compilerWakeEpoch_.load(std::memory_order_acquire);
-            if (AcquireCompilerPage(pageIndex)) break;
-            WaitForAddressChange(compilerWakeEpoch_, observed);
-        }
-        CompiledEventPage& page = compiledPages_.Page(pageIndex);
+        auto acquirePage = [&]() {
+            while (!AcquireCompilerPage(pageIndex)) {
+                if (cancelProducers_.load(std::memory_order_acquire)) return false;
+                const uint32_t observed =
+                    compilerWakeEpoch_.load(std::memory_order_acquire);
+                if (AcquireCompilerPage(pageIndex)) break;
+                WaitForAddressChange(compilerWakeEpoch_, observed);
+            }
+            return true;
+        };
+        // Before draining: while no page is free the backlog stays in the ring.
+        if (!acquirePage()) return;
         uint32_t compiledCount = 0u;
         uint32_t drained = 0u;
         const bool collapseCc = ccCollapseEnabled_.load(std::memory_order_relaxed);
@@ -1422,8 +1451,8 @@ void Driver::EventCompilerLoop() {
                 }
             }
             // Opt-in CC collapse: a collapsible controller supersedes the
-            // still-pending same-(channel,controller) event in this page by
-            // overwriting its slot (the page is sorted after compilation, so
+            // still-pending same-(channel,controller) event in this chunk by
+            // overwriting its slot (the chunk is sorted after compilation, so
             // slot position is meaningless until publish). Channel-wide
             // state resets re-target controller meaning and invalidate the
             // channel's records instead.
@@ -1433,13 +1462,11 @@ void Driver::EventCompilerLoop() {
                         CcCollapseRecord& record =
                             ccCollapseRecords_[scheduled.channel][scheduled.data1];
                         if (record.valid && record.pageEpoch == ccPageFillEpoch_ &&
-                            record.page == pageIndex &&
                             record.offset < compiledCount) {
-                            page.events[record.offset] = scheduled;
+                            chunk[record.offset] = scheduled;
                             ++ccCollapsedCount_;
                             return;
                         }
-                        record.page = pageIndex;
                         record.offset = compiledCount;
                         record.pageEpoch = ccPageFillEpoch_;
                         record.valid = true;
@@ -1461,13 +1488,11 @@ void Driver::EventCompilerLoop() {
                     CcCollapseRecord& record =
                         bendCollapseRecords_[scheduled.channel];
                     if (record.valid && record.pageEpoch == ccPageFillEpoch_ &&
-                        record.page == pageIndex &&
                         record.offset < compiledCount) {
-                        page.events[record.offset] = scheduled;
+                        chunk[record.offset] = scheduled;
                         ++ccCollapsedCount_;
                         return;
                     }
-                    record.page = pageIndex;
                     record.offset = compiledCount;
                     record.pageEpoch = ccPageFillEpoch_;
                     record.valid = true;
@@ -1476,49 +1501,55 @@ void Driver::EventCompilerLoop() {
                         record.valid = false;
                 }
             }
-            page.events[compiledCount++] = scheduled;
+            chunk[compiledCount++] = scheduled;
         };
         compileOne(timed);
         ++drained;
 
-        while (drained < kCompilerChunkCapacity &&
+        while (drained < kCompilerChunkEvents &&
                midiIngress_.TryPopSequenceOrdered(timed, mergeState)) {
             compileOne(timed);
             ++drained;
         }
 
-        // Ordering is paid once, outside the callback, directly in the final
-        // immutable payload page. Publication transfers only its index.
+        // Ordering is paid once, outside the callback. Publication transfers
+        // only a page's index.
         if (compiledCount != 0u) {
-            CountFoldedNotes(page.events, compiledCount);
-            SortCompiledEventPage(page.events, compiledPages_.SortScratch(),
+            CountFoldedNotes(chunk, compiledCount);
+            SortCompiledEventPage(chunk, compiledPages_.SortScratch(),
                                   compiledCount);
-            // Opt-in exact note-on merging: runs on the sorted page, so the
+            // Opt-in exact note-on merging: runs on the sorted chunk, so the
             // fold only ever sees events in their final dispatch order.
             if (noteMergeEnabled_.load(std::memory_order_relaxed)) {
                 uint64_t folded = 0u;
                 compiledCount = noteMerger_.Merge(
-                    page.events, compiledCount,
+                    chunk, compiledCount,
                     noteMergeHoist_.load(std::memory_order_relaxed), folded);
                 if (folded != 0u) {
                     noteMergedAtomic_.fetch_add(folded,
                                                 std::memory_order_relaxed);
                 }
             }
-            while (!PublishCompilerPage(pageIndex, compiledCount)) {
-                if (cancelProducers_.load(std::memory_order_acquire)) {
-                    ReturnCompilerPage(pageIndex);
-                    return;
+            for (uint32_t done = 0u;;) {
+                done += compiledPages_.Page(pageIndex).Fill(
+                    chunk + done, compiledCount - done);
+                while (!PublishCompilerPage(pageIndex)) {
+                    if (cancelProducers_.load(std::memory_order_acquire)) {
+                        ReturnCompilerPage(pageIndex);
+                        return;
+                    }
+                    const uint32_t observed =
+                        compilerWakeEpoch_.load(std::memory_order_acquire);
+                    WaitForAddressChange(compilerWakeEpoch_, observed);
                 }
-                const uint32_t observed =
-                    compilerWakeEpoch_.load(std::memory_order_acquire);
-                WaitForAddressChange(compilerWakeEpoch_, observed);
+                if (done == compiledCount) break;
+                if (!acquirePage()) return;
             }
         } else {
             ReturnCompilerPage(pageIndex);
         }
-        // The page is no longer patchable — collapse records pointing into
-        // it must never match a later page fill (indexes recycle).
+        // The chunk is no longer patchable — collapse records pointing into
+        // it must never match a later one.
         ++ccPageFillEpoch_;
         if (drained != 0u) {
             publishProducerSpace();

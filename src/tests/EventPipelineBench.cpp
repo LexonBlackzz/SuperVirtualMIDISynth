@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr uint32_t kChunkCapacity = 8192u;
+constexpr uint32_t kChunkCapacity = svms::kCompilerChunkEvents;
 
 uint32_t ParseU32(const char* value, uint32_t fallback) {
     if (!value || !*value) return fallback;
@@ -211,7 +211,7 @@ int main(int argc, char** argv) {
             const uint32_t count = (std::min)(remaining, kChunkCapacity);
             uint32_t pageIndex = svms::kInvalidEventPage;
             if (!pages->AcquireForCompiler(pageIndex)) return 3;
-            auto& page = pages->Page(pageIndex);
+            svms::ScheduledRenderEvent* const chunk = pages->ChunkStage();
             uint32_t drained = 0u;
             auto compileOne = [&](const svms::TimestampedMidiEvent& timed) {
                 svms::ScheduledRenderEvent scheduled{};
@@ -220,7 +220,7 @@ int main(int argc, char** argv) {
                         scheduled)) {
                     return false;
                 }
-                page.events[drained++] = scheduled;
+                chunk[drained++] = scheduled;
                 return true;
             };
             svms::TimestampedMidiEvent timed{};
@@ -236,9 +236,14 @@ int main(int argc, char** argv) {
             if (compileFailed || additionallyDrained != count - 1u ||
                 drained != count) return 3;
             const auto sortBegin = std::chrono::steady_clock::now();
-            svms::SortCompiledEventPage(page.events, pages->SortScratch(), count);
+            svms::SortCompiledEventPage(chunk, pages->SortScratch(), count);
             const auto sortEnd = std::chrono::steady_clock::now();
-            if (!pages->PublishFromCompiler(pageIndex, count)) return 3;
+            for (uint32_t done = 0u;;) {
+                done += pages->Page(pageIndex).Fill(chunk + done, count - done);
+                if (!pages->PublishFromCompiler(pageIndex)) return 3;
+                if (done == count) break;
+                if (!pages->AcquireForCompiler(pageIndex)) return 3;
+            }
             const auto publishEnd = std::chrono::steady_clock::now();
             compilerSortMs += Milliseconds(sortBegin, sortEnd);
             compilerPublishMs += Milliseconds(sortEnd, publishEnd);
@@ -253,9 +258,9 @@ int main(int argc, char** argv) {
         uint32_t previousSequence = 0u;
         uint32_t extracted = 0u;
         for (;;) {
-            const svms::ScheduledRenderEvent* run = nullptr;
-            const uint32_t runCount = scheduler->PeekRunBefore(
-                INT64_MAX, eventCount - extracted, run);
+            const svms::PagedEventScheduler::Run run = scheduler->PeekRunBefore(
+                INT64_MAX, eventCount - extracted);
+            const uint32_t runCount = run.count;
             if (runCount == 0u) break;
             ++callbackRuns;
             for (uint32_t i = 0u; i < runCount; ++i) {
@@ -288,14 +293,14 @@ int main(int argc, char** argv) {
     const double callbackPerBatch = callbackMs / iterations;
     const double audioDeadlineMs = 2048.0 * 1000.0 / sampleRate;
     std::printf(
-        "events=%u iterations=%u chunk=%u scheduled_bytes=%zu\n"
+        "events=%u iterations=%u chunk=%u queued_bytes=%zu\n"
         "producer_ms=%.3f producer_Mevents_s=%.3f\n"
         "compiler_ms=%.3f compiler_Mevents_s=%.3f\n"
         "compiler_drain_compile_ms=%.3f sort_ms=%.3f publish_ms=%.3f\n"
         "callback_order_ms=%.3f callback_Mevents_s=%.3f "
         "callback_budget_pct=%.2f merge_runs=%llu checksum=%llu\n",
         eventCount, iterations, kChunkCapacity,
-        sizeof(svms::ScheduledRenderEvent),
+        sizeof(svms::PackedRenderEvent),
         producerMs, rate(producerMs), compilerMs, rate(compilerMs),
         compilerMs - compilerSortMs - compilerPublishMs,
         compilerSortMs, compilerPublishMs,

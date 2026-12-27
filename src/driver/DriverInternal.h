@@ -667,11 +667,15 @@ public:
         uint64_t immediateQpc,
         const std::atomic<uint64_t>* externalCancellation,
         uint64_t cancellationToken);
-    void PublishDirectPage(uint32_t pageIndex, uint32_t count) noexcept;
+    struct DirectStage;
+    uint32_t PackDirectStage(DirectStage& stage, uint32_t count,
+                             std::vector<ScheduledRenderEvent>& scratch,
+                             NoteMerger& merger) noexcept;
+    void PublishDirectStage(DirectStage& stage, uint32_t count) noexcept;
     void CountFoldedNotes(const ScheduledRenderEvent* events, uint32_t count) noexcept;
-    uint32_t FlushDirectPage() noexcept;  // audio thread, before importing pages
+    uint32_t FlushDirectStage() noexcept;  // audio thread, before importing pages
     bool AcquireCompilerPage(uint32_t& pageIndex) noexcept;
-    bool PublishCompilerPage(uint32_t pageIndex, uint32_t count) noexcept;
+    bool PublishCompilerPage(uint32_t pageIndex) noexcept;
     void ReturnCompilerPage(uint32_t pageIndex) noexcept;
     bool SubmitShortMsgAtFrameCancellable(
         uint32_t msg, uint64_t outputFrame,
@@ -817,9 +821,26 @@ private:
     // only around acquire / publish / return, never while filling a page.
     std::atomic_flag compiledPoolLock_ = ATOMIC_FLAG_INIT;
     // Direct feed. One producer at a time compiles into directStage_ and appends
-    // to the open page, whose state is (page index + 1) << 32 | published count
+    // to the open stage, whose state is (stage index + 1) << 32 | published count
     // (0 = none open); the audio thread detaches it with a CAS. The producer
     // and the audio thread each have their own sort scratch and merger.
+    // A stage brings the pages its events need at most (DirectPagesFor its
+    // count), so the audio thread never has to ask the pool for one. Two are
+    // enough: `busy` lasts from opening a stage until its events are in pages,
+    // and the audio thread is done with one before it takes the next.
+    struct DirectStage {
+        std::atomic<bool> busy{false};
+        std::vector<ScheduledRenderEvent> events;
+        uint32_t pages[kCompilerChunkEvents / kWideEventPageCapacity]{};
+    };
+    static constexpr uint32_t DirectPagesFor(uint32_t count) noexcept {
+        return (count + kWideEventPageCapacity - 1u) / kWideEventPageCapacity;
+    }
+    DirectStage directStages_[2];
+    void ResetDirectStages() noexcept {
+        directState_.store(0u, std::memory_order_relaxed);
+        for (DirectStage& stage : directStages_) stage.busy.store(false, std::memory_order_relaxed);
+    }
     std::atomic_flag directProducerLock_ = ATOMIC_FLAG_INIT;
     std::atomic<uint64_t> directState_{0u};
     std::atomic<bool> directReady_{false};
@@ -868,13 +889,12 @@ private:
     // each record is tagged with the page-fill epoch it was created in and a
     // record only survives while its page is the one in flight.
     struct CcCollapseRecord {
-        uint32_t page = 0u;
         uint32_t offset = 0u;
         uint64_t pageEpoch = 0u;
         bool valid = false;
     };
     std::atomic<bool> ccCollapseEnabled_{false};
-    // Opt-in bend collapse (events.bend_collapse): within one compiler page a
+    // Opt-in bend collapse (events.bend_collapse): within one compiler chunk a
     // later pitch bend on a channel replaces the earlier one (same slot trick
     // as the CC collapse). Black MIDI with tens of thousands of bends a second
     // otherwise splits every voice of the channel into 8-frame spans.
@@ -921,7 +941,7 @@ private:
     uint64_t ccPageFillEpoch_ = 0u;   // compiler-thread owned
     uint64_t ccCollapsedCount_ = 0u;  // compiler-thread owned, census only
     // Opt-in exact note-on merging (NoteMerge.h), run by the compiler
-    // thread on each sorted page. noteMergeHoist_ is false while a loaded
+    // thread on each sorted chunk. noteMergeHoist_ is false while a loaded
     // SoundFont has exclusive classes (hi-hat chokes make launch order
     // observable), which limits merging to adjacent note-ons.
     std::atomic<bool> noteMergeEnabled_{false};
