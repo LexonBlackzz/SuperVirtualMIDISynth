@@ -269,6 +269,22 @@ struct LimiterRouterState {
         Run(interleaved, channels > 1u ? interleaved + 1 : nullptr, channels, numFrames);
     }
 
+    // Hard clipping at `ceiling` where the limiter would run (Microsoft synth
+    // mode). The meters show the peaks before and after it.
+    void Clip(float* interleaved, uint32_t numFrames, float ceiling) noexcept {
+        ResetMeters();
+        for (uint32_t f = 0u; f < numFrames; ++f) {
+            float& l = interleaved[2u * f];
+            float& r = interleaved[2u * f + 1u];
+            inputPeakL = (std::max)(inputPeakL, std::fabs(l));
+            inputPeakR = (std::max)(inputPeakR, std::fabs(r));
+            l = (std::max)(-ceiling, (std::min)(ceiling, l));
+            r = (std::max)(-ceiling, (std::min)(ceiling, r));
+        }
+        outputPeakL = (std::min)(ceiling, inputPeakL);
+        outputPeakR = (std::min)(ceiling, inputPeakR);
+    }
+
     void ProcessPlanar(float* left, float* right, uint32_t numFrames,
                        PostHighPass3Hz&) noexcept {
         ResetMeters();

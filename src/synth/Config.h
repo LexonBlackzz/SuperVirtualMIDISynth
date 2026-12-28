@@ -224,6 +224,10 @@ struct EngineConfig {
     // free, so blocks follow the buffer size instead of the ~10 ms device
     // period (fewer, larger blocks: less per-block overhead). Off by default.
     bool largeBlocks;
+    // audio.microsoft_synth: sounds like the synth built into Windows. The
+    // engine renders at 22050 Hz and clips hard instead of limiting. WASAPI
+    // shared only. Off by default.
+    bool microsoftSynth;
     // Synth backend routed by the event sink: 0 = SVMS engine (default,
     // in-process), 1 = external SVMS-API DLL, 2 = external KDMAPI DLL,
     // 3 = WinMM MIDI-out device. External backends own their own audio

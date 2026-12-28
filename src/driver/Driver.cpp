@@ -469,6 +469,7 @@ bool Driver::Initialize() {
         settings.sampleRate = sampleRate;
         settings.asioFirstChannel = cfg.asioFirstChannel;
         settings.largeBlocks = cfg.largeBlocks;
+        settings.microsoftSynth = cfg.microsoftSynth;
         AudioOutputStatus status;
         audioOutput = BuildAudioOutput(settings, status);
         if (!audioOutput) {
@@ -1306,6 +1307,9 @@ void Driver::ApplyAudioFormat(uint32_t newRate, uint32_t newFrames) {
         // uses the new rate from the next note-on (same trade-off every
         // host makes on device rate changes).
         if (voiceManager) voiceManager->SetSampleRate(sampleRate);
+#if !defined(SVMS_XP_COMPAT)
+        if (v4Core_) v4Core_->SetSampleRate(sampleRate);   // its voices fade instead
+#endif
     }
     for (Driver* shard : shards_) shard->ApplyAudioFormat(newRate, newFrames);
 }
@@ -1363,6 +1367,7 @@ AudioOutputBase* Driver::BuildAudioOutput(const AudioOutputSettings& settings,
     status = AudioOutputStatus();
     status.requested = settings.backend;
     AudioOutputBase* out = nullptr;
+    microsoftSynth_ = false;
 #if defined(SVMS_WITH_ASIO)
     if (settings.backend == AudioBackend::ASIO) {
         AudioOutputASIO* asio = new AudioOutputASIO();
@@ -1389,15 +1394,27 @@ AudioOutputBase* Driver::BuildAudioOutput(const AudioOutputSettings& settings,
     if (!out) {
         status.active = AudioBackend::WASAPIShared;
         const std::wstring device = status.fallback ? std::wstring() : settings.device;
+        // The Microsoft synth renders at 22050 Hz: what lies above 11 kHz folds
+        // back down, and some songs are written for that. The buffer keeps its
+        // length in time. ASIO drivers do not run at this rate, so only here.
+        constexpr uint32_t kMicrosoftSynthRate = 22050u;
+        uint32_t rate = settings.sampleRate, frames = settings.bufferFrames;
+        if (settings.microsoftSynth) {
+            microsoftSynth_ = status.microsoftSynth = true;
+            frames = (std::max)(1u, static_cast<uint32_t>(
+                static_cast<uint64_t>(frames) * kMicrosoftSynthRate / (std::max)(1u, rate)));
+            rate = kMicrosoftSynthRate;
+        }
         if (TestFakeAudio()) {
             AudioOutputFake* fake = new AudioOutputFake();
-            fake->Initialize(settings.sampleRate, settings.bufferFrames);
+            fake->Initialize(rate, frames);
             out = fake;
             status.device = L"test output";
         } else {
             AudioOutput* wasapi = new AudioOutput();
             wasapi->SetLargeBlocks(settings.largeBlocks);
-            if (wasapi->Initialize(settings.sampleRate, settings.bufferFrames, device)) {
+            wasapi->SetKeepRate(settings.microsoftSynth);
+            if (wasapi->Initialize(rate, frames, device)) {
                 out = wasapi;
                 status.device = device;
             } else {

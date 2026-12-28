@@ -724,6 +724,7 @@ void OfflineRendererPage::Draw(ConfigDocument& document, HWND owner) {
         add(v.ccCollapse, "skipping overwritten controller changes");
         add(v.bendCollapse, "thinning pitch bends");
         add(v.minNoteMs > 0u && renderMode_ == 0, "minimum note length");
+        add(v.microsoftSynth, "Microsoft synth sound");
         if (!unapplied.empty()) {
             const std::string note = "Uses your current settings, even unsaved ones. Live-only for now, so not in the file: " + unapplied + ".";
             ImGui::Dummy(ImVec2(0.0f, 8.0f * s - ImGui::GetStyle().ItemSpacing.y));

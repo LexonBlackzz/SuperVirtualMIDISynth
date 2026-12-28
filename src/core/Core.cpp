@@ -263,6 +263,15 @@ struct Core::Impl {
     // measured the first time a note uses it.
     std::unordered_map<uint64_t, float> brightness;
     float lowRateMax = 0.0f;   // cycles per output frame, 0 = no low-rate tails
+    // Everything the core derives from the output rate, except what the
+    // channels hold.  Below 32 kHz no tail drops its rate: half of 22 kHz
+    // would take highs that are still easy to hear.
+    void UseRate(uint32_t rate) {
+        cfg.sampleRate = rate;
+        fastReleaseFrames = MakeReleaseSamples(kMinReleaseSeconds, rate);
+        fastReleaseDecay = MakeReleaseDecay(kMinReleaseSeconds, rate);
+        lowRateMax = (cfg.halfRateTails || cfg.quarterRateTails) && rate >= 32000u ? cfg.lowRateMaxHz / float(rate) : 0.0f;
+    }
     void Brightness(VoiceInit& in) {
         if (lowRateMax <= 0.0f || in.end <= in.start + 2u || in.end > fonts.frames) return;
         const bool looped = (in.loopMode == 1u || in.loopMode == 3u) && in.loopEnd > in.loopStart + 2u &&
@@ -507,6 +516,7 @@ struct Core::Impl {
     uint32_t Units(uint32_t s) const { return warm[s].copies * Halves(s); }
     bool fontsPending = false;
     uint32_t pendingVoices = 0u;
+    uint32_t pendingRate = 0u;
     uint32_t growCeiling = UINT32_MAX;      // lowered when an allocation fails
     std::atomic<uint32_t> pendingLimit{0u};  // SetVoiceLimit, applied at the next block
     RuntimeConfigSnapshot live{}, pendingLive{};
@@ -1814,7 +1824,7 @@ struct Core::Impl {
         counted = segs = halfCount = quarterCount = shrunkCount = 0u;
         const uint32_t half = stretchFrames / 2u, quarter = stretchFrames / 4u;
         halfL = halfR = quarterL = quarterR = nullptr;
-        if (performance && (cfg.halfRateTails || cfg.quarterRateTails) && !busL) {
+        if (performance && lowRateMax > 0.0f && !busL) {
             const size_t need = size_t(half) * 2u + size_t(quarter) * 2u + 32u;
             if (halfStore.size() < need) halfStore.resize(need);
             std::fill(halfStore.begin(), halfStore.begin() + need, 0.0f);
@@ -2219,8 +2229,7 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     if (m.cfg.shrunkSamples) m.shrunk = SharedShrunk(fonts.samples, fonts.frames);
     m.live = config.live;
     m.floorGain = VoiceRetireThreshold();
-    m.fastReleaseFrames = MakeReleaseSamples(kMinReleaseSeconds, m.cfg.sampleRate);
-    m.fastReleaseDecay = MakeReleaseDecay(kMinReleaseSeconds, m.cfg.sampleRate);
+    m.UseRate(m.cfg.sampleRate);
     RenderBackend b = config.backend;
     // Auto (AVX512 doubles as auto in the configs) takes the widest the CPU
     // has; env SVMS_V4_AVX512=0 keeps AVX-512 off to compare against AVX2.
@@ -2251,7 +2260,6 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
             if (m.gpu) m.cfg.unrollLoops = false;
         }
     }
-    if (m.cfg.halfRateTails || m.cfg.quarterRateTails) m.lowRateMax = m.cfg.lowRateMaxHz / float(m.cfg.sampleRate);
     if (!m.Allocate((std::min)(m.cfg.maxVoices, (std::max)(1u, config.initialVoices)))) return false;
     m.ResetChannels();
     BuildVelocityTable(m.channels, m.live, m.velGain);
@@ -2279,6 +2287,7 @@ void Core::SetFonts(const CoreFonts& fonts) {
     impl_->pendingFonts = fonts;
     impl_->fontsPending = true;
 }
+void Core::SetSampleRate(uint32_t rate) { impl_->pendingRate = rate; }
 void Core::Resize(uint32_t maxVoices) { impl_->pendingVoices = maxVoices; }
 void Core::SetVoiceLimit(uint32_t maxVoices) { impl_->pendingLimit.store((std::max)(1u, maxVoices)); }
 
@@ -2313,12 +2322,22 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
         m.pendingPerformance = -1;
         if (!m.performance) m.merges.clear();   // owed note-offs go back to their notes
     }
-    if (m.fontsPending || (m.pendingVoices != 0u && m.pendingVoices != m.cfg.maxVoices)) {
-        // Sounding voices fade out over this block on the old store and pool;
-        // the block's events then play on the new ones.
+    const bool newRate = m.pendingRate != 0u && m.pendingRate != m.cfg.sampleRate;
+    if (m.fontsPending || newRate || (m.pendingVoices != 0u && m.pendingVoices != m.cfg.maxVoices)) {
+        // Sounding voices fade out over this block on the old store, pool and
+        // rate; the block's events then play on the new ones.
         m.FadeAll();
         m.Stretch(nullptr, 0u, 0u, left, right, frames, busLeft, busRight);
         m.ghosts.clear();
+        if (newRate) {
+            m.UseRate(m.pendingRate);
+            m.launched.clear();
+            m.launchedLayers.clear();
+            m.lowFilters.clear();
+            m.lowFilterAt.clear();
+            m.channels.RebuildCache(m.live, float(m.cfg.sampleRate));
+            for (uint8_t c = 0; c < kChannelCount; ++c) m.chan[c] = m.Snapshot(c);
+        }
         if (m.fontsPending) {
             m.fonts = m.pendingFonts;
             try { m.mods.assign(m.Modulates() ? m.hot.size() : 0u, Modulation{}); } catch (...) { m.mods.clear(); }
@@ -2344,7 +2363,7 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
         m.fontsPending = false;
         for (uint8_t c = 0; c < kChannelCount; ++c) m.RefreshPreset(c);
     }
-    m.pendingVoices = 0u;
+    m.pendingVoices = m.pendingRate = 0u;
 
     // Room for this block's notes: each may start a voice per layer (two
     // covers stereo pairs; a larger stack steals until the next block grows).

@@ -573,15 +573,16 @@ api.send_runtime_command(session, SVMS_COMMAND_SET_AUDIO_OUTPUT, 0u,
 `SET_AUDIO_OUTPUT` takes `key=value` lines: `backend` (`wasapi-shared` or
 `asio`), `device` (WASAPI endpoint or ASIO driver name), `frames` (1..8192;
 the exact ASIO buffer size, the nearest legal one when the driver does not
-offer it), `rate`, and `first_channel` (0-based first output of the ASIO
-stereo pair). Keys left out keep their value. The engine stops the output,
+offer it), `rate`, `first_channel` (0-based first output of the ASIO stereo
+pair), `large_blocks` (0 or 1) and `microsoft_synth` (0 or 1: WASAPI renders at
+22050 Hz and clips hard instead of limiting, like the synth in Windows). Keys left out keep their value. The engine stops the output,
 builds the new one and starts it; the synth keeps its voices and queued
 events. An ASIO driver that cannot start falls back to WASAPI shared.
 
 `QUERY_AUDIO_OUTPUT` returns the state as lines: `requested`, `active`,
 `frames`, `rate`, `first_channel`, `latency` (driver-reported output latency
 in frames), `xruns`, `capacity` (largest block the engine is sized for),
-`running`, `restarting`, `fallback`, `device`, `note` (why the stream differs
+`running`, `restarting`, `fallback`, `microsoft_synth`, `device`, `note` (why the stream differs
 from the request) and `error`.
 
 `PROBE_ASIO_DRIVER` takes a driver name and returns `sizes` (the legal buffer

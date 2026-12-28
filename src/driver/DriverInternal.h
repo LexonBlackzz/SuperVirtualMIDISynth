@@ -550,6 +550,7 @@ struct AudioOutputSettings {
     uint32_t sampleRate = 0;
     uint32_t asioFirstChannel = 0;
     bool largeBlocks = false;     // WASAPI: render once half the buffer is free
+    bool microsoftSynth = false;  // WASAPI: 22050 Hz and hard clipping
 };
 
 // What the audio output actually is (QueryAudioOutput).
@@ -563,6 +564,7 @@ struct AudioOutputStatus {
     uint32_t capacityFrames = 0;   // largest block the engine is sized for
     long outputLatencyFrames = 0;
     uint64_t xruns = 0;
+    bool microsoftSynth = false;   // the mode is asked for and this backend has it
     bool running = false;
     bool restarting = false;
     bool fallback = false;         // the requested backend failed
@@ -1009,6 +1011,9 @@ private:
     uint64_t dispatchCyclesCurrent_ = 0u;
     bool captureSf2Detail_ = false;
 
+    // audio.microsoft_synth is in effect (never on XP). Set by
+    // BuildAudioOutput, while no render callback runs.
+    bool microsoftSynth_ = false;
 #if defined(SVMS_XP_COMPAT)
     class AudioOutput* audioOutput;   // XP: concrete DirectSound/waveOut class
 #else

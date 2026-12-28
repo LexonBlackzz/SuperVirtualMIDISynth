@@ -587,7 +587,8 @@ typedef enum SVMS_Command {
     /* Result text: the program each channel last asked for, "p,p,..." (255 = none yet). */
     SVMS_COMMAND_QUERY_CHANNEL_PROGRAMS  = 0x0000012B,
     /* text = "key=value" lines: backend (wasapi-shared|asio), device, frames, rate,
-     * first_channel (0-based ASIO output pair). Missing keys keep their value. The
+     * first_channel (0-based ASIO output pair), large_blocks (0|1), microsoft_synth
+     * (0|1: 22050 Hz with hard clipping, WASAPI). Missing keys keep their value. The
      * audio output restarts in place; the call returns before it is done. */
     SVMS_COMMAND_SET_AUDIO_OUTPUT        = 0x0000012C,
     /* Result text: the audio output's state as "key=value" lines. */

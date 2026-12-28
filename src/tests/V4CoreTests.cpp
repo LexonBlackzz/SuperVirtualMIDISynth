@@ -505,6 +505,46 @@ static void FontSwapFadesAndDropsOldStore() {
     CHECK(MaxDiff(next, want) == 0.0f);
 }
 
+// The output may restart at another rate: old voices fade, and from the next
+// block on the core plays exactly like one that started at that rate.
+static void SampleRateChangesLive() {
+    TestFont font(16384);
+    CoreConfig c = Config();
+    const uint32_t before = c.sampleRate;
+    Core core;
+    CHECK(core.Init(c, font.fonts));
+    Play(core, {On(60, 0)}, 512, 512);
+    core.SetSampleRate(22050u);
+    Play(core, {}, 512, 512);
+    CHECK(core.Stats().active == 0u);
+    const std::vector<RenderEvent> notes = {On(60, 0), Off(60, 200)};
+    const Out got = Play(core, notes, 2048, 512);
+    c.sampleRate = 22050u;
+    Core ref, old;
+    CHECK(ref.Init(c, font.fonts));
+    CHECK(MaxDiff(got, Play(ref, notes, 2048, 512)) == 0.0f);
+    c.sampleRate = before;
+    CHECK(old.Init(c, font.fonts));
+    CHECK(MaxDiff(got, Play(old, notes, 2048, 512)) > 0.0f);
+}
+
+// At 22 kHz a half- or quarter-rate tail would lose what is left of the highs.
+static void NoLowRateTailsAt22k() {
+    TestFont font(16384, true);                  // 480 Hz sine at key 60
+    font.data->regions[0].releaseVolEnv = 0;     // 1 s release
+    for (uint32_t rate : {48000u, 22050u}) {
+        CoreConfig c = Config(16u);
+        c.sampleRate = rate;
+        c.performance = c.halfRateTails = c.quarterRateTails = true;
+        c.lowRateMaxHz = 22050.0f;
+        Core core;
+        CHECK(core.Init(c, font.fonts));
+        Play(core, {On(60, 0), Off(60, 512)}, 16384, 1024);
+        const CoreStats s = core.Stats();
+        CHECK((s.halfRateBlocks + s.quarterRateBlocks > 0u) == (rate == 48000u));
+    }
+}
+
 // Repeated notes reuse their launch values, which must follow a font swap
 // and a velocity curve change exactly like a fresh core.
 static void LaunchCacheFollowsChanges() {
@@ -1959,6 +1999,8 @@ int main() {
         {"DecimationSkipsQuietest", DecimationSkipsQuietest},
         {"RenderCapBoundsNotes", RenderCapBoundsNotes},
         {"FontSwapFadesAndDropsOldStore", FontSwapFadesAndDropsOldStore},
+        {"SampleRateChangesLive", SampleRateChangesLive},
+        {"NoLowRateTailsAt22k", NoLowRateTailsAt22k},
         {"MergedNoteOnLaunchesEach", MergedNoteOnLaunchesEach},
         {"LaunchCacheFollowsChanges", LaunchCacheFollowsChanges},
         {"PoolGrowsOnDemand", PoolGrowsOnDemand},
@@ -2007,7 +2049,7 @@ int main() {
         for (auto& t : tests) {
             // Half-rate tails are a CPU shortcut: the GPU renders every voice at full rate.
             if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose || t.fn == FilteredTailsStayClose ||
-                t.fn == HeldNotesGoLowRate || t.fn == ShrunkSamplesStayClose || t.fn == StealCutDropsTheVictim ||
+                t.fn == HeldNotesGoLowRate || t.fn == NoLowRateTailsAt22k || t.fn == ShrunkSamplesStayClose || t.fn == StealCutDropsTheVictim ||
                 t.fn == StereoPairsMatchSingles || t.fn == LookAheadMatchesNextBlock ||
                 t.fn == SharedVoicesMatchSeparate || t.fn == MatchingNotesMeet || t.fn == StormKeepsItsVoices) continue;   // the GPU never pairs
             const int before = g_failures;

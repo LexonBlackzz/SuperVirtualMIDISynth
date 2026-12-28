@@ -115,7 +115,8 @@ bool AudioOutput(const char* key, const json& v, const json& before, const Runti
         "\nrate=" + std::to_string(ValueAtKey(s, "audio.sample_rate").get<uint32_t>()) +
         "\nfirst_channel=" +
         std::to_string(ValueAtKey(s, "audio.asio_first_channel").get<uint32_t>()) +
-        "\nlarge_blocks=" + (ValueAtKey(s, "audio.large_blocks").get<bool>() ? "1" : "0");
+        "\nlarge_blocks=" + (ValueAtKey(s, "audio.large_blocks").get<bool>() ? "1" : "0") +
+        "\nmicrosoft_synth=" + (ValueAtKey(s, "audio.microsoft_synth").get<bool>() ? "1" : "0");
     if (text.size() >= sizeof(cmd.resultText)) return false;
     SetText(cmd, text);
     out.push_back(cmd);
@@ -185,6 +186,7 @@ const SettingRow kSettings[] = {
     {"audio.asio_first_channel", "ASIO output pair", "First ASIO output channel (0-based) of the stereo pair.", "Output", "", I, 0, 63, "", BOTH, V0, AudioOutput},
     {"audio.mono_downmix", "Mono output", "Both output channels carry the average of left and right.", "Output", "", B, NA, NA, "", BOTH, V0, Param<RT::SetMonoDownmix>},
     {"audio.large_blocks", "Large render blocks", "Renders as much of the buffer per block as is safe, for fewer, longer blocks.", "Output", "", B, NA, NA, "", BOTH, V0, AudioOutput},
+    {"audio.microsoft_synth", "Microsoft synth sound", "Renders at 22 kHz and clips hard instead of limiting, like the synth built into Windows. WASAPI only.", "Output", "", B, NA, NA, "", BOTH, V0, AudioOutput},
     // Sound
     {"synth.soundfont", "SoundFont", "The SoundFont file to play.", "Sound", "", S, NA, NA, "", BOTH, V0, SoundFontPath},
     {"synth.soundfonts", "SoundFont stack", "SoundFonts in priority order; earlier entries answer first.", "Sound", "", L, NA, NA, "", BOTH, V0, SoundFontStack},

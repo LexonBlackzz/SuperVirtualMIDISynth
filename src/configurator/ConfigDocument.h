@@ -43,6 +43,7 @@ struct ConfigValues {
     uint32_t bufferFrames = 2048;
     bool monoDownmix = false;
     bool largeBlocks = false;
+    bool microsoftSynth = false;
     uint32_t maxVoices = 1024;
     uint32_t voiceMemoryBudgetMB = 0;
     uint32_t renderThreads = 0;

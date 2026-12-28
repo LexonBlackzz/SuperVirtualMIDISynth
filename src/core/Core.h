@@ -113,6 +113,7 @@ public:
     void SetDecimation(bool on);                         // next block
     void SetPerformance(bool on);                        // next block
     void SetFonts(const CoreFonts& fonts);               // next block, voices fade
+    void SetSampleRate(uint32_t rate);                   // next block, voices fade
     void Resize(uint32_t maxVoices);                     // next block, voices fade
     void SetVoiceLimit(uint32_t maxVoices);              // live, next block: the pool grows to it, or
                                                          // new notes steal until under it

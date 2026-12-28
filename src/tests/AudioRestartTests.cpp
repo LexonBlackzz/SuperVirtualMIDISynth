@@ -348,6 +348,50 @@ void RestartWithStageEdits() {
     CHECK(CallbacksAdvance());
 }
 
+// The Microsoft synth mode runs the engine at 22050 Hz with a buffer of the
+// same length in time, and clips at full scale (or the master volume, if that
+// is lower) where the limiter would turn the music down.
+void MicrosoftSynthMode() {
+    CHECK(SetOutput("frames=960\nrate=48000\nmicrosoft_synth=1"));
+    CHECK(QueryValue("microsoft_synth") == "1");
+    CHECK(QueryNumber("rate") == 22050u);
+    CHECK(QueryNumber("frames") == 441u);
+    CHECK(CallbacksAdvance());
+    SVMS_LiveParams live{};
+    live.struct_size = sizeof(live);
+    live.struct_version = SVMS_STRUCT_VERSION_1;
+    CHECK(g_api.get_live_params(g_session, &live) == SVMS_RESULT_OK);
+    const float ceiling = (std::min)(1.0f, live.master_volume);
+    float in = 0.0f, out = 0.0f;
+    for (int round = 0; round < 10; ++round) {
+        for (uint32_t c = 0; c < 16; ++c)
+            for (uint32_t key = 48; key < 72; ++key)
+                g_api.send_short(g_session, 0x90u | c | (key << 8) | (127u << 16));
+        Sleep(30);
+        SVMS_TelemetryV3 t{};
+        t.struct_size = sizeof(t);
+        t.struct_version = SVMS_STRUCT_VERSION_1;
+        CHECK(g_api.get_telemetry_v3(g_session, &t) == SVMS_RESULT_OK);
+        in = (std::max)(in, t.limiter_input_peak_l);
+        out = (std::max)(out, t.limiter_output_peak_l);
+    }
+    std::printf("Microsoft synth mode: peak %g in, %g out, ceiling %g\n", in, out, ceiling);
+    CHECK(in > 2.0f * ceiling);
+    CHECK(out == ceiling);
+    for (uint32_t c = 0; c < 16; ++c) g_api.send_short(g_session, 0xB0u | c | (120u << 8));
+    CHECK(WaitFor(&VoicesQuiet, 3000));
+    // Other output changes keep the mode; switching it off brings the rate back.
+    CHECK(SetOutput("frames=1920"));
+    CHECK(QueryNumber("rate") == 22050u);
+    CHECK(QueryNumber("frames") == 882u);
+    CHECK(SetOutput("microsoft_synth=0"));
+    CHECK(QueryValue("microsoft_synth") == "0");
+    CHECK(QueryNumber("rate") == 48000u);
+    CHECK(QueryNumber("frames") == 1920u);
+    CHECK(CallbacksAdvance());
+    CHECK(Command(SVMS_COMMAND_SET_AUDIO_OUTPUT, "microsoft_synth=2") != SVMS_RESULT_OK);
+}
+
 void SetAudioOutputRejectsUnknown() {
     std::string out;
     CHECK(Command(SVMS_COMMAND_SET_AUDIO_OUTPUT, "bogus=1", &out) != SVMS_RESULT_OK);
@@ -466,6 +510,7 @@ int main(int argc, char** argv) {
     RestartGrowsCapacity();
     RestartStorm();
     RestartWithStageEdits();
+    MicrosoftSynthMode();
     SetAudioOutputRejectsUnknown();
     QueryAfterFallback();
 

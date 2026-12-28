@@ -117,6 +117,10 @@ static bool ParseAudioOutputRequest(const char* text, AudioOutputSettings& s,
             uint32_t on = 0u;
             ok = ParseUnsigned(value, 0u, 1u, on);
             s.largeBlocks = on != 0u;
+        } else if (key == "microsoft_synth") {
+            uint32_t on = 0u;
+            ok = ParseUnsigned(value, 0u, 1u, on);
+            s.microsoftSynth = on != 0u;
         } else {
             ok = false;
         }
@@ -823,21 +827,23 @@ svms::RLResult Driver::HandleRuntimeLinkCommand(
         engineConfig_.sampleRate = settings.sampleRate;
         engineConfig_.asioFirstChannel = settings.asioFirstChannel;
         engineConfig_.largeBlocks = settings.largeBlocks;
+        engineConfig_.microsoftSynth = settings.microsoftSynth;
         RequestAudioRestart(settings);
         strncpy_s(resultText, kText, "audio output: restarting", _TRUNCATE);
         return svms::RLResult::Ok;
     }
     case RT::QueryAudioOutput: {
         const AudioOutputStatus s = GetAudioOutputStatus();
-        char head[200];
+        char head[240];
         std::snprintf(head, sizeof(head),
                       "requested=%s\nactive=%s\nframes=%u\nrate=%u\nfirst_channel=%u\n"
                       "latency=%ld\nxruns=%llu\ncapacity=%u\nrunning=%d\nrestarting=%d\n"
-                      "fallback=%d\n",
+                      "fallback=%d\nmicrosoft_synth=%d\n",
                       AudioBackendName(s.requested), AudioBackendName(s.active), s.frames,
                       s.rate, s.firstChannel, s.outputLatencyFrames,
                       static_cast<unsigned long long>(s.xruns), s.capacityFrames,
-                      s.running ? 1 : 0, s.restarting ? 1 : 0, s.fallback ? 1 : 0);
+                      s.running ? 1 : 0, s.restarting ? 1 : 0, s.fallback ? 1 : 0,
+                      s.microsoftSynth ? 1 : 0);
         const std::string text = std::string(head) + "device=" + Utf8FromWide(s.device) +
                                  "\nnote=" + s.note + "\nerror=" + s.error;
         strncpy_s(resultText, kText, text.c_str(), _TRUNCATE);

@@ -918,7 +918,10 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
                 output[2u * i + 1u] = mid;
             }
         }
-        self->limiter.Process(output, numFrames, 2, self->postHighPass);
+        if (self->microsoftSynth_)
+            self->limiter.Clip(output, numFrames, (std::min)(1.0f, snap->masterVolume));
+        else
+            self->limiter.Process(output, numFrames, 2, self->postHighPass);
 #if !defined(SVMS_XP_COMPAT)
         self->liveRecorder_.Capture(output, numFrames);
         g_outputScopeRing.Push(output, numFrames, self->sampleRate);

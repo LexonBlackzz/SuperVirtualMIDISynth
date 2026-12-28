@@ -122,6 +122,8 @@ public:
     // Render only once half the buffer is free (blocks follow the buffer size,
     // not the device period). Set before Initialize.
     void SetLargeBlocks(bool on) { largeBlocks_ = on; }
+    // Keeps the rate given to Initialize; Windows converts it to the device's.
+    void SetKeepRate(bool on) { keepRate_ = on; }
     void Shutdown() override;
     bool Start() override;
     void Stop() override;
@@ -164,6 +166,7 @@ private:
     uint32_t callbackFrameLimit_;
     uint32_t minBlockFrames_ = 0u;
     bool largeBlocks_ = false;
+    bool keepRate_ = false;
     uint32_t requestedBufferFrames_;
     RenderCallback renderCallback_;
     void* userData_;
@@ -213,7 +216,7 @@ inline bool AudioOutput::Initialize(uint32_t sampleRate, uint32_t bufferFrames,
     }
     comInitialized_ = SUCCEEDED(hr);
 
-    if (!OpenEndpoint(false, false)) return false;
+    if (!OpenEndpoint(keepRate_, false)) return false;
     callbackFrameLimit_ = bufferFrames_;
     renderScratch_.resize(static_cast<size_t>(callbackFrameLimit_) * 2u);
 
@@ -344,8 +347,9 @@ inline bool AudioOutput::OpenEndpoint(bool preserveEngineRate,
     if (!preserveEngineRate) {
         sampleRate_ = pwfx->nSamplesPerSec;
     } else if (pwfx->nSamplesPerSec != sampleRate_) {
-        // Keep the established synth/output-frame clock after moving to an
-        // endpoint with a different mix rate. Shared WASAPI performs the rate
+        // Keep the engine's own rate (SetKeepRate), or the established
+        // synth/output-frame clock after moving to an endpoint with a
+        // different mix rate. Shared WASAPI performs the rate
         // conversion, so MIDI timing and live voice pitch remain unchanged.
         recoveryFormat.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
         recoveryFormat.nChannels = 2;

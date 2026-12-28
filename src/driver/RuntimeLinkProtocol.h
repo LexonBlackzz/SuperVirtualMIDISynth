@@ -274,7 +274,8 @@ enum class RLCommandType : uint32_t {
     SetStage              = 0x0000012A,
     // Returns the program each channel last asked for, "p,p,..." (255 = none yet).
     QueryChannelPrograms  = 0x0000012B,
-    // text = "key=value" lines (backend, device, frames, rate, first_channel);
+    // text = "key=value" lines (backend, device, frames, rate, first_channel,
+    // large_blocks, microsoft_synth);
     // missing keys keep their value. Restarts the audio output; returns at once.
     SetAudioOutput        = 0x0000012C,
     // Returns the audio output's state as "key=value" lines.

@@ -163,7 +163,8 @@ void ApplyAudioOutputLive(const ConfigValues& w) {
     const std::string request = std::string("backend=") + (IsAsio(w) ? "asio" : "wasapi-shared") +
         "\ndevice=" + W2U(w.audioDevice) + "\nframes=" + std::to_string(w.bufferFrames) +
         "\nrate=" + std::to_string(w.sampleRate) + "\nfirst_channel=" + std::to_string(w.asioFirstChannel) +
-        "\nlarge_blocks=" + (w.largeBlocks ? "1" : "0");
+        "\nlarge_blocks=" + (w.largeBlocks ? "1" : "0") +
+        "\nmicrosoft_synth=" + (w.microsoftSynth ? "1" : "0");
     std::string result;
     if (SendLiveText(SVMS_COMMAND_SET_AUDIO_OUTPUT, request, result)) NoteLiveChange();
 }
@@ -697,11 +698,33 @@ static void BlocksCard(ConfigDocument& doc) {
     ui::EndCard();
 }
 
+// Windows only: the mode needs WASAPI to convert its rate.
+static void MicrosoftSynthCard(ConfigDocument& doc) {
+#ifdef _WIN32
+    ConfigValues& w = doc.Working();
+    if (IsAsio(w)) return;
+    const float s = ui::Scale();
+    ui::BeginCard("##mssynth", "Microsoft synth sound", nullptr, 0.0f, "msSynth");
+    ui::BeginRow("microsoftSynth", "Sound like the Microsoft synth",
+                 "Renders at 22 kHz and clips hard when it is too loud, like the synth built into Windows. Songs made for that synth can depend on it: very high notes fold down into harsh tones. The sample rate and the master limiter are not used while this is on. Pair it with a GM SoundFont. Off by default.",
+                 ImVec2(46.0f * s, 28.0f * s));
+    if (ui::Toggle("##microsoftsynth", &w.microsoftSynth)) {
+        doc.MarkDirty();
+        ApplyAudioOutputLive(w);
+    }
+    ui::EndRow();
+    ui::EndCard();
+#else
+    (void)doc;
+#endif
+}
+
 void DrawOutputPage(ConfigDocument& doc, const EasterEggState& eggs) {
     DeviceCard(doc, eggs);
     ChannelsCard(doc);
     LatencyCard(doc);
     BlocksCard(doc);
+    MicrosoftSynthCard(doc);
     SynthCard(doc);
 }
 

@@ -60,6 +60,7 @@ const SettingDef kSettings[] = {
     {"monoDown", "Mono output (downmix)", O, "Output", "mono downmix stereo left right both ears", nullptr, nullptr, false, D(&V::monoDownmix)},
     {"buf", "Buffer size / latency", O, "Output \xE2\x80\xBA Latency", "buffer frames latency delay crackle stutter", nullptr, nullptr, kAudioRestart, D(&V::bufferFrames)},
     {"largeBlk", "Large render blocks", O, "Output \xE2\x80\xBA Latency", "large blocks block size buffer render overhead cpu load period", nullptr, nullptr, kAudioRestart, D(&V::largeBlocks)},
+    {"msSynth", "Microsoft synth sound", O, "Output", "microsoft gs wavetable synth msgs windows 22 khz 22050 clip clipping aliasing", nullptr, nullptr, kAudioRestart, D(&V::microsoftSynth)},
     {"sr", "Sample rate", O, "Output \xE2\x80\xBA Latency", "sample rate 44100 48000 khz", nullptr, nullptr, kAudioRestart, D(&V::sampleRate)},
     {"synthBe", "Synth backend (OmniMIDI, KDMAPI, WinMM)", O, "Output \xE2\x80\xBA Different synth", "kdmapi omnimidi winmm dll backend route", nullptr, "out", true, D(&V::apiBackend)},
     {"profile", "Performance profile", P, "Performance", "accurate balanced extreme preset", nullptr, nullptr, false, nullptr},
