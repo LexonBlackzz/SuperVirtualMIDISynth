@@ -505,6 +505,28 @@ static void FontSwapFadesAndDropsOldStore() {
     CHECK(MaxDiff(next, want) == 0.0f);
 }
 
+// Live and offline hosts build the core from the user's settings the same way.
+static void UserSettingsReachTheCore() {
+    TestFont font(16384);
+    EngineConfig user = EngineConfig::Default();
+    const auto level = [&](float curve, float master) {
+        user.velocityCurve = curve;
+        user.masterVolume = master;
+        CoreConfig c = MakeCoreConfig(user);
+        c.renderThreads = 1u;
+        Core core;
+        CHECK(core.Init(c, font.fonts));
+        const Out out = Play(core, {On(60, 0, 0, 40)}, 512, 512);
+        float peak = 0.0f;
+        for (float x : out.l) peak = (std::max)(peak, std::fabs(x));
+        return peak;
+    };
+    const float plain = level(1.0f, 1.0f);
+    CHECK(plain > 0.0f);
+    CHECK(level(2.0f, 1.0f) < 0.5f * plain);
+    CHECK(std::fabs(level(1.0f, 0.5f) - 0.5f * plain) < 1e-4f * plain);
+}
+
 // The output may restart at another rate: old voices fade, and from the next
 // block on the core plays exactly like one that started at that rate.
 static void SampleRateChangesLive() {
@@ -1999,6 +2021,7 @@ int main() {
         {"DecimationSkipsQuietest", DecimationSkipsQuietest},
         {"RenderCapBoundsNotes", RenderCapBoundsNotes},
         {"FontSwapFadesAndDropsOldStore", FontSwapFadesAndDropsOldStore},
+        {"UserSettingsReachTheCore", UserSettingsReachTheCore},
         {"SampleRateChangesLive", SampleRateChangesLive},
         {"NoLowRateTailsAt22k", NoLowRateTailsAt22k},
         {"MergedNoteOnLaunchesEach", MergedNoteOnLaunchesEach},

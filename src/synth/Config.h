@@ -354,6 +354,26 @@ struct RuntimeConfigSnapshot {
     bool gmVolumeCurve = true;
 };
 
+// The live part of `cfg`.  Zeroed first: the driver compares snapshots as bytes.
+inline void FillSnapshot(const EngineConfig& cfg, RuntimeConfigSnapshot& s) {
+    std::memset(static_cast<void*>(&s), 0, sizeof(s));
+    s.masterVolume = cfg.masterVolume;
+    s.velocityCurve = cfg.velocityCurve;
+    s.velocityFloor = cfg.velocityFloor;
+    s.velocityIgnoreBelow = cfg.velocityIgnoreBelow;
+    s.ignoreVelocity = cfg.ignoreVelocity;
+    s.monoOutput = cfg.monoOutput;
+    s.enableReverb = cfg.enableReverb;
+    s.enableChorus = cfg.enableChorus;
+    s.enableFilter = cfg.enableFilter;
+    s.enableModulators = cfg.enableModulators;
+    s.interpolation = cfg.interpolation;
+    s.filterType = cfg.filterType;
+    s.panLaw = cfg.panLaw;
+    s.correctnessMode = cfg.correctnessMode;
+    s.gmVolumeCurve = cfg.gmVolumeCurve;
+}
+
 // ── Atomic process-local live-config mailbox ───────────────────────────
 // Every field is std::atomic so the audio thread's seqlock-guarded copy
 // never performs a non-atomic read while the control thread is writing.

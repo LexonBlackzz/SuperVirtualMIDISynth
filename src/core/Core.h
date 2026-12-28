@@ -79,6 +79,30 @@ struct CoreConfig {
                                false, true};
 };
 
+// The user's settings for the core, the same live and offline.  The host adds
+// its block size, rate, threads and GPU.
+inline CoreConfig MakeCoreConfig(const EngineConfig& cfg) {
+    CoreConfig c;
+    c.maxVoices = cfg.maxVoices;
+    c.backend = cfg.renderBackend;
+    c.rotationMode = cfg.phaseRotationMode;
+    c.decimation = cfg.decimation;
+    c.performance = !cfg.correctnessMode;
+    c.renderCapPercent = cfg.renderCapPercent;
+    c.dropZeroLifeVictims = cfg.dropZeroLifeVictims;
+    c.keyMerge = cfg.keyMerge;
+    c.halfRateTails = cfg.halfRateTails;
+    c.quarterRateTails = cfg.quarterRateTails;
+    c.lowRateHeld = cfg.lowRateHeld;
+    c.lowRateFiltered = cfg.lowRateFiltered;
+    c.shrunkSamples = cfg.shrunkSamples;
+    c.stealCut = cfg.stealCut;
+    c.lowRateMaxHz = float(cfg.lowRateMaxHz);
+    c.tuningEdo = cfg.tuningEdo;
+    FillSnapshot(cfg, c.live);
+    return c;
+}
+
 struct CoreStats {
     uint32_t active = 0u, ghosts = 0u, mixed = 0u;
     uint64_t launches = 0u, steals = 0u, dropped = 0u, resets = 0u;

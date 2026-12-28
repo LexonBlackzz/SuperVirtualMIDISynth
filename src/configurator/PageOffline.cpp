@@ -370,9 +370,10 @@ void OfflineRendererPage::Start(const ConfigDocument& document) {
         append(L"--stems"); append(kModes[stemMode_]);
     }
     if (fullVelocity_) append(L"--full-velocity");
-    if (releaseBus_ && renderMode_ == 0) append(L"--release-bus");
+    append(L"--synth"); append(values.v4Core ? L"v4" : L"legacy");
+    if (releaseBus_ && renderMode_ == 0 && !values.v4Core) append(L"--release-bus");
     if (renderMode_ == 1) append(L"--bassmidi-mode");
-    if (shards_ > 1) { append(L"--shards"); append(std::to_wstring(shards_)); }
+    if (shards_ > 1 && !values.v4Core) { append(L"--shards"); append(std::to_wstring(shards_)); }
     if (stemTracks_[0]) { append(L"--tracks"); append(std::wstring(stemTracks_, stemTracks_ + std::strlen(stemTracks_))); }
     append(L"--sample-rate"); append(std::to_wstring(values.sampleRate));
     append(L"--max-voices"); append(std::to_wstring(values.maxVoices));
@@ -658,7 +659,9 @@ void OfflineRendererPage::Draw(ConfigDocument& document, HWND owner) {
     ImGui::InputTextWithHint("Only tracks##stem", "all (or e.g. 1,3,5)", stemTracks_,
                              sizeof(stemTracks_), ImGuiInputTextFlags_CharsNoBlank);
     ImGui::SetNextItemWidth(220.0f * s);
-    ImGui::Combo("Sound model##rmode", &renderMode_, "Exact engine\0BASSMIDI-style (KMC)\0");
+    ImGui::Combo("Sound model##rmode", &renderMode_,
+                 v.v4Core ? "Exact engine (v4)\0BASSMIDI-style (KMC)\0"
+                          : "Exact engine (v3)\0BASSMIDI-style (KMC)\0");
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Exact engine: every note as the synth plays it.\n"
                           "BASSMIDI-style: imitates KMC/BASSMIDI on huge Black MIDI. Notes are held at least 4 ms, a full pool drops notes that are not louder than its quietest voice, DC offset is kept, and a program change to a preset the SoundFont lacks stays silent.\n"
@@ -666,6 +669,7 @@ void OfflineRendererPage::Draw(ConfigDocument& document, HWND owner) {
     ImGui::Checkbox("Full velocity##fullvel", &fullVelocity_);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Every note plays at velocity 127.");
+    if (!v.v4Core) {   // v3 only
     ImGui::BeginDisabled(renderMode_ != 0);
     ImGui::Checkbox("Release bus (experimental)##releasebus", &releaseBus_);
     ImGui::EndDisabled();
@@ -687,6 +691,7 @@ void OfflineRendererPage::Draw(ConfigDocument& document, HWND owner) {
     ImGui::SliderInt("Parallel shards##shards", &shards_, 1, 32);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Splits notes by key across this many synth cores that plan in parallel.\nFor huge Black MIDI. The voice limit is divided between them; each core loads its own SoundFont copy.");
+    }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Per-track render runs one synth per track, as many at once as your render threads.\n"

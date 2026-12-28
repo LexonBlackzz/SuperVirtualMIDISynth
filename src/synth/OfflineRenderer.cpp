@@ -101,7 +101,7 @@ struct Options {
     uint32_t maxSeconds = 0u;          // --max-seconds: stop the MIDI after N s (0 = all)
     uint32_t fromSeconds = 0u;         // --from: start at this point of the MIDI (s)
     bool canonicalSynth = false;
-    bool v4Core = false;               // --synth v4 / SVMS_CORE=v4
+    bool v4Core = false;               // --synth v4, else synth.core / SVMS_CORE
     std::wstring cancelEvent;
     std::vector<uint32_t> stemTracks;  // --tracks: keep notes of these tracks only
     std::wstring stems;                // --stems separate|merge|both: one instance per track
@@ -233,6 +233,7 @@ bool ReportScanProgress(uint64_t processed, uint64_t total,
 // Seeds `o` from the active engine config so the renderer matches the live
 // synth unless a flag says otherwise.
 void ApplyConfigDefaults(const EngineConfig& cfg, Options& o) {
+    o.v4Core = cfg.v4Core;
     o.tuningEdo = cfg.tuningEdo;
     o.phaseRotationMode = cfg.phaseRotationMode;
     o.gpuApi = cfg.gpuApi;
@@ -340,7 +341,7 @@ void Usage() {
            L"  --sample-rate N       Output rate (default: V3 config)\n"
            L"  --max-voices N        Voice limit, 1-524288 or the build's SVMS_MAX_POLYPHONY (default: V3 config)\n"
            L"  --render-threads N     Total voice-render threads, 0-64 (default: V3 config)\n"
-           L"  --synth legacy|canonical|v4  Offline synthesis core (SVMS_CORE=v4 also picks v4)\n"
+           L"  --synth legacy|canonical|v4  Offline synthesis core (default: V3 config, legacy = v3)\n"
            L"  --event-buffer-mb N   Parsed-event ring (default 128 MiB)\n"
            L"  --block-frames N      Render block size (default 8192)\n"
            L"  --tail-seconds N      Maximum natural-release tail (default 30)\n"
@@ -437,10 +438,9 @@ bool ParseOptions(int argc, wchar_t** argv, Options& o) {
         else if (arg == L"--synth") {
             const auto p=value(); if (!p) return false;
             const std::wstring name=p;
-            if (name == L"legacy") o.canonicalSynth=false;
-            else if (name == L"canonical") o.canonicalSynth=true;
-            else if (name == L"v4") o.v4Core=true;
-            else return false;
+            if (name != L"legacy" && name != L"canonical" && name != L"v4") return false;
+            o.canonicalSynth = name == L"canonical";
+            o.v4Core = name == L"v4";
         }
         else if (arg == L"--tuning-edo") { const auto p=value(); if (!p || !ParseU32(p,12,31,o.tuningEdo) || (o.tuningEdo!=12 && o.tuningEdo!=31)) return false; }
         else if (arg == L"--no-limiter") o.limiterEnabled = false;
@@ -1320,7 +1320,9 @@ public:
         config.limiterAttackMs = o.limiterAttackMs;
         config.limiterReleaseMs = o.limiterReleaseMs;
         config.phaseRotationMode = o.phaseRotationMode;
+        config.tuning = o.tuning;   // reverb, mono, the retire level
         if (!host_.Initialize(config, error)) return false;
+        summary_ = !o.machineProgress && o.stemTracks.empty();
         core::CoreFonts fonts;
         fonts.count = (std::min)(host_.FontCount(), uint32_t(kMaxSoundFontStackEntries));
         for (uint32_t i = 0u; i < fonts.count; ++i) {
@@ -1330,7 +1332,7 @@ public:
         fonts.samples = host_.SampleData();
         fonts.hilbert = host_.HilbertData();
         fonts.frames = host_.SampleFrames();
-        core::CoreConfig c;
+        core::CoreConfig c = core::MakeCoreConfig(*o.tuning);
         c.maxVoices = o.maxVoices;
         c.maxFrames = (std::max)(o.blockFrames, 1u);
         c.sampleRate = o.sampleRate;
@@ -1340,9 +1342,8 @@ public:
         c.tuningEdo = o.tuningEdo;
         c.gpu = core::kGpuStageOffered && (o.gpuApi == 1u || o.gpuApi == 3u);   // the v4 GPU stage is Vulkan only
         if (o.gpuApi != 0u && !c.gpu) std::fprintf(stderr, "v4 renders on the CPU: the GPU setting is ignored\n");
-        c.live.masterVolume = 1.0f;   // the host applies master volume after
-        // Performance mode offline: SVMS_CORRECTNESS_MODE=0, as for the driver.
-        if (const char* mode = std::getenv("SVMS_CORRECTNESS_MODE")) c.performance = mode[0] == '0';
+        c.live.masterVolume = o.masterVolume;
+        c.renderCapPercent = 0u;   // depends on how fast the machine renders
         if (const char* pair = std::getenv("SVMS_PAIR_STEREO")) c.pairStereo = pair[0] != '0';
         if (const char* stack = std::getenv("SVMS_STACK_NOTES")) c.stackNotes = stack[0] != '0';
         if (const char* share = std::getenv("SVMS_SHARE_VOICES")) c.shareVoices = share[0] != '0';
@@ -1398,6 +1399,7 @@ public:
         }
         return true;
     }
+    bool ReverbActive() const override { return host_.ReverbActive(); }
     uint32_t Active() const override { return core_.Stats().active; }
     uint32_t Tails() const override { return core_.Stats().ghosts; }
     uint32_t Steals() const override { return uint32_t(core_.Stats().steals); }
@@ -1453,8 +1455,10 @@ private:
     std::vector<RenderEvent> batch_;
     std::vector<RealtimeEvent> pending_;
     uint32_t maxFrames_ = 4096u;
+    bool summary_ = true;
 public:
     ~V4OfflineSession() override {
+        if (!summary_) return;
         const core::CoreStats st = core_.Stats();
         std::fprintf(stderr, "v4 core: plan %.2f s, render %.2f s, post %.2f s, launches %llu, steals %llu, dropped %llu, voice-samples %.3g, segments %.3g, ghosts lost %llu, merged %llu, half-rate voice-blocks %.3g, quarter-rate %.3g\n",
                      st.planSeconds, st.renderSeconds, st.postSeconds, (unsigned long long)st.launches,
@@ -1876,7 +1880,9 @@ int RendererMain(int argc, wchar_t** argv) {
     }
     const EngineConfig engineConfig = EngineConfig::Load();
 #else
-    EngineConfig engineConfig{};
+    EngineConfig engineConfig = EngineConfig::Default();
+    const char* core = std::getenv("SVMS_CORE");
+    engineConfig.v4Core = core && std::strcmp(core, "v4") == 0;
     engineConfig.sampleRate = kDefaultSampleRate;
     engineConfig.maxVoices = 4096u;
     engineConfig.renderThreads = 1u;
@@ -1977,8 +1983,7 @@ static int RenderOne(svms::Options o, const svms::EngineConfig& engineConfig,
     if (!ring.IsValid()) return fail("cannot allocate parsed-event ring");
 
     std::unique_ptr<OfflineSessionSynth> synth;
-    const char* coreEnv = std::getenv("SVMS_CORE");
-    if (o.v4Core || (coreEnv && std::strcmp(coreEnv, "v4") == 0))
+    if (o.v4Core)
         synth = std::make_unique<V4OfflineSession>();
     else if (o.maxVoices > kMaxPolyphony * (std::max)(o.shards, 1u))
         return fail("--max-voices above the v3 core's limit: the v4 core (--synth v4) takes any pool");

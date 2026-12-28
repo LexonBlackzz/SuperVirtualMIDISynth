@@ -714,27 +714,11 @@ bool Driver::Initialize() {
 #endif
 
     configSnapshot = new RuntimeConfigSnapshot();
-    std::memset(configSnapshot, 0, sizeof(RuntimeConfigSnapshot));
-    configSnapshot->masterVolume = cfg.masterVolume;
-    configSnapshot->velocityCurve = cfg.velocityCurve;
-    configSnapshot->velocityFloor = cfg.velocityFloor;
-    configSnapshot->velocityIgnoreBelow = cfg.velocityIgnoreBelow;
-    configSnapshot->ignoreVelocity = cfg.ignoreVelocity;
-    configSnapshot->monoOutput = cfg.monoOutput;
-    configSnapshot->enableReverb = cfg.enableReverb;
-    configSnapshot->enableChorus = cfg.enableChorus;
-    configSnapshot->enableFilter = cfg.enableFilter;
-    configSnapshot->enableModulators = cfg.enableModulators;
-    configSnapshot->interpolation = cfg.interpolation;
-    configSnapshot->filterType = cfg.filterType;
-    configSnapshot->panLaw = cfg.panLaw;
-    configSnapshot->correctnessMode = cfg.correctnessMode;
-    configSnapshot->gmVolumeCurve = cfg.gmVolumeCurve;
+    FillSnapshot(cfg, *configSnapshot);
 
 #if !defined(SVMS_XP_COMPAT)
     if (cfg.v4Core) {
-        core::CoreConfig c;
-        c.maxVoices = cfg.maxVoices;
+        core::CoreConfig c = core::MakeCoreConfig(cfg);
         c.maxFrames = (std::max)(bufferCapacity, kV4MaxFrames);
         c.sampleRate = sampleRate;
         c.renderThreads = renderThreads;
@@ -743,22 +727,6 @@ bool Driver::Initialize() {
             if (svms::g_yieldToPlayer.load(std::memory_order_relaxed))
                 svms::ApplyRenderThreadPriority(svms::RenderThreadRole::Worker);
         };
-        c.backend = cfg.renderBackend;
-        c.rotationMode = cfg.phaseRotationMode;
-        c.decimation = cfg.decimation;
-        c.performance = !cfg.correctnessMode;
-        c.renderCapPercent = cfg.renderCapPercent;
-        c.dropZeroLifeVictims = cfg.dropZeroLifeVictims;
-        c.keyMerge = cfg.keyMerge;
-        c.halfRateTails = cfg.halfRateTails;
-        c.quarterRateTails = cfg.quarterRateTails;
-        c.lowRateHeld = cfg.lowRateHeld;
-        c.lowRateFiltered = cfg.lowRateFiltered;
-        c.shrunkSamples = cfg.shrunkSamples;
-        c.stealCut = cfg.stealCut;
-        c.lowRateMaxHz = float(cfg.lowRateMaxHz);
-        c.tuningEdo = cfg.tuningEdo;
-        c.live = *configSnapshot;
         // The v4 GPU stage runs on Vulkan: Auto takes the first device.
         c.gpu = core::kGpuStageOffered && (cfg.gpuApi == 1u || cfg.gpuApi == 3u);
         c.gpuDevice = cfg.gpuApi == 3u ? cfg.gpuDeviceIndex : 0u;
