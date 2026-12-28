@@ -98,10 +98,27 @@ struct Cursor {
     }
 };
 
+// The row filter's primitives (Kernel.inl).
+#define SVMS_KERNEL_ROWS 1
+inline F Quad(const float* const* p, uint32_t n) {
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(p[0] + n)), _mm_loadu_ps(p[1] + n), 1);
+}
+inline void Turn4(F (&v)[4]) {
+    const F t0 = _mm256_unpacklo_ps(v[0], v[1]), t1 = _mm256_unpackhi_ps(v[0], v[1]);
+    const F t2 = _mm256_unpacklo_ps(v[2], v[3]), t3 = _mm256_unpackhi_ps(v[2], v[3]);
+    v[0] = _mm256_shuffle_ps(t0, t2, 0x44); v[1] = _mm256_shuffle_ps(t0, t2, 0xee);
+    v[2] = _mm256_shuffle_ps(t1, t3, 0x44); v[3] = _mm256_shuffle_ps(t1, t3, 0xee);
+}
+inline void AddFold(float* dst, F v) {
+    const __m128 sum = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    _mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), sum));
+}
+
 #include "core/Kernel.inl"
 
 }  // namespace avx2
 
 RunFn Avx2Run() { return &avx2::Run; }
+FilterRowsFn Avx2FilterRows() { return &avx2::FilterRows; }
 
 }  // namespace svms::core

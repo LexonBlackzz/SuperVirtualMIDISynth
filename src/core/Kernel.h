@@ -29,6 +29,11 @@ struct RunArgs {
     bool mute = false;                  // decimated: advance, mix nothing
     uint32_t ahead = 0u;                // also mix this many frames past the end, leaving the voice at the end...
     bool* aheadDone = nullptr;          // ...set when that was done (only where they fit the last chunk)
+    // Set to feed the row filter: the run stores the plain samples (in the
+    // kernel's own unit) and the envelope's gains from index 0 on and mixes
+    // nothing.  Whole chunks may write up to 16 values past the end.
+    float* rawG = nullptr;
+    float* rawX[2] = {nullptr, nullptr};   // the voice and its twin
 };
 
 // Renders up to `frames` frames of `v` into args.out*[0..) and returns the
@@ -49,6 +54,22 @@ static inline void Prefetch(const void* p) {
     (void)p;
 #endif
 }
+
+// Filtered voices that nothing happens to are filtered sixteen at a time, one
+// per lane, where a voice alone has to shuffle its lanes for every frame.  A
+// row is one voice, or one half of a stereo pair.
+inline constexpr int kFilterRows = 16;
+struct FilterRow {
+    const float* x;             // samples and gains as RunArgs::rawX / rawG store them
+    const float* g;
+    float a0, b1, b2, z1, z2;
+    float mixL, mixR;
+};
+// Filters `frames` frames of every row and adds them to L and R.
+using FilterRowsFn = void (*)(FilterRow (&rows)[kFilterRows], uint32_t frames, float* L, float* R);
+FilterRowsFn Sse2FilterRows();
+FilterRowsFn Avx2FilterRows();
+FilterRowsFn Avx512FilterRows();
 
 RunFn ScalarRun();
 RunFn Sse2Run();

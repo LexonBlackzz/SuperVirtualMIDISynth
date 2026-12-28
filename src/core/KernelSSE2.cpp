@@ -43,10 +43,17 @@ template <int N> inline void Fetch(const int16_t* const (&src)[N], uint64_t pos,
     }
 }
 
+// The row filter's primitives (Kernel.inl).
+#define SVMS_KERNEL_ROWS 1
+inline F Quad(const float* const* p, uint32_t n) { return _mm_loadu_ps(p[0] + n); }
+inline void Turn4(F (&v)[4]) { _MM_TRANSPOSE4_PS(v[0], v[1], v[2], v[3]); }
+inline void AddFold(float* dst, F v) { _mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), v)); }
+
 #include "core/Kernel.inl"
 
 }  // namespace sse2
 
 RunFn Sse2Run() { return &sse2::Run; }
+FilterRowsFn Sse2FilterRows() { return &sse2::FilterRows; }
 
 }  // namespace svms::core

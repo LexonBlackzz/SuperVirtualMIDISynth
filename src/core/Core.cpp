@@ -1552,8 +1552,9 @@ struct Core::Impl {
         return ca.vibCents == cb.vibCents && ca.vibStep == cb.vibStep && ca.vibPhase == cb.vibPhase &&
                ca.vibDelay == cb.vibDelay && !(chanStart[a.channel].depth > 0.0f) && !(chanStart[b.channel].depth > 0.0f);
     }
-    // Finds the leads among a job's items.
-    void Share(const uint32_t* list, uint32_t n, bool buses) {
+    // Finds the leads among a job's items.  Returns whether any of its voices
+    // is filtered.
+    bool Share(const uint32_t* list, uint32_t n, bool buses) {
         Sharing& sh = sharing;
         uint32_t size = 2u;
         while (size < 2u * n) size *= 2u;
@@ -1564,6 +1565,7 @@ struct Core::Impl {
         sh.leads.assign(n, 0u);
         bool quiet[kChannelCount];
         for (uint32_t c = 0u; c < kChannelCount; ++c) quiet[c] = ops[c].empty();
+        uint8_t flags = 0u;
         for (uint32_t i = 0u; i < n; ++i) {
             sh.lead[i] = uint16_t(i);
             // The records sit all over the pool: ask for them ahead of time.
@@ -1574,8 +1576,10 @@ struct Core::Impl {
                 Prefetch(&warm[next]);
             }
             const uint32_t s = list[i];
-            if ((s & 0x80000000u) || warm[s].stamp == block || warm[s].mod) continue;
+            if (s & 0x80000000u) continue;
             const Voice& v = hot[s];
+            flags |= v.flags;
+            if (warm[s].stamp == block || warm[s].mod) continue;
             // (A release that ends this block ends at a frame of its own.)
             if (!quiet[v.channel] || !(v.target > 0.0f) || (v.stage >= kSustain && !(v.gain > 0.0f)) ||
                 (v.stage == kRelease && (v.relLeft == UINT32_MAX || v.relLeft <= stretchFrames)))
@@ -1602,6 +1606,7 @@ struct Core::Impl {
                 break;
             }
         }
+        return (flags & kFilter) != 0u;
     }
     // Moves `s` on by the block its lead `t` has rendered.  False = finished.
     bool Follow(uint32_t s, uint32_t t, float ratio) {
@@ -1622,6 +1627,20 @@ struct Core::Impl {
         const ChanState& st = chanStart[v.channel];
         v.level = Loud(v.gain, v.gainL, v.gainR, warm[s].twin, st.mixL, st.mixR);
         return true;
+    }
+
+    // The rate a voice that nothing happens to this block takes in performance
+    // mode: 0 full, 1 half, 2 quarter (RenderItem has the rules).
+    uint32_t LowRate(const Voice& v, const ChanState& st, float vibCents, float vibStep) const {
+        const bool lowStage = v.stage == kRelease ||
+                              (cfg.lowRateHeld && (v.stage == kDecay || v.stage == kSustain) && (v.flags & kPastOnset));
+        // Frames the stage still counts down (UINT32_MAX: none).
+        const uint32_t stageLeft = v.stage == kRelease ? v.relLeft : v.stage == kDecay ? v.left : UINT32_MAX;
+        if (!halfL || !lowStage || (stretchFrames & 1u) != 0u || stageLeft < 4u || v.bright * v.step > 2.0f * lowRateMax ||
+            ((v.flags & kFilter) && (v.lowFilter == UINT32_MAX || !lowFilters[v.lowFilter & kLowFilterIndex].ok)) ||
+            (vibStep != 0.0f && vibCents > 0.0f && st.depth > 0.0f))
+            return 0u;
+        return quarterL && (stretchFrames & 3u) == 0u && stageLeft >= 8u && v.bright * v.step <= lowRateMax ? 2u : 1u;
     }
 
     // Renders one voice or ghost over the stretch, with the gains `shared`
@@ -1655,18 +1674,10 @@ struct Core::Impl {
         // low-pass rebuilt for the lower rate (MoveFilter) and stays at that
         // rate until it renders at full rate again.
         const bool filtered = (v.flags & kFilter) != 0u;
-        const bool lowStage = v.stage == kRelease ||
-                              (cfg.lowRateHeld && (v.stage == kDecay || v.stage == kSustain) && (v.flags & kPastOnset));
-        // Frames the stage still counts down (UINT32_MAX: none).
-        const uint32_t stageLeft = v.stage == kRelease ? v.relLeft : v.stage == kDecay ? v.left : UINT32_MAX;
-        if (halfL && start == 0u && release == kNone && end >= stretchFrames && list.empty() &&
-            !r && !m && !muted && !busL && (stretchFrames & 1u) == 0u &&
-            (!filtered || (v.lowFilter != UINT32_MAX && lowFilters[v.lowFilter & kLowFilterIndex].ok)) &&
-            !(vibStep != 0.0f && vibCents > 0.0f && st.depth > 0.0f) &&
-            lowStage && (stageLeft == UINT32_MAX || stageLeft >= 4u) &&
-            v.bright * v.step <= 2.0f * lowRateMax) {
-            const bool quarter = quarterL && (stretchFrames & 3u) == 0u && (stageLeft == UINT32_MAX || stageLeft >= 8u) &&
-                                 v.bright * v.step <= lowRateMax;
+        const uint32_t low = start == 0u && release == kNone && end >= stretchFrames && list.empty() && !r && !m && !muted && !busL
+            ? LowRate(v, st, vibCents, vibStep) : 0u;
+        if (low) {
+            const bool quarter = low == 2u;
             const uint32_t f = quarter ? 4u : 2u;
             if (filtered && (v.lowFilter >> kRateShift) != (quarter ? 2u : 1u)) MoveFilter(v, tw, quarter ? 2u : 1u);
             RunArgs h;
@@ -1841,7 +1852,9 @@ struct Core::Impl {
         gone.clear();
         uint32_t nReleasing = 0u, nHeld = 0u, nFollowing = 0u;
         const bool share = Shares();
-        if (share) Share(items.data() + first, uint32_t(last - first), busL != nullptr);
+        const bool filters = !share || Share(items.data() + first, uint32_t(last - first), busL != nullptr);
+        const bool riding = filters && filterRows && !busL && rot.empty();
+        if (riding) RenderRows(items.data() + first, uint32_t(last - first), share, outL, outR);
         for (size_t i = first; i < last; ++i) {
             const uint32_t item = items[i];
             if (item & 0x80000000u) {
@@ -1863,6 +1876,7 @@ struct Core::Impl {
             const size_t k = i - first, lead = share ? sharing.lead[k] : k;
             const Mix* const shared = share && sharing.leads[k] ? &sharing.mix[k] : nullptr;
             const bool alive = lead != k ? Follow(s, items[first + lead], sharing.ratio[k])
+                             : riding && rows.state[k] ? rows.state[k] == RowBatch::kAlive
                              : RenderItem(hot[s], w.twin, w.copies, touched ? w.startFrame : 0u,
                                           touched ? w.startOrdinal : 0u, touched ? w.releaseFrame : kNone,
                                           touched && w.fastRelease, kNone, 0u, false, w.vibPhase, w.vibDelay,
@@ -1890,6 +1904,130 @@ struct Core::Impl {
         shrunkVoiceBlocks += shrunkCount;
         voiceSamples += counted;
         segments += segs;
+    }
+
+    // Filtered voices that nothing happens to in the block are filtered sixteen
+    // rows at a time (Kernel.inl), a stereo pair as two rows: each voice first
+    // writes its plain samples and its gains, a window at a time, then the rows
+    // are filtered together and mixed.  A voice whose pitch and level move
+    // (Modulation) writes them in the pieces of its own grid.
+    static constexpr uint32_t kRowWindow = 512u, kRowStride = kRowWindow + 16u;   // (a chunk may write past the end)
+    struct RowBatch {
+        enum : uint8_t { kNotTaken, kAlive, kFinished };
+        std::vector<uint8_t> state;    // per job item
+        std::vector<float> store;      // samples and gains of every row, and a row of zeros
+        uint32_t item[kFilterRows], row[kFilterRows];
+        uint32_t items = 0u, used = 0u;
+        float* X(uint32_t r) { return store.data() + size_t(r) * kRowStride; }
+        float* G(uint32_t r) { return store.data() + size_t(kFilterRows + r) * kRowStride; }
+        const float* Zero() const { return store.data() + size_t(2 * kFilterRows) * kRowStride; }
+    };
+    static inline thread_local RowBatch rows;
+    FilterRowsFn filterRows = nullptr;   // null: every voice renders for itself
+    std::atomic<uint64_t> rowVoiceBlocks{0u};
+
+    // Writes `len` frames of a voice to its rows (a.rawX, a.rawG).
+    void Feed(Voice& v, Modulation* m, float ratio, RunArgs a, uint32_t len) {
+        const auto write = [&](uint32_t want) {
+            const uint32_t got = v.stage == kDone ? 0u : run(v, a, want);
+            counted += uint64_t(got) * (a.twin ? 2u : 1u);
+            if (got < want) {
+                std::fill(a.rawG + got, a.rawG + want, 0.0f);
+                std::fill(a.rawX[0] + got, a.rawX[0] + want, 0.0f);
+                if (a.twin) std::fill(a.rawX[1] + got, a.rawX[1] + want, 0.0f);
+            }
+            return got;
+        };
+        if (!m) { write(len); return; }
+        const uint32_t grid = m->Grid();
+        while (len) {
+            const uint32_t at = m->age & ~(grid - 1u), want = (std::min)(at + grid - m->age, len);
+            const float lfo = m->Lfo(at), tremolo = std::exp2(lfo * m->lfoOctaves);
+            v.step = v.baseStep * ratio * std::exp2((m->Envelope(at) * m->envCents + lfo * m->lfoCents) / 1200.0f);
+            const uint32_t got = write(want);
+            if (tremolo != 1.0f) for (uint32_t i = 0u; i < got; ++i) a.rawG[i] *= tremolo;
+            m->age += want;
+            len -= want;
+            a.rawG += want;
+            a.rawX[0] += want;
+            if (a.twin) a.rawX[1] += want;
+        }
+    }
+    void FlushRows(const uint32_t* list, bool share, float* outL, float* outR) {
+        RowBatch& b = rows;
+        FilterRow row[kFilterRows];
+        for (FilterRow& r : row) r = {b.Zero(), b.Zero(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        RunArgs args[kFilterRows];
+        uint64_t began[kFilterRows];
+        for (uint32_t i = 0u; i < b.items; ++i) {
+            const uint32_t k = b.item[i], at = b.row[i];
+            Voice& v = hot[list[k]];
+            VoiceWarm& w = warm[list[k]];
+            Twin* const tw = w.twin ? &w.twin : nullptr;
+            if (v.lowFilter != UINT32_MAX && (v.lowFilter >> kRateShift)) MoveFilter(v, tw, 0u);
+            RunArgs& a = args[i];
+            a.samples = Samples(v);
+            a.floor = floorGain;
+            a.twin = tw;
+            (share && sharing.leads[k] ? sharing.mix[k] : MixOf(v, w.twin, chanStart[v.channel], w.copies)).To(a);
+            a.rawG = b.G(at);
+            a.rawX[0] = b.X(at);
+            row[at] = {b.X(at), b.G(at), v.fa0, v.fb1, v.fb2, v.z1, v.z2, a.mixL, a.mixR};
+            if (tw) {
+                a.rawX[1] = b.X(at + 1u);
+                row[at + 1u] = {b.X(at + 1u), b.G(at), v.fa0, v.fb1, v.fb2, tw->z1, tw->z2, a.twinL, a.twinR};
+            }
+            began[i] = v.pos;
+            v.flags &= uint8_t(~kFilter);   // the run writes plain samples
+            if (w.vibStep != 0.0f && w.vibCents > 0.0f) AdvanceLfo(w.vibPhase, w.vibDelay, w.vibStep, stretchFrames);
+        }
+        for (uint32_t from = 0u; from < stretchFrames; from += kRowWindow) {
+            const uint32_t len = (std::min)(kRowWindow, stretchFrames - from);
+            for (uint32_t i = 0u; i < b.items; ++i) {
+                const uint32_t s = list[b.item[i]];
+                Voice& v = hot[s];
+                Feed(v, warm[s].mod ? &mods[s] : nullptr, Ratio(chanStart[v.channel], v.bendScale), args[i], len);
+            }
+            filterRows(row, len, outL + from, outR + from);
+        }
+        for (uint32_t i = 0u; i < b.items; ++i) {
+            const uint32_t s = list[b.item[i]], at = b.row[i];
+            Voice& v = hot[s];
+            VoiceWarm& w = warm[s];
+            v.flags |= kFilter;
+            v.z1 = row[at].z1; v.z2 = row[at].z2;
+            if (w.twin) { w.twin.z1 = row[at + 1u].z1; w.twin.z2 = row[at + 1u].z2; }
+            const ChanState& st = chanStart[v.channel];
+            if (w.mod && mods[s].Over()) v.step = v.baseStep * Ratio(st, v.bendScale);
+            if (v.pos < began[i]) v.flags |= kPastOnset;   // wrapped at its loop (RenderJob sees only the new position)
+            v.level = Loud(v.gain, v.gainL, v.gainR, w.twin, st.mixL, st.mixR);
+            b.state[b.item[i]] = v.stage == kDone ? RowBatch::kFinished : RowBatch::kAlive;
+        }
+        segs += b.items;
+        rowVoiceBlocks += b.items;
+        b.items = b.used = 0u;
+    }
+    void RenderRows(const uint32_t* list, uint32_t n, bool share, float* outL, float* outR) {
+        RowBatch& b = rows;
+        b.store.resize(size_t(2 * kFilterRows + 1) * kRowStride);
+        b.state.assign(n, RowBatch::kNotTaken);
+        for (uint32_t k = 0u; k < n; ++k) {
+            const uint32_t s = list[k];
+            if ((s & 0x80000000u) || (share && sharing.lead[k] != k)) continue;
+            const Voice& v = hot[s];
+            const VoiceWarm& w = warm[s];
+            const ChanState& st = chanStart[v.channel];
+            if (!(v.flags & kFilter) || w.stamp == block || !ops[v.channel].empty() ||
+                (w.vibStep != 0.0f && w.vibCents > 0.0f && st.depth > 0.0f) ||
+                (!w.mod && LowRate(v, st, w.vibCents, w.vibStep) != 0u))
+                continue;
+            const uint32_t need = w.twin ? 2u : 1u;
+            if (b.used + need > uint32_t(kFilterRows)) FlushRows(list, share, outL, outR);
+            b.item[b.items] = k;
+            b.row[b.items++] = b.used;
+            b.used += need;
+        }
+        if (b.items) FlushRows(list, share, outL, outR);
     }
 
     static void JobThunk(uint32_t job, float* l, float* r, float* const* bl, float* const* br, void* user) {
@@ -2244,6 +2382,8 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
 #endif
     m.run = b == RenderBackend::AVX512 ? Avx512Run() : b == RenderBackend::AVX2 ? Avx2Run()
           : b == RenderBackend::SSE2 ? Sse2Run() : ScalarRun();
+    m.filterRows = !m.cfg.filterRows ? nullptr : b == RenderBackend::AVX512 ? Avx512FilterRows()
+                 : b == RenderBackend::AVX2 ? Avx2FilterRows() : b == RenderBackend::SSE2 ? Sse2FilterRows() : nullptr;
     m.backendName = b == RenderBackend::AVX512 ? "avx512" : b == RenderBackend::AVX2 ? "avx2"
                   : b == RenderBackend::SSE2 ? "sse2" : "scalar";
     m.cfg.backend = b;
@@ -2418,6 +2558,7 @@ CoreStats Core::Stats() const {
     CoreStats s = impl_->stats;
     s.voiceSamples = impl_->voiceSamples.load();
     s.halfRateBlocks = impl_->halfVoiceBlocks.load();
+    s.rowBlocks = impl_->rowVoiceBlocks.load();
     s.quarterRateBlocks = impl_->quarterVoiceBlocks.load();
     s.shrunkBlocks = impl_->shrunkVoiceBlocks.load();
     s.segments = impl_->segments.load();

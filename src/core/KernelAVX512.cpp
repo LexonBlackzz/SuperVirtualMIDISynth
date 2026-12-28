@@ -56,10 +56,31 @@ template <int N> inline void Fetch(const int16_t* const (&src)[N], uint64_t pos,
     }
 }
 
+// The row filter's primitives (Kernel.inl).
+#define SVMS_KERNEL_ROWS 1
+inline F Quad(const float* const* p, uint32_t n) {
+    F v = _mm512_castps128_ps512(_mm_loadu_ps(p[0] + n));
+    v = _mm512_insertf32x4(v, _mm_loadu_ps(p[1] + n), 1);
+    v = _mm512_insertf32x4(v, _mm_loadu_ps(p[2] + n), 2);
+    return _mm512_insertf32x4(v, _mm_loadu_ps(p[3] + n), 3);
+}
+inline void Turn4(F (&v)[4]) {
+    const F t0 = _mm512_unpacklo_ps(v[0], v[1]), t1 = _mm512_unpackhi_ps(v[0], v[1]);
+    const F t2 = _mm512_unpacklo_ps(v[2], v[3]), t3 = _mm512_unpackhi_ps(v[2], v[3]);
+    v[0] = _mm512_shuffle_ps(t0, t2, 0x44); v[1] = _mm512_shuffle_ps(t0, t2, 0xee);
+    v[2] = _mm512_shuffle_ps(t1, t3, 0x44); v[3] = _mm512_shuffle_ps(t1, t3, 0xee);
+}
+inline void AddFold(float* dst, F v) {
+    const __m128 a = _mm_add_ps(_mm512_castps512_ps128(v), _mm512_extractf32x4_ps(v, 1));
+    const __m128 b = _mm_add_ps(_mm512_extractf32x4_ps(v, 2), _mm512_extractf32x4_ps(v, 3));
+    _mm_storeu_ps(dst, _mm_add_ps(_mm_loadu_ps(dst), _mm_add_ps(a, b)));
+}
+
 #include "core/Kernel.inl"
 
 }  // namespace avx512
 
 RunFn Avx512Run() { return &avx512::Run; }
+FilterRowsFn Avx512FilterRows() { return &avx512::FilterRows; }
 
 }  // namespace svms::core

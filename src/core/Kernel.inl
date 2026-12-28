@@ -164,8 +164,8 @@ inline bool Frame(Voice& v, const RunArgs& a, uint64_t step, float& x, float& x2
         }
     }
     done = Envelope(v, a.floor);
-    x = s * v.gain;
-    x2 = t2 * v.gain;
+    x = a.rawG ? s : s * v.gain;
+    x2 = a.rawG ? t2 : t2 * v.gain;
     v.pos += step;
     if (v.loop && Index(v.pos) >= v.loopEnd) {
         const uint64_t span = uint64_t(v.loopEnd - v.loopStart) << 32;
@@ -311,6 +311,15 @@ inline bool Chunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& k, 
             gainV = Lane<kW - 1>(g);
             gain = First(gainV);
         }
+        if constexpr (!Plain) {
+            if (a.rawG) {
+                for (int i = 0; i < N; ++i) Store(a.rawX[i] + n, x[i]);
+                Store(a.rawG + n, g);
+                n += kW;
+                if (stage == kRelease && relLeft == UINT32_MAX && gain < floorGain) { finished = true; break; }
+                continue;
+            }
+        }
         if (!mute) {
             if constexpr (Split) {
                 for (int i = 0; i < N; ++i)
@@ -404,7 +413,7 @@ inline bool AnyChunks(Voice& v, const RunArgs& a, uint64_t step, const Ladders& 
                       bool& cfBuilt, uint32_t& n, uint32_t run) {
     if constexpr (Reach + 1 < Cursor::kReaches)
         if (Cursor::Reach(step) > Reach) return AnyChunks<N, Split, Reach + 1>(v, a, step, k, cf, cfBuilt, n, run);
-    if (a.mute || (v.flags & kFilter)) return Chunks<-1, false, N, Split, Reach>(v, a, step, k, cf, cfBuilt, n, run);
+    if (a.mute || a.rawG || (v.flags & kFilter)) return Chunks<-1, false, N, Split, Reach>(v, a, step, k, cf, cfBuilt, n, run);
     switch (v.stage) {
     case kAttack: return Chunks<kAttack, true, N, Split, Reach>(v, a, step, k, cf, cfBuilt, n, run);
     case kDecay: return Chunks<kDecay, true, N, Split, Reach>(v, a, step, k, cf, cfBuilt, n, run);
@@ -426,7 +435,7 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
     bool laddersBuilt = false;   // a run shorter than a chunk needs none
     ChunkFilter cf;
     bool cfBuilt = false;
-    const bool split = a.twin && ((a.mixR == 0.0f && a.twinL == 0.0f) || (a.mixL == 0.0f && a.twinR == 0.0f));
+    const bool split = a.twin && !a.rawG && ((a.mixR == 0.0f && a.twinL == 0.0f) || (a.mixL == 0.0f && a.twinR == 0.0f));
     uint32_t n = 0u;
     const auto ladders = [&] {
         if (laddersBuilt) return;
@@ -438,7 +447,7 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             k.attackK[j] = v.attackStep * float(j + 1);
         }
     };
-    const bool parts = kW > 1 && !a.rot && !a.mute && !(v.flags & kFilter);
+    const bool parts = kW > 1 && !a.rawG && !a.rot && !a.mute && !(v.flags & kFilter);
     while (n < frames || (parts && a.ahead && n == frames && !*a.aheadDone)) {
         if (const uint32_t keep = frames - n; parts && keep < uint32_t(kW)) {
             const uint32_t take = keep + a.ahead <= uint32_t(kW) ? keep + a.ahead : keep;
@@ -461,7 +470,11 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
             float s = 0.0f, s2 = 0.0f;
             bool done = false;
             const bool produced = Frame(v, a, step, s, s2, done);
-            if (produced && !a.mute) {
+            if (produced && a.rawG) {
+                a.rawX[0][n] = s * (1.0f / kUnit);
+                if (a.twin) a.rawX[1][n] = s2 * (1.0f / kUnit);
+                a.rawG[n] = v.gain;
+            } else if (produced && !a.mute) {
                 a.outL[n] += s * a.mixL;
                 a.outR[n] += s * a.mixR;
                 if (a.twin) {
@@ -489,3 +502,100 @@ inline uint32_t Run(Voice& v, const RunArgs& a, uint32_t frames) {
     }
     return frames;
 }
+
+#ifdef SVMS_KERNEL_ROWS
+// Quad loads four frames from each of kW / 4 rows, one row per 128-bit lane;
+// Turn4 transposes four such vectors inside their lanes (its own inverse), so
+// that vector f holds frame f of kW rows; AddFold adds all lanes to four floats.
+inline void FilterRowsBody(FilterRow (&rows)[kFilterRows], uint32_t frames, float* L, float* R) {
+    // Two groups of rows run interleaved: the recurrence waits on its last
+    // result, and the other group fills the wait.
+    constexpr int kPair = kFilterRows / kW > 1 ? 2 : 1, kQuads = kW / 4;
+    const uint32_t whole = frames & ~3u;
+    for (int first = 0; first < kFilterRows; first += kPair * kW) {
+        const float* px[kPair][4][kQuads];
+        const float* pg[kPair][4][kQuads];
+        F mL[kPair][4], mR[kPair][4], a0[kPair], b1[kPair], b2[kPair], z1[kPair], z2[kPair];
+        alignas(64) float t[kW], u[kW];
+        for (int k = 0; k < kPair; ++k) {
+            const FilterRow* const r = rows + first + k * kW;
+            const auto all = [&](float FilterRow::*m, float by) {
+                for (int i = 0; i < kW; ++i) t[i] = r[i].*m * by;
+                return Load(t);
+            };
+            a0[k] = all(&FilterRow::a0, kUnit);
+            b1[k] = all(&FilterRow::b1, -1.0f);
+            b2[k] = all(&FilterRow::b2, -1.0f);
+            z1[k] = all(&FilterRow::z1, 1.0f);
+            z2[k] = all(&FilterRow::z2, 1.0f);
+            for (int i = 0; i < 4; ++i) {
+                for (int q = 0; q < kQuads; ++q) {
+                    px[k][i][q] = r[i + 4 * q].x;
+                    pg[k][i][q] = r[i + 4 * q].g;
+                    for (int j = 0; j < 4; ++j) { t[4 * q + j] = r[i + 4 * q].mixL; u[4 * q + j] = r[i + 4 * q].mixR; }
+                }
+                mL[k][i] = Load(t);
+                mR[k][i] = Load(u);
+            }
+        }
+        // (The second group's names stand for the first one's when there is none.)
+        constexpr int kB = kPair - 1;
+        F za1 = z1[0], za2 = z2[0], zb1 = z1[kB], zb2 = z2[kB];
+        for (uint32_t n = 0u; n < whole; n += 4u) {
+            F x[kPair][4];
+            for (int k = 0; k < kPair; ++k) {
+                for (int i = 0; i < 4; ++i) x[k][i] = Quad(px[k][i], n);
+                Turn4(x[k]);
+            }
+            for (int f = 0; f < 4; ++f) {
+                const F ta = Mul(x[0][f], a0[0]);
+                const F ya = Add(ta, za1);
+                za1 = MulAdd(b1[0], ya, Add(Add(ta, ta), za2));
+                za2 = MulAdd(b2[0], ya, ta);
+                x[0][f] = ya;
+                if constexpr (kPair == 2) {
+                    const F tb = Mul(x[1][f], a0[1]);
+                    const F yb = Add(tb, zb1);
+                    zb1 = MulAdd(b1[1], yb, Add(Add(tb, tb), zb2));
+                    zb2 = MulAdd(b2[1], yb, tb);
+                    x[1][f] = yb;
+                }
+            }
+            F l = Set1(0.0f), r = Set1(0.0f);
+            for (int k = 0; k < kPair; ++k) {
+                Turn4(x[k]);
+                for (int i = 0; i < 4; ++i) {
+                    const F y = Mul(x[k][i], Quad(pg[k][i], n));
+                    l = MulAdd(y, mL[k][i], l);
+                    r = MulAdd(y, mR[k][i], r);
+                }
+            }
+            AddFold(L + n, l);
+            AddFold(R + n, r);
+        }
+        z1[0] = za1; z2[0] = za2;
+        if constexpr (kPair == 2) { z1[1] = zb1; z2[1] = zb2; }
+        for (int k = 0; k < kPair; ++k) {
+            FilterRow* const r = rows + first + k * kW;
+            Store(t, z1[k]);
+            Store(u, z2[k]);
+            for (int i = 0; i < kW; ++i) { r[i].z1 = t[i]; r[i].z2 = u[i]; }
+        }
+    }
+    for (uint32_t n = whole; n < frames; ++n)
+        for (FilterRow& r : rows) {
+            const float s = r.x[n] * (kUnit * r.a0), y = s + r.z1;
+            r.z1 = 2.0f * s + r.z2 - r.b1 * y;
+            r.z2 = s - r.b2 * y;
+            L[n] += y * r.g[n] * r.mixL;
+            R[n] += y * r.g[n] * r.mixR;
+        }
+}
+inline void FilterRows(FilterRow (&rows)[kFilterRows], uint32_t frames, float* L, float* R) {
+    // A finished note's row rings down to denormals, which are slow: flush them.
+    const unsigned csr = _mm_getcsr();
+    _mm_setcsr(csr | 0x8040u);
+    FilterRowsBody(rows, frames, L, R);
+    _mm_setcsr(csr);
+}
+#endif

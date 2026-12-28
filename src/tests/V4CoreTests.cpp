@@ -1,12 +1,16 @@
 // Tests for the v4 core, on small SoundFonts built in memory.
 #include "core/Core.h"
+#include "core/Kernel.h"
+#include "render/VoiceFilter.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
+#include <xmmintrin.h>
 
 using namespace svms;
 using namespace svms::core;
@@ -405,6 +409,88 @@ static void FilteredBackendsAgree() {
         float peak = 0.0f;
         for (float v : ref.l) peak = std::max(peak, std::fabs(v));
         CHECK(peak > 1e-4f);
+    }
+}
+
+// Sixteen filters in lockstep: every row comes out like the plain recurrence
+// in double, whatever the length, and the state carries over.
+static void RowsMatchTheRecurrence() {
+    TestFont font;
+    for (RenderBackend b : {RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
+        Core core;
+        CHECK(core.Init(Config(16u, b), font.fonts));
+        if (core.Backend() != b) continue;   // not on this CPU
+        const FilterRowsFn run = b == RenderBackend::AVX512 ? Avx512FilterRows()
+                               : b == RenderBackend::AVX2 ? Avx2FilterRows() : Sse2FilterRows();
+        constexpr uint32_t kMax = 512u;
+        std::vector<float> x(kMax * kFilterRows), g(kMax * kFilterRows), zero(kMax, 0.0f);
+        // The unit the kernel's samples come in, read off a filter that does nothing.
+        float unit = 0.0f, unused = 0.0f;
+        const float one = 1.0f;
+        {
+            FilterRow rows[kFilterRows];
+            for (FilterRow& r : rows) r = {zero.data(), zero.data(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            rows[3] = {&one, &one, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+            run(rows, 1u, &unit, &unused);
+            CHECK(unit > 0.0f && unused == 0.0f);
+        }
+        uint32_t seed = 1u;
+        const auto noise = [&] { seed = seed * 1664525u + 1013904223u; return float(int32_t(seed)) / 2147483648.0f; };
+        for (uint32_t r = 0u; r < uint32_t(kFilterRows); ++r)
+            for (uint32_t n = 0u; n < kMax; ++n) {
+                x[r * kMax + n] = 0.5f * noise() / unit;
+                g[r * kMax + n] = 1.0f - 0.001f * float(n) * float(r) / 16.0f;
+            }
+        const auto fill = [&](FilterRow (&rows)[kFilterRows]) {
+            for (uint32_t r = 0u; r < uint32_t(kFilterRows); ++r) {
+                const PreparedVoiceFilter f = PrepareVoiceLowPass(uint8_t(FilterType::LowPass2Pole), int16_t(2000 + 700 * r), int16_t(40 * r), 48000u);
+                rows[r] = {&x[r * kMax], &g[r * kMax], f.a0, f.b1, f.b2, 0.0f, 0.0f, 0.1f * float(r + 1u), 1.7f - 0.1f * float(r)};
+            }
+            rows[5] = {zero.data(), zero.data(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};   // unused
+        };
+        for (uint32_t frames : {1u, 3u, 4u, 100u, 441u, 512u}) {
+            FilterRow rows[kFilterRows];
+            fill(rows);
+            std::vector<double> wantL(frames, 0.0), wantR(frames, 0.0);
+            for (const FilterRow& r : rows) {
+                double z1 = 0.0, z2 = 0.0;
+                for (uint32_t n = 0u; n < frames; ++n) {
+                    const double in = double(r.x[n]) * unit, y = in * r.a0 + z1;
+                    z1 = in * 2.0 * r.a0 + z2 - double(r.b1) * y;
+                    z2 = in * r.a0 - double(r.b2) * y;
+                    wantL[n] += y * r.g[n] * r.mixL;
+                    wantR[n] += y * r.g[n] * r.mixR;
+                }
+            }
+            const unsigned csr = _mm_getcsr();
+            std::vector<float> l(frames, 0.0f), rr(frames, 0.0f);
+            run(rows, frames, l.data(), rr.data());
+            CHECK(_mm_getcsr() == csr);
+            double peak = 0.0, worst = 0.0;
+            for (uint32_t n = 0u; n < frames; ++n) {
+                peak = (std::max)({peak, std::fabs(wantL[n]), std::fabs(wantR[n])});
+                worst = (std::max)({worst, std::fabs(wantL[n] - l[n]), std::fabs(wantR[n] - rr[n])});
+            }
+            CHECK(peak > 0.0);
+            if (worst > 2e-5 * peak) std::fprintf(stderr, "  %s %u frames: %g of %g\n", core.BackendName(), frames, worst, peak);
+            CHECK(worst <= 2e-5 * peak);
+            // The same in two calls.
+            if (frames < 8u) continue;
+            fill(rows);
+            std::vector<float> l2(frames, 0.0f), r2(frames, 0.0f);
+            run(rows, 40u, l2.data(), r2.data());
+            for (FilterRow& r : rows) { r.x += 40; r.g += 40; }
+            run(rows, frames - 40u, l2.data() + 40, r2.data() + 40);
+            CHECK(l2 == l && r2 == rr);
+        }
+        // A silent row never drags denormals along: they are slow.
+        FilterRow rows[kFilterRows];
+        fill(rows);
+        std::vector<float> l(kMax), r2(kMax);
+        run(rows, kMax, l.data(), r2.data());
+        for (FilterRow& r : rows) r.x = zero.data();
+        for (uint32_t n = 0u; n < 240000u; n += kMax) run(rows, kMax, l.data(), r2.data());
+        for (const FilterRow& r : rows) CHECK(std::fpclassify(r.z1) != FP_SUBNORMAL && std::fpclassify(r.z2) != FP_SUBNORMAL);
     }
 }
 
@@ -1424,6 +1510,163 @@ static void StereoPairsMatchSingles() {
     }
 }
 
+// A font whose notes run through a low-pass and fade out over 250 ms.
+static void Filtered(TestFont& f, bool stereo, int16_t fc = 7000, int16_t q = 100) {
+    SFSampleRegion& r = f.data->regions[0];
+    r.filterType = uint8_t(FilterType::LowPass2Pole);
+    r.initialFilterFc = fc;
+    r.initialFilterQ = q;
+    r.releaseVolEnv = -2400;
+    if (stereo) MakeStereo(f, -300, 500);
+}
+static std::vector<RenderEvent> Chords() {
+    std::vector<RenderEvent> ev;
+    for (uint32_t i = 0u; i < 24u; ++i) ev.push_back(On(uint8_t(40u + i), i * 11u, uint8_t(i % 4u), uint8_t(60u + i)));
+    for (uint32_t i = 0u; i < 24u; i += 2u) ev.push_back(Off(uint8_t(40u + i), 3000u + i * 13u, uint8_t(i % 4u)));
+    return ev;
+}
+static Out PlayRows(const TestFont& font, const std::vector<RenderEvent>& ev, RenderBackend b, bool rows, uint32_t block,
+                    CoreStats* st = nullptr, uint32_t voices = 256u) {
+    CoreConfig c = Config(voices, b);
+    c.filterRows = rows;
+    Core core;
+    CHECK(core.Init(c, font.fonts));
+    const Out o = Play(core, ev, 8192u, block);
+    if (st) *st = core.Stats();
+    return o;
+}
+constexpr RenderBackend kSimd[] = {RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512};
+
+// How far apart two renders are, against the loudest sample.
+static float Apart(const Out& a, const Out& b) {
+    float peak = 0.0f;
+    for (size_t i = 0; i < b.l.size(); ++i) peak = (std::max)({peak, std::fabs(b.l[i]), std::fabs(b.r[i])});
+    CHECK(peak > 0.0f);
+    const float d = MaxDiff(a, b) / peak;
+    if (std::getenv("SVMS_SHOW_DIFFS")) std::printf("  apart %g of %g\n", d, peak);
+    return d;
+}
+
+// What rows may differ from voices rendered one by one: rows run the plain
+// recurrence like the scalar build, which rounds differently from the chunked
+// filter (most without fused multiply-adds), so no more than that build does.
+static float RowLimit(const TestFont& font, const Out& oneByOne) {
+    return (std::max)(2e-5f, 1.2f * Apart(PlayRows(font, Chords(), RenderBackend::Scalar, false, 512u), oneByOne));
+}
+
+// Filtered voices in rows sound like the same voices one at a time.
+static void RowsMatchOneByOne() {
+    for (bool stereo : {false, true}) {
+        TestFont font(12000, true);
+        Filtered(font, stereo);
+        for (RenderBackend b : kSimd) {
+            CoreStats on, off;
+            const Out a = PlayRows(font, Chords(), b, true, 512u, &on), z = PlayRows(font, Chords(), b, false, 512u, &off);
+            CHECK(Apart(a, z) <= RowLimit(font, z));
+            CHECK(on.rowBlocks > 100u);
+            CHECK(off.rowBlocks == 0u);
+            CHECK(on.active == off.active && on.voiceSamples == off.voiceSamples);
+        }
+        CoreStats st;
+        PlayRows(font, Chords(), RenderBackend::Scalar, true, 512u, &st);
+        CHECK(st.rowBlocks == 0u);
+    }
+}
+
+// Controllers, bends, vibrato and steals take a voice out of its row and back.
+static void RowsSurviveControllers() {
+    std::vector<RenderEvent> ev = Chords();
+    for (uint32_t i = 0u; i < 12u; ++i) {
+        const uint8_t c = uint8_t(i % 4u);
+        const uint32_t at = 700u + i * 531u;
+        ev.push_back(i % 4u == 0u ? CC(7, uint8_t(50 + 5 * i), at, c) : i % 4u == 1u ? CC(10, uint8_t(10 * i), at, c)
+                   : i % 4u == 2u ? Ev(RenderEventType::PitchBend, c, 0, uint8_t(40 + 4 * i), at) : CC(1, i < 8u ? 80 : 0, at, c));
+        if (i > 6u) ev.push_back(On(uint8_t(70u + i), at + 9u, c));
+    }
+    std::stable_sort(ev.begin(), ev.end(), [](const RenderEvent& a, const RenderEvent& b) { return a.frameOffset < b.frameOffset; });
+    for (bool stereo : {false, true}) {
+        TestFont font(12000, true, 50);
+        Filtered(font, stereo);
+        const Out ref = PlayRows(font, ev, RenderBackend::Scalar, true, 512u, nullptr, 20u);
+        for (RenderBackend b : kSimd) {
+            CoreStats st;
+            const Out o = PlayRows(font, ev, b, true, 512u, &st, 20u);
+            CHECK(MaxDiff(ref, o) <= 2e-4f);
+            CHECK(st.rowBlocks > 0u && st.steals > 0u);
+        }
+    }
+}
+
+static void RowsAnyBlockLength() {
+    TestFont font(12000, true);
+    Filtered(font, true);
+    for (RenderBackend b : kSimd) {
+        const Out ref = PlayRows(font, Chords(), b, true, 512u);
+        const float limit = RowLimit(font, PlayRows(font, Chords(), b, false, 512u));
+        for (uint32_t block : {64u, 100u, 441u, 1000u, 4096u}) CHECK(Apart(PlayRows(font, Chords(), b, true, block), ref) <= limit);
+    }
+}
+
+// Notes whose pitch and level move stay in their rows.
+static void RowsCarryPitchAndTremolo() {
+    for (bool stereo : {false, true}) {
+        TestFont font(12000, true);
+        SFSampleRegion& r = font.data->regions[0];
+        r.modEnvToPitch = 1200;
+        r.modLfoToVolume = 100;
+        r.modGen[7] = -3986;
+        r.modGen[8] = 1000;
+        Filtered(font, stereo);
+        for (RenderBackend b : kSimd) {
+            CoreStats st;
+            const Out a = PlayRows(font, Chords(), b, true, 512u, &st);
+            const Out z = PlayRows(font, Chords(), b, false, 512u);
+            CHECK(Apart(a, z) <= RowLimit(font, z));
+            CHECK(st.rowBlocks > 100u);
+        }
+    }
+}
+
+static void RowsLeavePlainFontsAlone() {
+    TestFont font(12000, true);
+    for (RenderBackend b : kSimd) {
+        CoreStats st;
+        const Out a = PlayRows(font, Song(), b, true, 512u, &st);
+        CHECK(MaxDiff(a, PlayRows(font, Song(), b, false, 512u)) == 0.0f);
+        CHECK(st.rowBlocks == 0u);
+    }
+}
+
+// Performance mode: a voice at full rate rides a row, one at a low rate does
+// not, and a voice may change between the two.
+static void RowsBesideLowRates() {
+    for (bool stereo : {false, true}) {
+        TestFont font(12000, true, 0, 40000u);
+        Filtered(font, stereo, 7000, 0);   // (a ringing filter keeps the full rate)
+        const auto play = [&](RenderBackend b, bool rows, CoreStats& st) {
+            CoreConfig c = Config(256u, b);
+            c.performance = c.halfRateTails = c.quarterRateTails = c.lowRateHeld = true;
+            c.lowRateMaxHz = 2000.0f;
+            c.filterRows = rows;
+            Core core;
+            CHECK(core.Init(c, font.fonts));
+            std::vector<RenderEvent> ev = Chords();
+            ev.push_back(Ev(RenderEventType::PitchBend, 1, 0, 127, 5000u));   // a brighter tail may leave the low rate
+            const Out o = Play(core, ev, 8192u, 512u);
+            st = core.Stats();
+            return o;
+        };
+        for (RenderBackend b : kSimd) {
+            CoreStats on, off;
+            const Out a = play(b, true, on), z = play(b, false, off);
+            CHECK(Apart(a, z) <= 2e-5f);
+            CHECK(on.rowBlocks > 0u);
+            CHECK(on.halfRateBlocks + on.quarterRateBlocks > 0u);
+            CHECK(on.halfRateBlocks == off.halfRateBlocks && on.quarterRateBlocks == off.quarterRateBlocks);
+        }
+    }
+}
+
 // A low-rate block ends on two samples looked up ahead of it.  They must be
 // the ones the next block renders, shrunk copies included: a tail then sounds
 // the same just before a block edge as it does in one long block.
@@ -1997,7 +2240,13 @@ static void GpuMatchesCpu() {
     CHECK(d <= 2e-4f);
 }
 
-int main() {
+// With arguments, only the tests whose name starts with one of them.
+int main(int argc, char** argv) {
+    const auto wanted = [&](const char* name) {
+        for (int i = 1; i < argc; ++i)
+            if (std::strncmp(name, argv[i], std::strlen(argv[i])) == 0) return true;
+        return argc < 2;
+    };
     struct { const char* name; void (*fn)(); } tests[] = {
         {"GpuMatchesCpu", GpuMatchesCpu},
         {"OnsetAtExactFrame", OnsetAtExactFrame},
@@ -2058,10 +2307,18 @@ int main() {
         {"MatchingNotesMeet", MatchingNotesMeet},
         {"StormKeepsItsVoices", StormKeepsItsVoices},
         {"CountedNotesMatchOneByOne", CountedNotesMatchOneByOne},
+        {"RowsMatchTheRecurrence", RowsMatchTheRecurrence},
+        {"RowsMatchOneByOne", RowsMatchOneByOne},
+        {"RowsSurviveControllers", RowsSurviveControllers},
+        {"RowsAnyBlockLength", RowsAnyBlockLength},
+        {"RowsCarryPitchAndTremolo", RowsCarryPitchAndTremolo},
+        {"RowsLeavePlainFontsAlone", RowsLeavePlainFontsAlone},
+        {"RowsBesideLowRates", RowsBesideLowRates},
         {"UnequalHalvesStaySingle", UnequalHalvesStaySingle},
         {"PairsCountAsTwoVoices", PairsCountAsTwoVoices},
     };
     for (auto& t : tests) {
+        if (!wanted(t.name)) continue;
         const int before = g_failures;
         t.fn();
         std::printf("%s %s\n", g_failures == before ? "ok  " : "FAIL", t.name);
@@ -2074,7 +2331,9 @@ int main() {
             if (t.fn == GpuMatchesCpu || t.fn == HalfRateTailsStayClose || t.fn == FilteredTailsStayClose ||
                 t.fn == HeldNotesGoLowRate || t.fn == NoLowRateTailsAt22k || t.fn == ShrunkSamplesStayClose || t.fn == StealCutDropsTheVictim ||
                 t.fn == StereoPairsMatchSingles || t.fn == LookAheadMatchesNextBlock ||
-                t.fn == SharedVoicesMatchSeparate || t.fn == MatchingNotesMeet || t.fn == StormKeepsItsVoices) continue;   // the GPU never pairs
+                t.fn == SharedVoicesMatchSeparate || t.fn == MatchingNotesMeet || t.fn == StormKeepsItsVoices ||
+                std::strncmp(t.name, "Rows", 4u) == 0) continue;   // the GPU never pairs
+            if (!wanted(t.name)) continue;
             const int before = g_failures;
             t.fn();
             std::printf("%s %s [gpu]\n", g_failures == before ? "ok  " : "FAIL", t.name);
