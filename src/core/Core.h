@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <memory>
 
+namespace svms { class RenderCapGovernor; }
+
 namespace svms::core {
 
 // One SoundFont stack in priority order.  Sample indices are absolute in
@@ -155,6 +157,7 @@ public:
 
     RenderBackend Backend() const;
     uint32_t Threads() const;
+    RenderCapGovernor& RenderCapForTest();
     uint8_t Program(uint32_t channel) const;             // the last one chosen, 255: none yet (any thread)
 
     struct Impl;

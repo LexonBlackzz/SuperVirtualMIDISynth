@@ -1,7 +1,11 @@
 #pragma once
 
+#include "render/RenderEvent.h"
+#include "synth/Types.h"
+
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace svms {
 
@@ -62,6 +66,10 @@ public:
         budget_ = units;
         voiceBudget_ = kUnlimited;
     }
+    void ForceVoiceBudgetForTest(uint32_t voices) {
+        budget_ = kUnlimited;
+        voiceBudget_ = voices;
+    }
 
     // Note-on units the coming block may start (kUnlimited = all of them).
     uint32_t Budget() const { return Percent() != 0u ? budget_ : kUnlimited; }
@@ -88,7 +96,7 @@ public:
 
     // After a block: its render time and real duration in seconds, the note-on
     // units it was offered and started, the share of the render spent
-    // planning (0..1), the voices sounding at its end and the other events it
+    // planning (0..1; v4 adds what the started notes cost the rendering), the voices sounding at its end and the other events it
     // planned (note-offs, controllers: never dropped, but they cost planning).
     void Update(double renderSeconds, double blockSeconds,
                 uint64_t offeredUnits, uint64_t admittedUnits,
@@ -193,5 +201,89 @@ private:
     double eventCost_ = 0.0;  // average planning seconds per planned event
     double burstCost_ = 0.0;  // the same, from heavy blocks only
 };
+
+// Keep the `budgetUnits` highest-ranked note-on units of a block (rank:
+// velocity), drop the rest.  A velocity histogram finds the cut in one pass, so
+// a block of a quarter million note-ons costs a few passes over its events, not
+// a sort.  Of the notes at exactly the cut velocity only part fit; they are
+// thinned evenly along the block (an error-diffusion walk over those events),
+// never earliest-first: keeping the late ones would start every kept note near
+// the end of its block and turn the block rate into an audible buzz.  A merged
+// note-on counts for its `count` units and is kept or dropped whole.
+// With repeatsFirst (the render-time cap) a repeat of a (channel, key) already
+// started earlier in the block goes before every first note-on: skipping the
+// 40th copy of a stacked chord is nearly inaudible, skipping a key's only note
+// leaves a hole.
+// With mergedAsOne (v4, where identical notes share one voice) a merged note-on
+// counts as a single unit.
+inline uint32_t BulkAdmissionFilter(
+    const RenderEvent* events, uint32_t count, uint32_t budgetUnits,
+    std::vector<RenderEvent>& out, bool repeatsFirst = false,
+    bool mergedAsOne = false) {
+    const auto isNote = [](const RenderEvent& e) {
+        return e.type == RenderEventType::NoteOn && e.data2 != 0u;
+    };
+    const auto unitsOf = [mergedAsOne](const RenderEvent& e) -> uint32_t {
+        return e.count > 1u && !mergedAsOne ? e.count : 1u;
+    };
+    if (budgetUnits == 0u) budgetUnits = 1u;
+    // Rank 0 is kept first: 127 - velocity, and with repeatsFirst a note-on
+    // whose (channel, key) already had one earlier in the block ranks after
+    // every first note-on (128 + 127 - velocity).
+    uint64_t seen[kChannelCount][2] = {};
+    auto rankOf = [&](const RenderEvent& e) {
+        const uint32_t rank = 127u - (e.data2 & 127u);
+        if (!repeatsFirst) return rank;
+        uint64_t& word = seen[e.channel & (kChannelCount - 1u)][(e.data1 >> 6) & 1u];
+        const uint64_t bit = uint64_t{1} << (e.data1 & 63u);
+        const bool repeat = (word & bit) != 0u;
+        word |= bit;
+        return repeat ? 128u + rank : rank;
+    };
+    uint64_t units[256] = {};
+    uint64_t total = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (!isNote(events[i])) continue;
+        const uint64_t u = unitsOf(events[i]);
+        units[rankOf(events[i])] += u;
+        total += u;
+    }
+    if (total <= budgetUnits) return 0u;
+    // Lowest ranks first until the budget would be exceeded.
+    uint64_t kept = 0u;
+    uint32_t cutRank = 0u;
+    for (; cutRank < 256u; ++cutRank) {
+        if (kept + units[cutRank] > budgetUnits) break;
+        kept += units[cutRank];
+    }
+    const uint64_t tieUnits = units[cutRank];
+    const uint64_t tieKeep = budgetUnits - kept;   // < tieUnits
+    uint64_t tieSeen = 0u, tieKept = 0u;
+    for (auto& keys : seen) keys[0] = keys[1] = 0u;   // same tiers again
+    out.clear();
+    out.reserve(count);
+    uint32_t dropped = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const RenderEvent& e = events[i];
+        if (isNote(e)) {
+            const uint32_t rank = rankOf(e);
+            const uint32_t u = unitsOf(e);
+            bool drop = rank > cutRank;
+            if (rank == cutRank) {
+                tieSeen += u;
+                // Units that should be kept by now, spread evenly.
+                const uint64_t due = tieSeen * tieKeep / tieUnits;
+                if (tieKept < due && tieKept + u <= tieKeep) {
+                    tieKept += u;
+                } else {
+                    drop = true;
+                }
+            }
+            if (drop) { dropped += u; continue; }
+        }
+        out.push_back(e);
+    }
+    return dropped;
+}
 
 } // namespace svms
