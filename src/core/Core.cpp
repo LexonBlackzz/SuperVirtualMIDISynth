@@ -1973,7 +1973,8 @@ struct Core::Impl {
         std::vector<uint8_t> state;    // per job item
         std::vector<float> store;      // samples and gains of every row, and a row of zeros
         uint32_t item[kFilterRows], row[kFilterRows];
-        uint32_t items = 0u, used = 0u;
+        uint32_t items, used;
+        RowBatch() : items(0u), used(0u) {}   // (GCC 7 refuses initializers on the members here)
         float* X(uint32_t r) { return store.data() + size_t(r) * kRowStride; }
         float* G(uint32_t r) { return store.data() + size_t(kFilterRows + r) * kRowStride; }
         const float* Zero() const { return store.data() + size_t(2 * kFilterRows) * kRowStride; }
