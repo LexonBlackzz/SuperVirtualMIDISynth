@@ -32,7 +32,11 @@ public:
         frames_ = maxFrames;
         try {
             planes_.assign(size_t(kGroups) * 2u * maxFrames, 0.0f);
-            for (uint32_t t = 1u; t < threads; ++t) workers_.emplace_back([this, onStart] { if (onStart) onStart(); Loop(); });
+            // A thread that comes up late still waits for the first block after
+            // this: it must not take the generation Stop left for one.
+            const uint64_t born = generation_;
+            for (uint32_t t = 1u; t < threads; ++t)
+                workers_.emplace_back([this, onStart, born] { if (onStart) onStart(); Loop(born); });
         } catch (...) {
             Stop();
             return false;
@@ -91,8 +95,7 @@ private:
                 job_(j, l, l + frames_, bus_ ? bl : nullptr, bus_ ? br : nullptr, user_);
         }
     }
-    void Loop() {
-        uint64_t seen = 0u;
+    void Loop(uint64_t seen) {
         for (;;) {
             {
                 std::unique_lock<std::mutex> lock(mutex_);
