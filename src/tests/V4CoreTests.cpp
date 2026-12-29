@@ -1,5 +1,6 @@
 // Tests for the v4 core, on small SoundFonts built in memory.
 #include "core/Core.h"
+#include "render/RenderCap.h"
 #include "core/Kernel.h"
 #include "core/Launch.h"
 #include "render/VoiceFilter.h"
@@ -574,6 +575,57 @@ static void RenderCapBoundsNotes() {
         Play(core, ev, 256, 256);
     }
     CHECK(core.Stats().dropped > 0u);
+}
+
+// A storm floods a small pool, so the block renders in many slices: the note
+// budget is still one for the whole block, and its notes spread along it.
+static void RenderCapCountsTheWholeBlock() {
+    TestFont font;
+    CoreConfig c = Config(1024u);
+    c.renderCapPercent = 100000u;   // never over: the budget is the forced one
+    Core core;
+    CHECK(core.Init(c, font.fonts));
+    std::vector<RenderEvent> ev;
+    for (uint32_t i = 0u; i < 4000u; ++i)
+        ev.push_back(On(uint8_t(20 + i % 100), i * 2048u / 4000u, uint8_t(i % 8u)));
+    for (int block = 0; block < 4; ++block) {
+        const CoreStats was = core.Stats();
+        core.RenderCapForTest().ForceBudgetForTest(200u);
+        Play(core, ev, 2048, 2048);
+        CHECK(core.Stats().launches - was.launches <= 200u);
+        CHECK(core.Stats().launches - was.launches >= 100u);
+        CHECK(core.Stats().dropped - was.dropped >= 3800u);
+    }
+    // A merged note costs one start, however many it stands for.
+    for (RenderEvent& e : ev) e.count = 240u;
+    const uint64_t was = core.Stats().launches;
+    core.RenderCapForTest().ForceBudgetForTest(200u);
+    Play(core, ev, 2048, 2048);
+    CHECK(core.Stats().launches > was);
+}
+
+// New notes do not fill the pool up again past what the cap allows.
+static void RenderCapHoldsTheVoices() {
+    TestFont font;
+    CoreConfig c = Config(1024u);
+    c.renderCapPercent = 100000u;
+    Core core;
+    CHECK(core.Init(c, font.fonts));
+    uint32_t key = 0u;
+    const auto storm = [&](uint32_t n) {
+        std::vector<RenderEvent> ev;
+        for (uint32_t i = 0u; i < n; ++i, ++key)
+            ev.push_back(On(uint8_t(20 + key % 100), i * 2048u / n, uint8_t(key % 8u), uint8_t(60 + key % 60)));
+        Play(core, ev, 2048, 2048);
+    };
+    storm(1500u);
+    CHECK(core.Stats().active > 900u);
+    for (int block = 0; block < 6; ++block) {
+        core.RenderCapForTest().ForceVoiceBudgetForTest(300u);
+        storm(500u);
+    }
+    CHECK(core.Stats().active <= 300u);
+    CHECK(core.Stats().active >= 200u);
 }
 
 static void FontSwapFadesAndDropsOldStore() {
@@ -2682,6 +2734,8 @@ int main(int argc, char** argv) {
         {"RotationModesRun", RotationModesRun},
         {"DecimationSkipsQuietest", DecimationSkipsQuietest},
         {"RenderCapBoundsNotes", RenderCapBoundsNotes},
+        {"RenderCapCountsTheWholeBlock", RenderCapCountsTheWholeBlock},
+        {"RenderCapHoldsTheVoices", RenderCapHoldsTheVoices},
         {"FontSwapFadesAndDropsOldStore", FontSwapFadesAndDropsOldStore},
         {"UserSettingsReachTheCore", UserSettingsReachTheCore},
         {"SampleRateChangesLive", SampleRateChangesLive},

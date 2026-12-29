@@ -899,6 +899,17 @@ struct Core::Impl {
         return Lane(v.velocity) < Lane(in.velocity);
     }
 
+    // Voice-frames the block's stretches rendered.  Starting a voice's piece of
+    // a stretch costs about as much as this many frames of it (100 to 150,
+    // measured on a 13600KF and on a phone).
+    static constexpr uint32_t kSliceSetupFrames = 128u;
+    uint64_t work = 0u;
+
+    // The voices that may play now: the user's limit, or the render cap's while
+    // that is lower.  Every note start obeys it, so the voices the cap takes
+    // away at the start of a block stay away.
+    uint32_t VoiceLimit() const { return (std::min)(cfg.maxVoices, cap.VoiceBudget()); }
+
     // A slot for a new voice: free, else the oldest softer note on the same
     // key, else the quietest carried voice the note may take.  None (the note
     // is dropped) when the quietest is out of reach: voices launched this
@@ -906,7 +917,7 @@ struct Core::Impl {
     uint32_t Take(uint32_t frame, uint32_t protect, const Incoming& in, uint32_t need) {
         // Under a lowered limit the pool can hold more slots than the limit:
         // new notes steal until the voices fit again.
-        if (!freeList.empty() && Voices() + need <= cfg.maxVoices) {
+        if (!freeList.empty() && Voices() + need <= VoiceLimit()) {
             const uint32_t s = freeList.back();
             freeList.pop_back();
             Join(s);
@@ -922,7 +933,7 @@ struct Core::Impl {
         if (s == kNone) s = Quietest(in, kNone);
         if (s == kNone) return kNone;
         // A pair that takes a single voice's slot needs one more voice gone.
-        if (need == 2u && Units(s) == 1u && Voices() + 1u > cfg.maxVoices) {
+        if (need == 2u && Units(s) == 1u && Voices() + 1u > VoiceLimit()) {
             const uint32_t t = Quietest(in, s);
             if (t == kNone) return kNone;
             Evict(t, frame);
@@ -1079,11 +1090,12 @@ struct Core::Impl {
         }
         if (layers != n.layers) return 0u;
         const uint32_t playing = Voices();
-        const uint32_t fit = playing < cfg.maxVoices ? (cfg.maxVoices - playing) / need : 0u;
+        const uint32_t limit = VoiceLimit();
+        const uint32_t fit = playing < limit ? (limit - playing) / need : 0u;
         const uint32_t add = (std::max)(1u, (std::min)(wanted, fit));
         // At the limit a copy takes room like any note, or is dropped (and so
         // is every copy after it: nothing here changes between them).
-        while (Voices() + need > cfg.maxVoices) {
+        while (Voices() + need > limit) {
             const uint32_t like = keyTail[c * kNoteCount + key];
             const Voice& v = hot[like];
             const uint32_t t = Quietest(Incoming{Loud(v.target, v.gainL, v.gainR, warm[like].twin, chan[c].mixL, chan[c].mixR),
@@ -2124,8 +2136,8 @@ struct Core::Impl {
         // carried voices; a voice budget below the pool sheds the quietest,
         // and so does a voice limit lowered under the voices playing.
         const uint32_t step = decimation ? ComputeDecimationStep(Voices()) : 1u;
-        const uint32_t voiceBudget = (std::min)(cap.VoiceBudget(), cfg.maxVoices);
-        if (step > 1u || (voiceBudget != RenderCapGovernor::kUnlimited && Voices() > voiceBudget)) {
+        const uint32_t voiceBudget = VoiceLimit();
+        if (step > 1u || Voices() > voiceBudget) {
             BuildCandidates();
             if (Voices() > voiceBudget) {
                 const size_t shed = Voices() - voiceBudget;
@@ -2147,36 +2159,9 @@ struct Core::Impl {
             }
         }
 
-        // Render cap: keep the loudest note-ons within the budget.
-        const uint32_t budget = cap.BudgetFor(double(frames) / cfg.sampleRate, 0u);
-        uint64_t offered = 0u, admitted = 0u, others = 0u;
-        uint8_t minVel = 0u;
-        uint32_t tieKeep = UINT32_MAX;
-        if (budget != RenderCapGovernor::kUnlimited) {
-            uint32_t hist[128]{};
-            for (uint32_t i = 0u; i < n; ++i)
-                if (ev[i].type == RenderEventType::NoteOn && ev[i].data2) ++hist[ev[i].data2 & 127u];
-            uint32_t kept = 0u;
-            for (int v = 127; v >= 1; --v) {
-                if (kept + hist[v] > budget) { minVel = uint8_t(v); tieKeep = budget - kept; break; }
-                kept += hist[v];
-            }
-        }
-        uint32_t ties = 0u;
         for (uint32_t i = 0u; i < n; ++i) {
-            const RenderEvent& e = ev[i];
-            const uint32_t f = e.frameOffset > base ? e.frameOffset - base : 0u;
-            const uint32_t frame = f < frames ? f : frames - 1u;
-            if (e.type == RenderEventType::NoteOn && e.data2) {
-                ++offered;
-                const uint8_t vel = e.data2 & 127u;
-                if (vel < minVel) { ++stats.dropped; continue; }
-                if (vel == minVel && tieKeep != UINT32_MAX && ties++ >= tieKeep) { ++stats.dropped; continue; }
-                ++admitted;
-            } else {
-                ++others;
-            }
-            Dispatch(e, frame, i + 1u);
+            const uint32_t f = ev[i].frameOffset > base ? ev[i].frameOffset - base : 0u;
+            Dispatch(ev[i], f < frames ? f : frames - 1u, i + 1u);
         }
 
         // Render.
@@ -2187,6 +2172,7 @@ struct Core::Impl {
         items.clear();
         items.insert(items.end(), active.begin(), active.end());
         for (uint32_t g = 0u; g < ghosts.size(); ++g) items.push_back(g | 0x80000000u);
+        work += uint64_t(items.size()) * (frames + kSliceSetupFrames);
         uint32_t jobs = uint32_t((items.size() + kJobVoices - 1u) / kJobVoices);
         if (retired.size() < (std::max)(jobs, 1u)) retired.resize((std::max)(jobs, 1u));
         releasing = 0u;
@@ -2232,12 +2218,8 @@ struct Core::Impl {
         stats.rendered = uint32_t(active.size()) - following;
         stats.ghosts = uint32_t(ghosts.size());
         stats.mixed = step > 1u ? stats.active / step : stats.active;
-        lastOffered += offered;
-        lastAdmitted += admitted;
-        lastOthers += others;
         stats.postSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - rendered).count();
     }
-    uint64_t lastOffered = 0u, lastAdmitted = 0u, lastOthers = 0u;
 
     // Renders the stretch's voices and ghosts on the GPU: one input buffer
     // (GpuLayout.h), one submit, then the mix and each item's stage and level.
@@ -2492,6 +2474,7 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
 void Core::SetAdmit(NoteOnAdmit admit, void* user) { impl_->admit = admit; impl_->admitUser = user; }
 void Core::ApplyLive(const RuntimeConfigSnapshot& live) { impl_->pendingLive = live; impl_->livePending = true; }
 void Core::SetRenderCap(uint32_t percent) { impl_->pendingCap = percent; }
+RenderCapGovernor& Core::RenderCapForTest() { return impl_->cap; }
 void Core::SetDecimation(bool on) { impl_->pendingDecimation = on ? 1 : 0; }
 void Core::SetPerformance(bool on) { impl_->pendingPerformance = on ? 1 : 0; }
 void Core::SetFonts(const CoreFonts& fonts) {
@@ -2580,6 +2563,26 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
     }
     m.pendingVoices = m.pendingRate = 0u;
 
+    // Render cap: only the loudest note-ons within the block's budget start
+    // (repeats of a key go first).  Once for the whole block: a storm renders
+    // it in many slices below, and the budget is not theirs one by one.
+    uint64_t offered = 0u, others = 0u, dropped = 0u;
+    const double blockSeconds = double(frames) / m.cfg.sampleRate;
+    if (m.cap.Percent() != 0u && count != 0u) {
+        for (uint32_t i = 0u; i < count; ++i)
+            ++(events[i].type == RenderEventType::NoteOn && events[i].data2 ? offered : others);
+        const uint32_t budget = m.cap.BudgetFor(blockSeconds, others);
+        if (offered > budget) {
+            dropped = BulkAdmissionFilter(events, count, budget, m.filtered, true, true);
+            m.stats.dropped += dropped;
+            events = m.filtered.data();
+            count = uint32_t(m.filtered.size());
+        }
+    }
+    m.work = 0u;
+    const uint64_t carried = m.active.size();
+    const double plan0 = m.stats.planSeconds, render0 = m.stats.renderSeconds, all0 = plan0 + m.stats.renderSeconds + m.stats.postSeconds;
+
     // Room for this block's notes: each may start a voice per layer (two
     // covers stereo pairs; a larger stack steals until the next block grows).
     uint64_t launches = 0u, offs = 0u;
@@ -2594,7 +2597,6 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
     // Split at resets, and where notes flood the voice limit: a voice launched
     // in a stretch cannot make room for later notes of the same stretch, so in
     // one long stretch the first notes would keep every slot until its end.
-    m.lastOffered = m.lastAdmitted = m.lastOthers = 0u;
     uint32_t from = 0u, first = 0u, step = 0u;
     uint64_t started = 0u;
     for (uint32_t i = 0u; i <= count; ++i) {
@@ -2604,8 +2606,8 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
         if (!end && !reset) {
             const uint32_t before = step;
             step = at & ~(kFloodStep - 1u);
-            const bool flood = step > before && step > from && started * kFloodShare >= m.cfg.maxVoices &&
-                               m.Voices() + 2u * started > m.cfg.maxVoices;
+            const bool flood = step > before && step > from && started * kFloodShare >= m.VoiceLimit() &&
+                               m.Voices() + 2u * started > m.VoiceLimit();
             if (flood) at = step;
             const uint32_t starts = events[i].type != RenderEventType::NoteOn || events[i].data2 == 0u ? 0u
                                     : (std::max)(1u, uint32_t(events[i].count));
@@ -2625,8 +2627,16 @@ void Core::Render(const RenderEvent* events, uint32_t count, float* left, float*
         first = reset ? i + 1u : i;
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-    m.cap.Update(seconds, double(frames) / m.cfg.sampleRate, m.lastOffered, m.lastAdmitted, 0.5,
-                 m.Voices(), m.lastOthers);
+    // What starting the notes cost: the planning, and the rendering past one
+    // piece per sounding voice.  In a storm the notes cut the block in slices
+    // and leave stolen voices to fade; taking voices away would only make more
+    // of both, so that part is the note budget's to bring down.
+    const double voiceWork = double((std::max)(carried, uint64_t(m.active.size()))) * (frames + Core::Impl::kSliceSetupFrames);
+    const double extra = double(m.work) > voiceWork ? 1.0 - voiceWork / double(m.work) : 0.0;
+    const double starting = m.stats.planSeconds - plan0 + extra * (m.stats.renderSeconds - render0);
+    const double all = m.stats.planSeconds + m.stats.renderSeconds + m.stats.postSeconds - all0;
+    m.cap.Update(seconds, blockSeconds, offered, offered - dropped,
+                 all > 0.0 ? starting / all : 1.0, m.Voices(), others);
 }
 
 CoreStats Core::Stats() const {
