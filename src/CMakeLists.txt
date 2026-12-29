@@ -383,7 +383,7 @@ if(NOT SVMS_XP_COMPAT)
         set_source_files_properties(core/KernelAVX2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
         set_source_files_properties(core/KernelAVX512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f")
         set_source_files_properties(core/KernelSSE2.cpp PROPERTIES COMPILE_OPTIONS "-msse2;-mno-avx")
-        target_link_libraries(svms_core PUBLIC pthread)
+        target_link_libraries(svms_core PUBLIC pthread ${CMAKE_DL_LIBS})
         # GCC < 9 keeps the filesystem library separate (synth/Config.cpp needs it).
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
             target_link_libraries(svms_core PUBLIC stdc++fs)
