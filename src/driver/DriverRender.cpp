@@ -1457,6 +1457,10 @@ void Driver::RenderCallback(float* output, uint32_t numFrames, void* userData) {
 // DispatchRenderEvent below.
 bool Driver::V4Admit(const RenderEvent& event, void* user) {
     Driver* self = static_cast<Driver*>(user);
+    if (event.type == RenderEventType::ControlChange) {
+        PublishTerminationFence(self->channelTerminationFence_[event.channel & 0x0fu], event.ingressSequence);
+        return true;
+    }
     const uint64_t globalFence =
         self->globalTerminationFence_.load(std::memory_order_acquire);
     const uint64_t channelFence = event.channel < kChannelCount
@@ -1523,6 +1527,8 @@ void Driver::DispatchRenderEvent(const RenderEvent& event, uint32_t blockCursor,
                                           event.data2, blockCursor);
             break;
         case RenderEventType::ControlChange:
+            if (event.channel < kChannelCount && (event.data1 == 120u || event.data1 == 123u))
+                PublishTerminationFence(self->channelTerminationFence_[event.channel], event.ingressSequence);
             self->HandleControlChange(event.channel, event.data1, event.data2,
                                       blockCursor);
             break;

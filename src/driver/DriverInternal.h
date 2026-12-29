@@ -877,8 +877,9 @@ private:
     // otherwise). Refreshed by the audio callback each block.
     TscQpcClock tscClock_;
     // A state event can overtake older note-ons held in another priority
-    // lane.  These producer-published fences prevent those stale note-ons
-    // from sounding after a reset or per-channel termination controller.
+    // lane.  These fences prevent those stale note-ons from sounding
+    // after a reset (published by the producer) or a per-channel termination
+    // controller (published when it plays).
     std::atomic<uint64_t> globalTerminationFence_;
     std::atomic<uint64_t> channelTerminationFence_[kChannelCount];
     // Audio-thread-only: note-ons rejected at dispatch by a termination

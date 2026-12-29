@@ -122,7 +122,8 @@ struct CoreStats {
     bool gpu = false;                          // voices render on the GPU
 };
 
-// A note-on the host still wants (termination fences); null = all.
+// A note-on the host still wants (termination fences); null = all.  Also told
+// of each CC120/CC123 as it plays, whose answer does not matter.
 using NoteOnAdmit = bool (*)(const RenderEvent& event, void* user);
 
 class Core {

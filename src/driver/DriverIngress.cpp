@@ -455,13 +455,10 @@ bool Driver::PrepareShortEvent(uint32_t msg, uint64_t qpcTimestamp,
 
     // Publish the cutoff before waiting on the lossless state lane.  If that
     // lane overtakes a backlog of older note-ons, those notes are rejected at
-    // dispatch instead of resurrecting sound after pause/mute.
-    if (msg == kInternalResetMessage) {
+    // dispatch instead of resurrecting sound after a reset.  (A CC120/CC123
+    // publishes its own when it plays: notes due before it still sound.)
+    if (msg == kInternalResetMessage)
         PublishTerminationFence(globalTerminationFence_, evt.sequence);
-    } else if ((status & 0xf0u) == 0xb0u &&
-               (data1 == 120u || data1 == 123u)) {
-        PublishTerminationFence(channelTerminationFence_[status & 0x0fu], evt.sequence);
-    }
 
     // ── Same-key note-on coalescing (DEFAULT OFF) ────────────────────────
     // Runs after cancellation/fence bookkeeping and before lane selection:
@@ -1140,10 +1137,8 @@ Driver::DirectSubmit Driver::SubmitShortBatchDirect(
                                    sampleRate, bufferFrames};
     const uint32_t seqBase = static_cast<uint32_t>(
         nextEventSequence_.fetch_add(eventCount, std::memory_order_relaxed));
-    auto terminate = [this](bool global, uint8_t channel, uint32_t sequence) {
-        PublishTerminationFence(
-            global ? globalTerminationFence_ : channelTerminationFence_[channel],
-            sequence);
+    auto terminate = [this](bool global, uint8_t, uint32_t sequence) {
+        if (global) PublishTerminationFence(globalTerminationFence_, sequence);
     };
     auto shed = [this](uint8_t velocity, uint32_t copies) {
         shedAtomic_.fetch_add(copies, std::memory_order_relaxed);
