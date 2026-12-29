@@ -503,6 +503,7 @@ public:
             std::fprintf(stderr, "[SVMS] half-rate rows=%llu frames=%llu\n",
                 (unsigned long long)renderer_.GetHalfRateRows(),
                 (unsigned long long)renderer_.GetHalfRateFrames());
+#if defined(SVMS_GPU_STAGE)
         if (gpuStage_ && std::getenv("SVMS_REPORT_REFUSALS") != nullptr) {
             const GpuStageStats& g = gpuStage_->Stats();
             const unsigned long long onGpu = g.rows + g.envRows;
@@ -530,7 +531,6 @@ public:
                 g.sortMicros / 1000.0, g.submitMicros / 1000.0, g.waitMicros / 1000.0,
                 g.scatterMicros / 1000.0);
         }
-#if defined(SVMS_GPU_STAGE)
         if (blipOn_ && std::getenv("SVMS_REPORT_REFUSALS") != nullptr) {
             const BlipLane::Stats& b = blipLane_->GetStats();
             std::fprintf(stderr,
@@ -2567,7 +2567,6 @@ private:
 #if defined(SVMS_GPU_STAGE)
     std::unique_ptr<BlipLane> blipLane_ = std::make_unique<BlipLane>();   // heap: tests keep the synth on the stack
     std::unique_ptr<VoiceManager> blipScratch_ = std::make_unique<VoiceManager>();
-#endif
     static constexpr uint32_t kBlipMaxLayers = 4u;
     // A blip note waiting for its note-off: its generation, merged units and rows.
     struct BlipNote { uint32_t gen, mult; uint8_t layers; BlipLane::Ref rows[kBlipMaxLayers]; };
@@ -2584,13 +2583,14 @@ private:
     };
     static constexpr uint32_t kBlipMemoBits = 10u;
     std::vector<BlipMemo> blipMemo_;
+    std::vector<std::vector<BlipNote>> blipKeys_;   // per channel * 128 + note
+#endif
     uint64_t blipMemoHits_ = 0;
     bool blipOn_ = false;
     bool blipTake_ = false;
     bool blipReleaseAll_ = false;
     const BlipNoteOn* blipOnQ_ = nullptr;
     size_t blipOnN_ = 0, blipOnAt_ = 0;
-    std::vector<std::vector<BlipNote>> blipKeys_;   // per channel * 128 + note
     uint64_t blipNotes_ = 0, blipFallback_ = 0, blipWhy_[4] = {};
     // The lane's GPU block comes back a block late, so the output waits
     // blipDelay_ frames in a line of 2 * blipDelay_ indexed by absolute frame.

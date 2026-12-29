@@ -19,7 +19,7 @@
 #include "synth/StandaloneSynth.h"
 #include "render/RealtimeBlock.h"
 #include "canonical/CanonicalEngine.h"
-#include "core/Core.h"
+#include "synth/V4Host.h"
 #if !defined(SVMS_XP_COMPAT) && defined(_WIN32)
 #include "render/GpuSynth.h"
 #endif
@@ -1300,17 +1300,13 @@ private:
     float* outR_ = nullptr;
 };
 
-// Session backed by the v4 core (--synth v4).  A StandaloneSynth with a
-// one-voice pool loads the SoundFont stack and runs the post chain (reverb,
-// mono, limiter); the core does everything between.
+// Session backed by the v4 core (--synth v4), see synth/V4Host.h.
 class V4OfflineSession final : public OfflineSessionSynth {
 public:
     bool Initialize(const Options& o, std::string& error) override {
         StandaloneSynthConfig config{};
         config.soundfont = o.soundfont;
         config.sampleRate = o.sampleRate;
-        config.maxVoices = 1u;
-        config.renderThreads = 1u;
         config.maxBlockFrames = o.blockFrames;
         config.masterVolume = o.masterVolume;
         config.limiterEnabled = o.limiterEnabled;
@@ -1321,17 +1317,7 @@ public:
         config.limiterReleaseMs = o.limiterReleaseMs;
         config.phaseRotationMode = o.phaseRotationMode;
         config.tuning = o.tuning;   // reverb, mono, the retire level
-        if (!host_.Initialize(config, error)) return false;
         summary_ = !o.machineProgress && o.stemTracks.empty();
-        core::CoreFonts fonts;
-        fonts.count = (std::min)(host_.FontCount(), uint32_t(kMaxSoundFontStackEntries));
-        for (uint32_t i = 0u; i < fonts.count; ++i) {
-            fonts.data[i] = host_.Font(i);
-            fonts.sampleBase[i] = host_.FontSampleBase(i);
-        }
-        fonts.samples = host_.SampleData();
-        fonts.hilbert = host_.HilbertData();
-        fonts.frames = host_.SampleFrames();
         core::CoreConfig c = core::MakeCoreConfig(*o.tuning);
         c.maxVoices = o.maxVoices;
         c.maxFrames = (std::max)(o.blockFrames, 1u);
@@ -1357,9 +1343,8 @@ public:
         if (const char* lf = std::getenv("SVMS_LOW_RATE_FILTERED")) c.lowRateFiltered = lf[0] == '1';
         if (const char* maxHz = std::getenv("SVMS_LOW_RATE_MAX_HZ")) c.lowRateMaxHz = float(std::atof(maxHz));
         if (const char* cap = std::getenv("SVMS_RENDER_CAP")) c.renderCapPercent = uint32_t(std::strtoul(cap, nullptr, 10));
-        if (!core_.Init(c, fonts)) { error = "v4 core: out of memory"; return false; }
-        if (c.gpu && !core_.Stats().gpu) std::fprintf(stderr, "v4 GPU stage off: %s\n", core_.GpuError());
-        maxFrames_ = c.maxFrames;
+        if (!v4_.Initialize(config, c, error)) return false;
+        if (c.gpu && !v4_.Core().Stats().gpu) std::fprintf(stderr, "v4 GPU stage off: %s\n", v4_.Core().GpuError());
         return true;
     }
     void Dispatch(uint32_t message, uint64_t frame) override {
@@ -1378,89 +1363,32 @@ public:
     }
     bool RenderEvents(const RealtimeEvent* events, size_t count, float* left, float* right,
                       uint32_t frames, uint64_t frame) override {
-        batch_.clear();
-        for (size_t i = 0u; i < count; ++i) {
-            RenderEvent ev{};
-            if (Convert(events[i], ev)) {
-                const uint64_t at = (std::max)(events[i].targetFrame, frame) - frame;
-                ev.frameOffset = uint32_t((std::min)(at, uint64_t(frames - 1u)));
-                batch_.push_back(ev);
-            }
-        }
-        // Blocks longer than the core's limit render in pieces.
-        size_t at = 0u;
-        for (uint32_t done = 0u; done < frames;) {
-            const uint32_t n = (std::min)(frames - done, maxFrames_);
-            size_t end = at;
-            while (end < batch_.size() && batch_[end].frameOffset < done + n) batch_[end++].frameOffset -= done;
-            core_.Render(batch_.data() + at, uint32_t(end - at), left + done, right + done, n);
-            host_.PostProcess(left + done, right + done, n);
-            at = end;
-            done += n;
-        }
+        v4_.Render(events, count, left, right, frames, frame);
         return true;
     }
-    bool ReverbActive() const override { return host_.ReverbActive(); }
-    uint32_t Active() const override { return core_.Stats().active; }
-    uint32_t Tails() const override { return core_.Stats().ghosts; }
-    uint32_t Steals() const override { return uint32_t(core_.Stats().steals); }
+    bool ReverbActive() const override { return v4_.Host().ReverbActive(); }
+    uint32_t Active() const override { return v4_.Core().Stats().active; }
+    uint32_t Tails() const override { return v4_.Core().Stats().ghosts; }
+    uint32_t Steals() const override { return uint32_t(v4_.Core().Stats().steals); }
     uint32_t Free() const override { return 0u; }
-    uint64_t NoteCalls() const override { return core_.Stats().launches; }
-    uint64_t MatchedNotes() const override { return core_.Stats().launches; }
-    uint64_t PhysicalLaunches() const override { return core_.Stats().launches; }
+    uint64_t NoteCalls() const override { return v4_.Core().Stats().launches; }
+    uint64_t MatchedNotes() const override { return v4_.Core().Stats().launches; }
+    uint64_t PhysicalLaunches() const override { return v4_.Core().Stats().launches; }
     uint64_t RetiredVoices() const override { return 0u; }
-    uint64_t DroppedVoices() const override { return core_.Stats().dropped; }
+    uint64_t DroppedVoices() const override { return v4_.Core().Stats().dropped; }
     uint64_t MissingPresets() const override { return 0u; }
     uint64_t MissingRegions() const override { return 0u; }
     uint64_t InvalidRegions() const override { return 0u; }
     uint64_t FallbackRegions() const override { return 0u; }
-    const char* Backend() const override { return core_.BackendName(); }
+    const char* Backend() const override { return v4_.Core().BackendName(); }
 private:
-    // MIDI and the engine's tagged SysEx messages to core events.
-    static bool Convert(const RealtimeEvent& due, RenderEvent& ev) {
-        const uint32_t m = due.message;
-        ev.ingressSequence = uint32_t(due.sequence);
-        if (due.reset || m == kInternalResetMessage) { ev.type = RenderEventType::Reset; return true; }
-        if (IsInternalEngineMessage(m)) {
-            if ((m & 0xffffc000u) == kInternalMasterVolumeTag) ev.type = RenderEventType::MasterVolume;
-            else if ((m & 0xffffc000u) == kInternalMasterFineTuneTag) ev.type = RenderEventType::MasterFineTune;
-            else if ((m & 0xffffff80u) == kInternalMasterTransposeTag) { ev.type = RenderEventType::MasterTranspose; ev.data1 = uint8_t(m & 0x7fu); return true; }
-            else if ((m & 0xff000000u) == kInternalRhythmPartTag) {
-                ev.type = RenderEventType::RhythmPart;
-                ev.channel = uint8_t((m >> 8u) & 0x0fu);
-                ev.data1 = uint8_t(m & 0x03u);
-                return true;
-            } else return false;
-            ev.data1 = uint8_t(m & 0x7fu);
-            ev.data2 = uint8_t((m >> 7u) & 0x7fu);
-            return true;
-        }
-        const uint8_t status = uint8_t(m);
-        switch (status & 0xf0u) {
-        case 0x90u: ev.type = (m & 0xff0000u) ? RenderEventType::NoteOn : RenderEventType::NoteOff; break;
-        case 0x80u: ev.type = RenderEventType::NoteOff; break;
-        case 0xb0u: ev.type = RenderEventType::ControlChange; break;
-        case 0xc0u: ev.type = RenderEventType::ProgramChange; break;
-        case 0xd0u: ev.type = RenderEventType::ChannelPressure; break;
-        case 0xe0u: ev.type = RenderEventType::PitchBend; break;
-        default: return false;
-        }
-        ev.channel = status & 0x0fu;
-        ev.data1 = uint8_t((m >> 8u) & 0x7fu);
-        ev.data2 = uint8_t((m >> 16u) & 0x7fu);
-        if (ev.type == RenderEventType::NoteOn && due.count > 1u) ev.count = due.count;
-        return true;
-    }
-    StandaloneSynth host_;
-    core::Core core_;
-    std::vector<RenderEvent> batch_;
+    V4Host v4_;
     std::vector<RealtimeEvent> pending_;
-    uint32_t maxFrames_ = 4096u;
     bool summary_ = true;
 public:
     ~V4OfflineSession() override {
         if (!summary_) return;
-        const core::CoreStats st = core_.Stats();
+        const core::CoreStats st = v4_.Core().Stats();
         std::fprintf(stderr, "v4 core: plan %.2f s, render %.2f s, post %.2f s, launches %llu, steals %llu, dropped %llu, voice-samples %.3g, segments %.3g, ghosts lost %llu, merged %llu, half-rate voice-blocks %.3g, quarter-rate %.3g\n",
                      st.planSeconds, st.renderSeconds, st.postSeconds, (unsigned long long)st.launches,
                      (unsigned long long)st.steals, (unsigned long long)st.dropped, double(st.voiceSamples), double(st.segments), (unsigned long long)st.ghostsLost, (unsigned long long)st.merged, double(st.halfRateBlocks), double(st.quarterRateBlocks));

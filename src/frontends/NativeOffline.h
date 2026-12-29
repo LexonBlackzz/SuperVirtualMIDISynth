@@ -4,7 +4,7 @@
 #include "synth/StandaloneSynth.h"
 #include "synth/ShardCores.h"
 #if !defined(SVMS_XP_COMPAT)
-#include "core/Core.h"
+#include "synth/V4Host.h"
 #endif
 #include "include/svmsapi.h"
 
@@ -131,7 +131,7 @@ public:
                     // The v4 GPU stage is Vulkan only; Auto takes the first device.
                     c.gpu = core::kGpuStageOffered && (config->gpu_api == 1u || config->gpu_api == 3u);
                     state->v4.reset(new (std::nothrow) core::Core());
-                    if (!state->v4 || !state->v4->Init(c, FontsOf(state->synth)))
+                    if (!state->v4 || !state->v4->Init(c, CoreFontsOf(state->synth)))
                         return SVMS_RESULT_NO_RESOURCES;
                 } else
 #endif
@@ -198,7 +198,7 @@ public:
                 if (filters) return SVMS_RESULT_UNSUPPORTED;
                 if (!slot->state->synth.SetSoundFonts(paths, error))
                     return SVMS_RESULT_INTERNAL_ERROR;
-                slot->state->v4->SetFonts(FontsOf(slot->state->synth));
+                slot->state->v4->SetFonts(CoreFontsOf(slot->state->synth));
                 return SVMS_RESULT_OK;
             }
 #endif
@@ -481,22 +481,6 @@ private:
         uint64_t token = 0u;
         std::unique_ptr<State> state;
     };
-
-#if !defined(SVMS_XP_COMPAT)
-    // The host's loaded SoundFont stack, as the v4 core takes it.
-    static core::CoreFonts FontsOf(const StandaloneSynth& host) {
-        core::CoreFonts fonts;
-        fonts.count = (std::min)(host.FontCount(), uint32_t(kMaxSoundFontStackEntries));
-        for (uint32_t i = 0u; i < fonts.count; ++i) {
-            fonts.data[i] = host.Font(i);
-            fonts.sampleBase[i] = host.FontSampleBase(i);
-        }
-        fonts.samples = host.SampleData();
-        fonts.hilbert = host.HilbertData();
-        fonts.frames = host.SampleFrames();
-        return fonts;
-    }
-#endif
 
     // The v4 core, asked for per session or process-wide by SVMS_CORE=v4.
     static bool UsesV4(const SVMS_OfflineSessionConfig& config) {
