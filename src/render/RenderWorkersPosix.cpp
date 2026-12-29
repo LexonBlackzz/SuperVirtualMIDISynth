@@ -19,7 +19,7 @@
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__arm__)
 #include "synth/ArmCompat.h"
 #else
 #include <xmmintrin.h>

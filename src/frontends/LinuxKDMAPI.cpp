@@ -9,7 +9,10 @@
 #include "synth/V4Host.h"
 
 #if defined(__ANDROID__)
+#include "driver/AudioOutputOpenSL.h"
+#if !defined(SVMS_ANDROID_OPENSL)
 #include "driver/AudioOutputAAudio.h"
+#endif
 #include <android/log.h>
 #include <sys/resource.h>
 #else
@@ -295,11 +298,29 @@ bool LoadOptions(RuntimeOptions& options, std::string& error) {
 }
 
 #if defined(__ANDROID__)
-class PcmOutput : public svms::AAudioPcm {
+#if defined(SVMS_ANDROID_OPENSL)
+class PcmOutput {
+    svms::OpenSLPcm pcm_;
+    template <class F> auto With(F&& f) { return f(pcm_); }
+    template <class F> auto With(F&& f) const { return f(pcm_); }
+#else
+// AAudio where the phone has it, OpenSL ES before Android 8.
+class PcmOutput {
+    const bool aaudio_ = svms::AAudioPcm::Available();
+    svms::AAudioPcm new_;
+    svms::OpenSLPcm old_;
+    template <class F> auto With(F&& f) { return aaudio_ ? f(new_) : f(old_); }
+    template <class F> auto With(F&& f) const { return aaudio_ ? f(new_) : f(old_); }
+#endif
 public:
     bool Open(const RuntimeOptions& options, std::string& error) {
-        return AAudioPcm::Open(options.synth.sampleRate, options.bufferFrames, error);
+        return With([&](auto& p) { return p.Open(options.synth.sampleRate, options.bufferFrames, error); });
     }
+    void Close() { With([](auto& p) { p.Close(); }); }
+    bool Write(const float* samples, uint32_t frames, const std::atomic<bool>& running) {
+        return With([&](auto& p) { return p.Write(samples, frames, running); });
+    }
+    uint64_t LeadFrames(uint32_t quantum) const { return With([&](auto& p) { return p.LeadFrames(quantum); }); }
 };
 #else
 class PcmOutput {
@@ -385,9 +406,9 @@ struct QueuedEvent {
 uint64_t TimestampToFrame(uint64_t timestamp, uint64_t epoch,
                           uint32_t sampleRate, uint64_t leadFrames) {
     if (timestamp <= epoch) return leadFrames;
-    const unsigned __int128 scaled =
-        static_cast<unsigned __int128>(timestamp - epoch) * sampleRate;
-    return leadFrames + uint64_t(scaled / 1000000000ull);
+    // Whole seconds and the rest apart: exact, and nothing overflows.
+    const uint64_t since = timestamp - epoch, second = 1000000000ull;
+    return leadFrames + since / second * sampleRate + since % second * sampleRate / second;
 }
 
 class KdmapiRuntime {
@@ -808,7 +829,7 @@ private:
         size_t pendingHead = 0u;
         uint64_t outputFrame = 0u;
         uint32_t appliedLiveSeq = 0u;
-#if defined(__SSE2__) || defined(__aarch64__)
+#if defined(__SSE2__) || defined(__aarch64__) || defined(__arm__)
         // The Windows audio thread runs with flush-to-zero (AudioOutput.h);
         // without it release tails drown the limiter and serial mix in denormals.
         _mm_setcsr(_mm_getcsr() | 0x8040u);

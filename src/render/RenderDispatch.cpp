@@ -2,7 +2,7 @@
 
 #include <cstdlib>
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__arm__)
 // The v3 kernels have no NEON build: v3 is scalar there, v4 is the fast core.
 namespace svms {
 bool IsRenderBackendSupported(RenderBackend backend) { return backend == RenderBackend::Scalar; }

@@ -1,9 +1,20 @@
-# The Android build (64-bit ARM, Android 8 and later), included by
+# The Android build (64-bit ARM from Android 5, 32-bit ARM from 4.1), included by
 # CMakeLists.txt in place of the desktop targets.  See build_android.sh.
-if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
-    message(FATAL_ERROR "SVMS on Android needs arm64-v8a, not ${ANDROID_ABI}")
+option(SVMS_ANDROID_OPENSL "Play through OpenSL ES even where there is AAudio (always on 32-bit)" OFF)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
+    set(SVMS_ANDROID_OPENSL ON)
+    # The NDK builds this ABI for size.
+    add_compile_options(-O3)
+    # Only the kernel may use NEON: the core asks the CPU before it calls it.
+    set_source_files_properties(core/KernelNEON.cpp PROPERTIES COMPILE_OPTIONS "-mfpu=neon")
+else()
+    message(FATAL_ERROR "SVMS on Android needs arm64-v8a or armeabi-v7a, not ${ANDROID_ABI}")
 endif()
-set(CMAKE_CXX_STANDARD 20)
+if(SVMS_ANDROID_OPENSL)
+    add_compile_definitions(SVMS_ANDROID_OPENSL)
+endif()
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -17,13 +28,17 @@ add_library(svms_core STATIC
     synth/Config.cpp synth/SoundFont.cpp synth/SfzLoader.cpp)
 
 # The library the players load: the KDMAPI functions and SVMS_GetInterface, the
-# same ones as the Linux libsvmsapi.so.  It plays through AAudio on the v4 core.
+# same ones as the Linux libsvmsapi.so.  It plays on the v4 core, through AAudio
+# or OpenSL ES.
 add_library(svmsapi SHARED
     frontends/LinuxKDMAPI.cpp driver/ControlServer.cpp
     render/RenderKernels.cpp render/RenderWorkersPosix.cpp render/RenderDispatch.cpp)
 target_compile_definitions(svmsapi PRIVATE SVMS_NO_GPU_STAGE)
 target_compile_options(svmsapi PRIVATE -fvisibility=hidden)
-target_link_libraries(svmsapi PRIVATE svms_core aaudio log)
+# The AAudio functions are only named there (for dlsym), never linked.
+set_source_files_properties(frontends/LinuxKDMAPI.cpp PROPERTIES
+    COMPILE_DEFINITIONS __ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__)
+target_link_libraries(svmsapi PRIVATE svms_core OpenSLES log)
 target_link_options(svmsapi PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384)
 
 if(BUILD_TESTING)

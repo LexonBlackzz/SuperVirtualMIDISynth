@@ -37,6 +37,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -58,6 +59,18 @@ constexpr uint32_t kUnrollFrames = 2048u; // short loops are copied out to at le
 constexpr uint32_t kMergeMs = 20u;      // performance mode: one note per key per this many ms
 
 bool CpuHasAvx2();
+#if defined(__aarch64__)
+bool CpuHasNeon() { return true; }
+#elif defined(__arm__)
+// A few ARMv7 chips have none (Tegra 2).  A 64-bit kernel calls it asimd.
+bool CpuHasNeon() {
+    std::ifstream info("/proc/cpuinfo");
+    for (std::string line; std::getline(info, line);)
+        if (line.compare(0u, 8u, "Features") == 0)
+            return (line + ' ').find(" neon ") != std::string::npos || (line + ' ').find(" asimd ") != std::string::npos;
+    return false;
+}
+#endif
 
 // AVX512F with the OS saving the ZMM and mask registers.
 bool CpuHasAvx512() {
@@ -2427,8 +2440,8 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     m.floorGain = VoiceRetireThreshold();
     m.UseRate(m.cfg.sampleRate);
     RenderBackend b = config.backend;
-#if defined(__aarch64__)
-    if (b != RenderBackend::Scalar) b = RenderBackend::NEON;
+#if defined(__aarch64__) || defined(__arm__)
+    if (b != RenderBackend::Scalar) b = CpuHasNeon() ? RenderBackend::NEON : RenderBackend::Scalar;
     m.run = b == RenderBackend::NEON ? NeonRun() : ScalarRun();
     m.filterRows = m.cfg.filterRows && b == RenderBackend::NEON ? NeonFilterRows() : nullptr;
     m.backendName = b == RenderBackend::NEON ? "neon" : "scalar";

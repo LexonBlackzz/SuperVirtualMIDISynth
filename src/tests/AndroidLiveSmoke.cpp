@@ -163,9 +163,12 @@ int main(int argc, char** argv) {
     WriteConfig(g_work + "/tone.sfz", 0);
     for (int i = 0; i < 3; ++i) {
         Check(start() != nullptr, "the phone's output opens");
+        // Sound hardware that slept takes a while to start.
+        const double sentAt = Now();
         send(kOn);
-        usleep(400000);
+        while (voices() == 0u && Now() - sentAt < 2.0) usleep(10000);
         Check(voices() == 1u, "a note plays on it");
+        std::printf("     %.0f ms after it was sent\n", (Now() - sentAt) * 1000.0);
         send(kOff);
         usleep(400000);
         Check(voices() == 0u, "and ends");

@@ -14,7 +14,7 @@
 #include <string>
 #include <utility>
 #include <vector>
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__arm__)
 #include "synth/ArmCompat.h"
 #else
 #include <xmmintrin.h>
@@ -428,7 +428,7 @@ static void RowsMatchTheRecurrence() {
         Core core;
         CHECK(core.Init(Config(16u, b), font.fonts));
         if (core.Backend() != b) continue;   // not on this CPU
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__arm__)
         const FilterRowsFn run = NeonFilterRows();
 #else
         const FilterRowsFn run = b == RenderBackend::AVX512 ? Avx512FilterRows()

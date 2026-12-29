@@ -30,7 +30,7 @@
 #define SVMS_VM_HAS_PREFETCH 1
 #elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
 #include <x86intrin.h>
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__arm__)
 #include "synth/ArmCompat.h"
 #endif
 

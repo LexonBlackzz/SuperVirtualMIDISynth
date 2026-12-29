@@ -1,4 +1,6 @@
-// The v4 voice kernel, four frames per chunk on 64-bit ARM.
+// The v4 voice kernel, four frames per chunk on ARM.  32-bit ARM has no fused
+// multiply-add before the Cortex-A15, so there a product is rounded before the
+// sum, as in the SSE2 kernel.
 #include "core/Kernel.h"
 #include "synth/ArmCompat.h"
 
@@ -16,11 +18,22 @@ inline F Load(const float* p) { return vld1q_f32(p); }
 inline void Store(float* p, F x) { vst1q_f32(p, x); }
 inline F Add(F a, F b) { return vaddq_f32(a, b); }
 inline F Mul(F a, F b) { return vmulq_f32(a, b); }
-inline F MulAdd(F a, F b, F c) { return vfmaq_f32(c, a, b); }
 inline F Min(F a, F b) { return vminq_f32(a, b); }
 inline F Max(F a, F b) { return vmaxq_f32(a, b); }
 inline float First(F a) { return vgetq_lane_f32(a, 0); }
+#if defined(__aarch64__)
+inline F MulAdd(F a, F b, F c) { return vfmaq_f32(c, a, b); }
 template <int K> inline F Lane(F a) { return vdupq_laneq_f32(a, K); }
+inline uint8x16_t Pick(int16x8_t from, uint8x16_t at) { return vqtbl1q_u8(vreinterpretq_u8_s16(from), at); }
+#else
+inline F MulAdd(F a, F b, F c) { return vmlaq_f32(c, a, b); }
+template <int K> inline F Lane(F a) { return vdupq_n_f32(vgetq_lane_f32(a, K)); }
+inline uint8x16_t Pick(int16x8_t from, uint8x16_t at) {
+    const uint8x16_t b = vreinterpretq_u8_s16(from);
+    const uint8x8x2_t t = {{vget_low_u8(b), vget_high_u8(b)}};
+    return vcombine_u8(vtbl2_u8(t, vget_low_u8(at)), vtbl2_u8(t, vget_high_u8(at)));
+}
+#endif
 
 // The read position of a run (Kernel.inl), as separate index and fraction
 // vectors like the AVX2 kernel's.  Up to two samples per frame, a chunk reads
@@ -58,7 +71,7 @@ struct Cursor {
         uint32_t at[kW];
         const uint32_t i0 = uint32_t(pos >> 32);
         if constexpr (Reach == 0) {
-            const uint32x4_t rel = vsubq_u32(idx, vdupq_laneq_u32(idx, 0));
+            const uint32x4_t rel = vsubq_u32(idx, vdupq_n_u32(vgetq_lane_u32(idx, 0)));
             pick = vreinterpretq_u8_u32(vmlaq_n_u32(vdupq_n_u32(0x03020100u), rel, 0x02020202u));
         } else {
             vst1q_u32(at, idx);
@@ -67,7 +80,7 @@ struct Cursor {
             const int16_t* const q = src[n];
             int32x4_t pairs;
             if constexpr (Reach == 0) {
-                pairs = vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s16(vld1q_s16(q + i0)), pick));
+                pairs = vreinterpretq_s32_u8(Pick(vld1q_s16(q + i0), pick));
             } else {
                 int32_t word[kW];
                 for (int k = 0; k < kW; ++k) std::memcpy(&word[k], q + at[k], sizeof(word[k]));
@@ -75,7 +88,7 @@ struct Cursor {
             }
             const float32x4_t s0 = vcvtq_f32_s32(vshlq_n_s32(pairs, 16));
             const float32x4_t d = vcvtq_f32_s32(vsubl_s16(vshrn_n_s32(pairs, 16), vmovn_s32(pairs)));   // s1 - s0
-            out[n] = vfmaq_f32(s0, d, w);
+            out[n] = MulAdd(d, w, s0);
         }
     }
 };
@@ -84,10 +97,11 @@ struct Cursor {
 #define SVMS_KERNEL_ROWS 1
 inline F Quad(const float* const* p, uint32_t n) { return vld1q_f32(p[0] + n); }
 inline void Turn4(F (&v)[4]) {
-    const float64x2_t t0 = vreinterpretq_f64_f32(vtrn1q_f32(v[0], v[1])), t1 = vreinterpretq_f64_f32(vtrn2q_f32(v[0], v[1]));
-    const float64x2_t t2 = vreinterpretq_f64_f32(vtrn1q_f32(v[2], v[3])), t3 = vreinterpretq_f64_f32(vtrn2q_f32(v[2], v[3]));
-    v[0] = vreinterpretq_f32_f64(vzip1q_f64(t0, t2)); v[1] = vreinterpretq_f32_f64(vzip1q_f64(t1, t3));
-    v[2] = vreinterpretq_f32_f64(vzip2q_f64(t0, t2)); v[3] = vreinterpretq_f32_f64(vzip2q_f64(t1, t3));
+    const float32x4x2_t a = vtrnq_f32(v[0], v[1]), b = vtrnq_f32(v[2], v[3]);
+    for (int i = 0; i < 2; ++i) {
+        v[i] = vcombine_f32(vget_low_f32(a.val[i]), vget_low_f32(b.val[i]));
+        v[i + 2] = vcombine_f32(vget_high_f32(a.val[i]), vget_high_f32(b.val[i]));
+    }
 }
 inline void AddFold(float* dst, F v) { vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), v)); }
 
