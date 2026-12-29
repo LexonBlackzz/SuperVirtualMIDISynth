@@ -215,6 +215,44 @@ bool FoldedBatchesCountEveryNote() {
            Command(SVMS_COMMAND_SET_NOTE_MERGE, 0u) == SVMS_RESULT_OK && ok;
 }
 
+// A CC120 silences what plays when its time comes, not when it is sent: a
+// player sends a little ahead, and the notes before it still have to sound.
+// A note sent before the CC120 but due after it stays silent.
+bool AllSoundOffWaitsForItsTime() {
+    LARGE_INTEGER freq{}, now{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    const auto at = [&](double ms) { return static_cast<uint64_t>(now.QuadPart + (100.0 + ms) * freq.QuadPart / 1000.0); };
+    bool ok = true;
+    for (const uint32_t cc : {120u, 123u}) {
+        QueryPerformanceCounter(&now);
+        std::vector<SVMS_ShortEvent> chords, late;
+        for (uint32_t i = 0u; i < 20u; ++i) {
+            for (uint32_t key = 60u; key < 64u; ++key) chords.push_back({at(20.0 * i), 0x90u | (key << 8) | (100u << 16), 0u});
+            chords.push_back({at(20.0 * i + 15.0), 0xB0u | (cc << 8), 0u});
+        }
+        for (uint32_t key = 60u; key < 64u; ++key) late.push_back({at(100.0), 0x90u | (key << 8) | (100u << 16), 0u});
+        late.push_back({at(0.0), 0xB0u | (cc << 8), 0u});
+        const auto dropped = [&](const std::vector<SVMS_ShortEvent>& batch) {
+            const uint64_t before = Telemetry().fence_suppressed_note_ons;
+            g_api.send_short_batch(g_session, batch.data(), static_cast<uint32_t>(batch.size()));
+            Sleep(800);
+            return Telemetry().fence_suppressed_note_ons - before;
+        };
+        // (The counters are the first core's, which owns about half the keys.)
+        const uint64_t inTime = dropped(chords);
+        QueryPerformanceCounter(&now);
+        for (size_t i = 0u; i < late.size(); ++i) late[i].timestamp_qpc = at(i + 1u < late.size() ? 200.0 : 0.0);
+        const uint64_t after = dropped(late);
+        if (inTime != 0u || after == 0u) {
+            std::printf("FAIL: CC%u dropped %llu notes that were due before it, and %llu sent before but due after it\n", cc,
+                        (unsigned long long)inTime, (unsigned long long)after);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -232,7 +270,7 @@ int main(int argc, char** argv) {
         std::puts("FAIL: could not write the test config");
         return 1;
     }
-    std::fputs("{\"schema_version\": 1, \"synth\": {\"shards\": 2}}\n", f);
+    std::fputs("{\"schema_version\": 1, \"synth\": {\"shards\": 2, \"core\": \"v4\"}}\n", f);
     std::fclose(f);
     SetEnvironmentVariableA("SVMS_TEST_LOCAL_CONFIG_PATH", config.c_str());
     SetEnvironmentVariableA("SVMS_TEST_CONFIG_PATH", config.c_str());
@@ -257,7 +295,7 @@ int main(int argc, char** argv) {
         std::puts("FAIL: the session did not start on the test output");
         return 1;
     }
-    const bool ok = CoalescingReachesEveryShard() && BatchesReachEveryShard() && FoldedBatchesCountEveryNote();
+    const bool ok = AllSoundOffWaitsForItsTime() && CoalescingReachesEveryShard() && BatchesReachEveryShard() && FoldedBatchesCountEveryNote();
     g_api.destroy_session(g_session);
     FreeLibrary(dll);
     if (!ok) return 1;

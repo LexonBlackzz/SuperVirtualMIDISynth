@@ -1437,6 +1437,7 @@ struct Core::Impl {
             for (uint32_t i = 0u; i < e.data2 && NoteOff(c, e.data1, frame); ++i) {}
             break;
         case RenderEventType::ControlChange:
+            if (admit && (e.data1 == 120u || e.data1 == 123u)) admit(e, admitUser);
             ControlChange(c, e.data1, e.data2, frame, ordinal);
             break;
         case RenderEventType::ProgramChange:
