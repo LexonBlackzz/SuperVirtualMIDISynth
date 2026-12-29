@@ -177,6 +177,14 @@ inline constexpr uint32_t kFilterGrid = 64u;
 // Once the voice limit is reached, a stretch takes at most a kFloodShare-th of
 // it in new notes; cuts fall on kFloodStep frames.
 inline constexpr uint32_t kFloodShare = 4u, kFloodStep = 64u;
+
+// Voices per worker job.  A phone has slow cores and fewer voices to deal out:
+// with 512 a job, 512 voices would leave all cores but one idle.
+#if defined(__aarch64__) || defined(__arm__)
+inline constexpr uint32_t kJobVoices = 128u;
+#else
+inline constexpr uint32_t kJobVoices = 512u;
+#endif
 inline constexpr uint32_t kNone = UINT32_MAX;
 
 }  // namespace svms::core

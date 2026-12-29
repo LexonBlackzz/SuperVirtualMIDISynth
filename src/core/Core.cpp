@@ -54,7 +54,6 @@ namespace {
 constexpr uint32_t kClasses = 128u;     // exclusive classes tracked per channel
 constexpr uint32_t kBuckets = 128u;     // steal-score buckets (quarter octaves)
 constexpr uint32_t kQueues = 13u;       // steal queues: release tails, then lane by lane high keys and bass
-constexpr uint32_t kJobVoices = 512u;   // voices per worker job
 constexpr uint32_t kUnrollFrames = 2048u; // short loops are copied out to at least this
 constexpr uint32_t kMergeMs = 20u;      // performance mode: one note per key per this many ms
 

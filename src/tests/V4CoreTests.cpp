@@ -2399,7 +2399,7 @@ static void MatchingNotesMeet() {
         for (uint8_t k = 20u; k < 108u; ++k) if (c != 9u) ev.push_back(On(k, 7u, c, uint8_t(60u + 4u * c)));
     Play(core, ev, 1024, 512);
     CHECK(core.Stats().active == 15u * 88u);
-    CHECK(core.Stats().rendered <= 88u + 2u);   // (a sound can fall into two jobs)
+    CHECK(core.Stats().rendered <= 88u + 15u * 88u / kJobVoices);   // (a sound can fall into two jobs)
 }
 
 // A full pool under everything at once: notes that steal, stacks, pedals,

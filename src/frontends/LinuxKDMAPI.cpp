@@ -488,9 +488,9 @@ public:
             return false;
         }
         LogLine(
-            "KDMAPI ready: SF2 '%ls', PCM '%s', %u Hz, "
+            "KDMAPI ready: SF2 '%s', PCM '%s', %u Hz, "
             "%u frames, %u voices, %s, queue %u\n",
-            options_.synth.soundfont.c_str(), options_.pcmDevice.c_str(),
+            svms::WideToUtf8Path(options_.synth.soundfont).c_str(), options_.pcmDevice.c_str(),
             options_.synth.sampleRate, options_.bufferFrames,
             options_.synth.maxVoices, Backend(),
             options_.eventCapacity);
