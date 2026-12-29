@@ -1,5 +1,5 @@
-// AndroidLiveSmoke.cpp - the live library on a phone, played into a file instead
-// of the speakers: a missing SoundFont fails cleanly, a note starts when it should,
+// AndroidLiveSmoke.cpp - the live library on a phone, played into a file and at
+// last, silently, on the phone's own output: a missing SoundFont fails cleanly, a note starts when it should,
 // restarts work, and after a freeze new notes are not late for good.
 //   svms_android_live_smoke <libsvmsapi.so> <work folder>
 #include <algorithm>
@@ -47,10 +47,10 @@ void WriteWav(const std::string& path) {
 }
 
 std::string g_work;
-void WriteConfig(const std::string& soundfont) {
+void WriteConfig(const std::string& soundfont, int volume = 1) {
     std::ofstream f(g_work + "/SuperVirtualMIDISynth/config.json");
     f << "{\"schema_version\": 1, \"audio\": {\"sample_rate\": " << kRate << ", \"buffer_frames\": " << kBlock
-      << "}, \"synth\": {\"core\": \"v4\", \"max_voices\": 64, \"soundfont\": \"" << soundfont << "\"}}\n";
+      << "}, \"synth\": {\"core\": \"v4\", \"max_voices\": 64, \"master_volume\": " << volume << ", \"soundfont\": \"" << soundfont << "\"}}\n";
 }
 
 size_t FramesWritten() {
@@ -83,6 +83,8 @@ int main(int argc, char** argv) {
     std::ofstream(g_work + "/tone.sfz") << "<region> sample=tone.wav pitch_keycenter=69 loop_mode=loop_continuous "
                                            "loop_start=0 loop_end=44099 ampeg_release=0.01\n";
     setenv("XDG_CONFIG_HOME", g_work.c_str(), 1);
+    // A config.json in the current folder or beside the library would win.
+    if (std::ifstream("config.json").good()) { std::printf("remove config.json from here first\n"); return 2; }
     setenv("SVMS_TEST_PCM_FILE", (g_work + "/out.pcm").c_str(), 1);
     void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!library) { std::fprintf(stderr, "%s\n", dlerror()); return 3; }
@@ -92,6 +94,20 @@ int main(int argc, char** argv) {
     const auto voices = reinterpret_cast<uint32_t (*)()>(dlsym(library, "GetVoiceCount"));
     if (!start || !stop || !send || !voices || !dlsym(library, "SVMS_GetInterface")) return 4;
     constexpr uint32_t kOn = 0x90u | (69u << 8u) | (100u << 16u), kOff = 0x80u | (69u << 8u);
+
+    // First run without a settings file, then with the one it wrote.
+    const std::string config = g_work + "/SuperVirtualMIDISynth/config.json";
+    unlink(config.c_str());
+    setenv("SVMS_SOUNDFONT", (g_work + "/tone.sfz").c_str(), 1);
+    Check(start() != nullptr, "starts without settings");
+    stop();
+    std::ifstream settings(config);
+    const std::string text((std::istreambuf_iterator<char>(settings)), {});
+    Check(text.find("\"core\": \"v4\"") != std::string::npos &&
+              text.find("\"sample_rate\": 48000") != std::string::npos, "and writes the phone defaults");
+    Check(start() != nullptr, "starts with those");
+    stop();
+    unsetenv("SVMS_SOUNDFONT");
 
     WriteConfig(g_work + "/missing.sf2");
     Check(start() == nullptr, "a missing SoundFont does not start");
@@ -142,6 +158,19 @@ int main(int argc, char** argv) {
     at = Onset(0u);
     Check(at != SIZE_MAX && at > written && at - written < 3u * kLead, "a note after a freeze is not late");
     std::printf("     %zu frames after it was sent\n", at - written);
+    // The phone's own output, at volume 0.
+    unsetenv("SVMS_TEST_PCM_FILE");
+    WriteConfig(g_work + "/tone.sfz", 0);
+    for (int i = 0; i < 3; ++i) {
+        Check(start() != nullptr, "the phone's output opens");
+        send(kOn);
+        usleep(400000);
+        Check(voices() == 1u, "a note plays on it");
+        send(kOff);
+        usleep(400000);
+        Check(voices() == 0u, "and ends");
+        stop();
+    }
     std::printf("%d failure(s)\n", g_failures);
     return g_failures ? 1 : 0;
 }

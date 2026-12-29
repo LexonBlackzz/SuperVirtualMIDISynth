@@ -10,6 +10,7 @@ Format: newest first, one bullet per landed change, matching the commit's
 
 ## Unreleased
 
+- 2026-12-29 fix(v4): the Android library plays on a real phone and starts with phone settings. It asked for a low-latency stream, which a Redmi Note 10 Pro ends as soon as it starts, so nothing opened; it uses the normal mixer now. Without a settings file it wrote one that names v3 at 44.1 kHz; on Android the defaults are v4, 48 kHz and 1024 frames.
 - 2026-12-29 feat(v4): SVMS runs on Android. `build_android.sh` makes `libsvmsapi.so` for 64-bit phones with Android 8 or later: the same KDMAPI and native functions as the Linux library, live playback on v4 through AAudio at 48 kHz, messages in logcat under "SVMS". It reads `SuperVirtualMIDISynth/config.json` under `XDG_CONFIG_HOME` and the SoundFont from there or from `SVMS_SOUNDFONT`. After the output was held up (a frozen app, a changed device) the clock catches up, so notes are not late for the rest of the song. On Linux `synth.core` = "v4" now plays live too; v3 stays the default there.
 - 2026-12-29 feat(v4): a NEON kernel for 64-bit ARM. Same tests as the other kernels. On a Redmi Note 10 Pro a plain voice went from 5.0 to 2.2 ns per sample on a fast core and from 22.3 to 6.9 on a slow one, a filtered voice from 9.2 to 3.1; 16384 voices take 54% of real time on all eight cores.
 - 2026-12-29 refactor(v4): the offline renderer, the native offline sessions and the live library set up a v4 core with the same code (`V4Host.h`). Output unchanged. `StandaloneSynth.h` also builds without the GPU stage again.

@@ -88,7 +88,9 @@ private:
             AAudioStreamBuilder_setChannelCount(builder, 2);
             AAudioStreamBuilder_setSampleRate(builder, int32_t(rate_));
             AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
-            AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+            // Not LOW_LATENCY: that path's buffer is smaller than two blocks, and a
+            // Redmi Note 10 Pro ends such a stream as soon as it starts.
+            AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_NONE);
             AAudioStreamBuilder_setBufferCapacityInFrames(builder, int32_t(2u * block_));
             result = AAudioStreamBuilder_openStream(builder, &stream_);
             AAudioStreamBuilder_delete(builder);

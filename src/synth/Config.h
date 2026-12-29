@@ -31,9 +31,9 @@ struct SoundFontRoute {
     bool percussion = false;
 };
 
-// The core of a config that names none.  Windows XP and the Linux front ends
-// have only v3 (Linux renders offline on v4 where asked to).
-#if defined(_WIN32) && !defined(SVMS_XP_COMPAT)
+// The core of a config that names none.  Windows XP has only v3, Linux stays on
+// it, and v3 has no fast kernels on Android's ARM.
+#if (defined(_WIN32) && !defined(SVMS_XP_COMPAT)) || defined(__ANDROID__)
 inline constexpr bool kDefaultV4Core = true;
 #else
 inline constexpr bool kDefaultV4Core = false;

@@ -22,8 +22,13 @@ constexpr uint32_t kNoteCount = 256;
 #endif
 constexpr uint32_t kMaxPolyphony = SVMS_MAX_POLYPHONY;
 constexpr uint32_t kSamplesPerPage = 4096;
+#if defined(__ANDROID__)
+constexpr uint32_t kDefaultSampleRate = 48000;   // what phones play at
+constexpr uint32_t kDefaultBufferFrames = 1024;
+#else
 constexpr uint32_t kDefaultSampleRate = 44100;
 constexpr uint32_t kDefaultBufferFrames = 2048;
+#endif
 constexpr uint32_t kMaxVoicesDefault = 1000;
 
 constexpr uint32_t kMixBufferAlign = 64;

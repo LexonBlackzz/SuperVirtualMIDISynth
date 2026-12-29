@@ -173,12 +173,10 @@ std::string LocateConfig(const std::string& libraryDirectory) {
 }
 
 bool LoadOptions(RuntimeOptions& options, std::string& error) {
+    options.v4 = svms::kDefaultV4Core;
+    options.synth.sampleRate = svms::kDefaultSampleRate;
 #if defined(__ANDROID__)
-    options.synth.sampleRate = 48000u;   // what phones play at
-    options.bufferFrames = 1024u;
-    options.v4 = true;                   // v3 has no fast kernels on ARM
-#else
-    options.synth.sampleRate = 44100u;
+    options.bufferFrames = svms::kDefaultBufferFrames;
 #endif
     options.synth.maxVoices = 4096u;
     options.synth.renderThreads = 0u;
