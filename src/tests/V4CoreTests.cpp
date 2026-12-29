@@ -1,17 +1,21 @@
 // Tests for the v4 core, on small SoundFonts built in memory.
 #include "core/Core.h"
+#include "core/Pool.h"
 #include "render/RenderCap.h"
 #include "core/Kernel.h"
 #include "core/Launch.h"
 #include "render/VoiceFilter.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #if defined(__aarch64__) || defined(__arm__)
@@ -583,6 +587,42 @@ static void RenderCapBoundsNotes() {
         Play(core, ev, 256, 256);
     }
     CHECK(core.Stats().dropped > 0u);
+}
+
+// The first block may arrive while the render threads are still starting: each
+// counts as done once, and every job is over when Run returns.
+static void ThreadsStartIntoABlock() {
+    struct Jobs { std::atomic<uint32_t> done{0u}; } jobs;
+    const auto job = [](uint32_t, float*, float*, float* const*, float* const*, void* user) {
+        static_cast<Jobs*>(user)->done.fetch_add(1u);
+    };
+    std::atomic<uint32_t> starts{0u};
+    std::atomic<bool> over{false};
+    // A hang would never come back to report itself.
+    std::thread watch([&] {
+        for (uint32_t last = UINT32_MAX, still = 0u; !over.load();) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const uint32_t now = starts.load();
+            still = now == last ? still + 1u : 0u;
+            last = now;
+            if (still > 100u) { std::printf("  FAIL the render threads hang after %u starts\n", now); std::fflush(stdout); std::_Exit(1); }
+        }
+    });
+    Pool pool;
+    for (uint32_t i = 0u; i < 3000u; ++i) {
+        CHECK(pool.Start(8u, 16u));
+        // Anywhere in the first 0.3 ms, about what the threads take to start.
+        const auto from = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - from < std::chrono::nanoseconds(i * 7919u % 300000u)) {}
+        for (uint32_t block = 1u; block <= 3u; ++block) {
+            jobs.done.store(0u);
+            pool.Run(8u, 16u, job, &jobs, nullptr, nullptr, nullptr, nullptr);
+            CHECK(jobs.done.load() == 8u);
+        }
+        starts.fetch_add(1u);
+    }
+    over.store(true);
+    watch.join();
 }
 
 // A storm floods a small pool, so the block renders in many slices: the note
@@ -2741,6 +2781,7 @@ int main(int argc, char** argv) {
         {"VibratoModulates", VibratoModulates},
         {"RotationModesRun", RotationModesRun},
         {"DecimationSkipsQuietest", DecimationSkipsQuietest},
+        {"ThreadsStartIntoABlock", ThreadsStartIntoABlock},
         {"RenderCapBoundsNotes", RenderCapBoundsNotes},
         {"RenderCapCountsTheWholeBlock", RenderCapCountsTheWholeBlock},
         {"RenderCapHoldsTheVoices", RenderCapHoldsTheVoices},
