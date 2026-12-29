@@ -1917,7 +1917,8 @@ struct Core::Impl {
         std::vector<uint8_t> state;    // per job item
         std::vector<float> store;      // samples and gains of every row, and a row of zeros
         uint32_t item[kFilterRows], row[kFilterRows];
-        uint32_t items = 0u, used = 0u;
+        uint32_t items, used;
+        RowBatch() : items(0u), used(0u) {}   // (GCC and Clang refuse initializers up there in a nested thread_local)
         float* X(uint32_t r) { return store.data() + size_t(r) * kRowStride; }
         float* G(uint32_t r) { return store.data() + size_t(kFilterRows + r) * kRowStride; }
         const float* Zero() const { return store.data() + size_t(2 * kFilterRows) * kRowStride; }
@@ -2369,6 +2370,12 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
     m.floorGain = VoiceRetireThreshold();
     m.UseRate(m.cfg.sampleRate);
     RenderBackend b = config.backend;
+#if defined(__aarch64__)
+    if (b != RenderBackend::Scalar) b = RenderBackend::NEON;
+    m.run = b == RenderBackend::NEON ? NeonRun() : ScalarRun();
+    m.filterRows = m.cfg.filterRows && b == RenderBackend::NEON ? NeonFilterRows() : nullptr;
+    m.backendName = b == RenderBackend::NEON ? "neon" : "scalar";
+#else
     // Auto (AVX512 doubles as auto in the configs) takes the widest the CPU
     // has; env SVMS_V4_AVX512=0 keeps AVX-512 off to compare against AVX2.
     const bool avx2 = CpuHasAvx2();
@@ -2386,6 +2393,7 @@ bool Core::Init(const CoreConfig& config, const CoreFonts& fonts) {
                  : b == RenderBackend::AVX2 ? Avx2FilterRows() : b == RenderBackend::SSE2 ? Sse2FilterRows() : nullptr;
     m.backendName = b == RenderBackend::AVX512 ? "avx512" : b == RenderBackend::AVX2 ? "avx2"
                   : b == RenderBackend::SSE2 ? "sse2" : "scalar";
+#endif
     m.cfg.backend = b;
     if (m.cfg.gpu) {
         if (m.cfg.rotationMode != 0u) {

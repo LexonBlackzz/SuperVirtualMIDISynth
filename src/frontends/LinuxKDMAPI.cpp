@@ -6,8 +6,15 @@
 #include "BuildInfo.h"
 #include "driver/ControlServer.h"
 #include "include/svmsapi.h"
+#include "synth/V4Host.h"
 
+#if defined(__ANDROID__)
+#include "driver/AudioOutputAAudio.h"
+#include <android/log.h>
+#include <sys/resource.h>
+#else
 #include <alsa/asoundlib.h>
+#endif
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -18,6 +25,7 @@
 #include <climits>
 #include <cmath>
 #include <codecvt>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,11 +51,33 @@ namespace {
 
 using json = nlohmann::json;
 
+#if defined(__ANDROID__)
+constexpr uint32_t kDefaultEventCapacity = 262144u;   // about 20 MB; a full queue holds the sender
+#else
 constexpr uint32_t kDefaultEventCapacity = 2097152u;
+#endif
+
+// An app has no stderr on Android: messages go to logcat there.
+__attribute__((format(printf, 1, 2))) void LogLine(const char* format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+#if defined(__ANDROID__)
+    __android_log_vprint(ANDROID_LOG_INFO, "SVMS", format, arguments);
+#else
+    std::fputs("[SVMS Linux] ", stderr);
+    std::vfprintf(stderr, format, arguments);
+#endif
+    va_end(arguments);
+}
 
 uint64_t MonotonicNanoseconds() {
     timespec value{};
+#if defined(__ANDROID__)
+    // What System.nanoTime() reads, and no system call on older kernels.
+    clock_gettime(CLOCK_MONOTONIC, &value);
+#else
     clock_gettime(CLOCK_MONOTONIC_RAW, &value);
+#endif
     return uint64_t(value.tv_sec) * 1000000000ull + uint64_t(value.tv_nsec);
 }
 
@@ -104,6 +134,8 @@ struct RuntimeOptions {
     uint32_t eventCapacity = kDefaultEventCapacity;
     std::string configPath;
     std::string soundfontPath;
+    bool v4 = false;                // synth.core
+    svms::EngineConfig engine;      // the rest of the config, for v4
 };
 
 template <typename T>
@@ -141,7 +173,13 @@ std::string LocateConfig(const std::string& libraryDirectory) {
 }
 
 bool LoadOptions(RuntimeOptions& options, std::string& error) {
+#if defined(__ANDROID__)
+    options.synth.sampleRate = 48000u;   // what phones play at
+    options.bufferFrames = 1024u;
+    options.v4 = true;                   // v3 has no fast kernels on ARM
+#else
     options.synth.sampleRate = 44100u;
+#endif
     options.synth.maxVoices = 4096u;
     options.synth.renderThreads = 0u;
     options.synth.maxBlockFrames = options.bufferFrames;
@@ -180,6 +218,13 @@ bool LoadOptions(RuntimeOptions& options, std::string& error) {
                                options.synth.renderThreads);
                     ReadNumber(*synth, "master_volume", 0.0f, 4.0f,
                                options.synth.masterVolume);
+                    if (const auto core = synth->find("core");
+                        core != synth->end() && core->is_string())
+                        options.v4 = core->get<std::string>() == "v4";
+                    // v4 has no ceiling but the user's.
+                    if (options.v4)
+                        ReadNumber(*synth, "max_voices", 1u, 0x7fffffffu,
+                                   options.synth.maxVoices);
                     const auto selected = synth->find("soundfont");
                     if (selected != synth->end() && selected->is_string())
                         soundfont = selected->get<std::string>();
@@ -247,9 +292,18 @@ bool LoadOptions(RuntimeOptions& options, std::string& error) {
         return false;
     }
     options.synth.maxBlockFrames = options.bufferFrames;
+    if (options.v4) options.engine = svms::EngineConfig::Load();
     return true;
 }
 
+#if defined(__ANDROID__)
+class PcmOutput : public svms::AAudioPcm {
+public:
+    bool Open(const RuntimeOptions& options, std::string& error) {
+        return AAudioPcm::Open(options.synth.sampleRate, options.bufferFrames, error);
+    }
+};
+#else
 class PcmOutput {
 public:
     ~PcmOutput() { Close(); }
@@ -317,6 +371,7 @@ private:
     snd_pcm_t* pcm_ = nullptr;
     uint32_t bufferFrames_ = 0u, periodFrames_ = 0u;
 };
+#endif
 
 enum class EventKind : uint32_t { Midi, Reset };
 
@@ -347,31 +402,45 @@ public:
         if (audioThread_.joinable()) audioThread_.join();
         pcm_.reset();
         synth_.reset();
+        v4_.reset();
         RuntimeOptions options;
         std::string error;
         if (!LoadOptions(options, error)) {
-            std::fprintf(stderr, "[SVMS Linux] %s\n", error.c_str());
+            LogLine("%s\n", error.c_str());
             return false;
         }
-        std::unique_ptr<svms::StandaloneSynth> synth(
-            new (std::nothrow) svms::StandaloneSynth());
-        if (!synth || !synth->Initialize(options.synth, error)) {
-            std::fprintf(stderr, "[SVMS Linux] synth initialization failed: %s\n",
+        std::unique_ptr<svms::StandaloneSynth> synth;
+        std::unique_ptr<svms::V4Host> v4;
+        bool ready = false;
+        try {
+            if (options.v4) {
+                v4 = std::make_unique<svms::V4Host>();
+                ready = InitializeV4(*v4, options, error);
+            } else {
+                synth = std::make_unique<svms::StandaloneSynth>();
+                ready = synth->Initialize(options.synth, error);
+            }
+        } catch (const std::bad_alloc&) {
+            error = "out of memory";
+        }
+        if (!ready) {
+            LogLine("synth initialization failed: %s\n",
                          error.c_str());
             return false;
         }
         std::unique_ptr<PcmOutput> pcm(new (std::nothrow) PcmOutput());
         if (!pcm || !pcm->Open(options, error)) {
-            std::fprintf(stderr, "[SVMS Linux] audio initialization failed: %s\n",
+            LogLine("audio initialization failed: %s\n",
                          error.c_str());
             return false;
         }
         if (!queue_.ConfigureCapacity(options.eventCapacity)) {
-            std::fprintf(stderr, "[SVMS Linux] cannot allocate MIDI queue\n");
+            LogLine("cannot allocate MIDI queue\n");
             return false;
         }
         options_ = options;
         synth_ = std::move(synth);
+        v4_ = std::move(v4);
         pcm_ = std::move(pcm);
         InitializeLiveParams();
         epochNs_ = MonotonicNanoseconds();
@@ -396,16 +465,19 @@ public:
             running_.store(false, std::memory_order_release);
             pcm_.reset();
             synth_.reset();
+            v4_.reset();
             return false;
         }
-        std::fprintf(stderr,
-            "[SVMS Linux] KDMAPI ready: SF2 '%ls', PCM '%s', %u Hz, "
+        LogLine(
+            "KDMAPI ready: SF2 '%ls', PCM '%s', %u Hz, "
             "%u frames, %u voices, %s, queue %u\n",
             options_.synth.soundfont.c_str(), options_.pcmDevice.c_str(),
             options_.synth.sampleRate, options_.bufferFrames,
-            options_.synth.maxVoices, synth_->Backend(),
+            options_.synth.maxVoices, Backend(),
             options_.eventCapacity);
+#if !defined(__ANDROID__)
         StartControlServer();
+#endif
         return true;
     }
 
@@ -482,6 +554,7 @@ public:
         if (audioThread_.joinable()) audioThread_.join();
         pcm_.reset();
         synth_.reset();
+        v4_.reset();
         activeVoices_.store(0u, std::memory_order_relaxed);
         freeVoices_.store(0u, std::memory_order_relaxed);
     }
@@ -535,6 +608,35 @@ private:
     // ── Control API (ControlRegistry.h) ─────────────────────────────
     // The control thread only writes these atomics and bumps liveSeq_; the
     // audio thread applies them at the next block boundary.
+    const char* Backend() const { return v4_ ? v4_->Core().BackendName() : synth_->Backend(); }
+
+    static bool InitializeV4(svms::V4Host& v4, const RuntimeOptions& options,
+                             std::string& error) {
+        svms::StandaloneSynthConfig host = options.synth;
+        host.tuning = &options.engine;   // reverb, mono, the retire level
+        host.phaseRotationMode = options.engine.phaseRotationMode;
+        svms::core::CoreConfig c = svms::core::MakeCoreConfig(options.engine);
+        c.maxVoices = options.synth.maxVoices;
+        c.maxFrames = options.bufferFrames;
+        c.sampleRate = options.synth.sampleRate;
+        c.renderThreads = options.synth.renderThreads;
+        c.live.masterVolume = options.synth.masterVolume;
+        c.workerStart = &RaiseThreadPriority;
+        return v4.Initialize(host, c, error);
+    }
+
+    // Best effort: rendering should not queue behind other work.
+    static void RaiseThreadPriority() {
+#if defined(__ANDROID__)
+        setpriority(PRIO_PROCESS, 0, -16);   // THREAD_PRIORITY_AUDIO, which an app may take
+#else
+        // Fails quietly without RT privileges (rtkit/limits.conf).
+        sched_param realtime{};
+        realtime.sched_priority = 20;
+        (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &realtime);
+#endif
+    }
+
     struct LiveParams {
         std::atomic<float> master{1.0f};
         std::atomic<uint32_t> limiterEnabled{1u}, limiterAlgorithm{1u};
@@ -567,12 +669,19 @@ private:
         const float master = live_.master.load();
         if (master != appliedMaster_) {
             appliedMaster_ = master;
-            synth_->SetMasterVolume(master);
+            if (v4_) {
+                svms::RuntimeConfigSnapshot live{};
+                svms::FillSnapshot(options_.engine, live);
+                live.masterVolume = master;
+                v4_->Core().ApplyLive(live);
+            } else {
+                synth_->SetMasterVolume(master);
+            }
         }
         const LimiterTuple limiter = LimiterKey(live_);
         if (limiter != appliedLimiter_) {
             appliedLimiter_ = limiter;
-            synth_->ConfigureLimiter(
+            (v4_ ? v4_->Host() : *synth_).ConfigureLimiter(
                 limiter[0] != 0.0f,
                 limiter[1] != 0.0f ? svms::LimiterAlgorithm::Adaptive
                                    : svms::LimiterAlgorithm::Classic,
@@ -654,7 +763,7 @@ private:
 
         r.SetInfo("soundfont", options_.soundfontPath);
         r.SetInfo("audio_device", options_.pcmDevice);
-        r.SetInfo("backend", std::string(synth_->Backend()));
+        r.SetInfo("backend", std::string(Backend()));
         r.SetInfo("config_path", options_.configPath);
 
         const std::string version = std::to_string(svms::build::kProductMajor) + "." +
@@ -663,20 +772,30 @@ private:
         controlServer_ = std::make_unique<ControlServer>(r, "SVMS", version);
         std::string error;
         if (!controlServer_->Start(error)) {
-            std::fprintf(stderr, "[SVMS Linux] control API disabled: %s\n", error.c_str());
+            LogLine("control API disabled: %s\n", error.c_str());
             controlServer_.reset();
         } else {
-            std::fprintf(stderr, "[SVMS Linux] control API: %s\n",
+            LogLine("control API: %s\n",
                          controlServer_->Path().c_str());
         }
     }
 
     void PublishStatistics(float milliseconds) {
-        activeVoices_.store(synth_->Active(), std::memory_order_relaxed);
-        freeVoices_.store(synth_->Free(), std::memory_order_relaxed);
-        voiceSteals_.store(synth_->Steals(), std::memory_order_relaxed);
-        noteCalls_.store(synth_->NoteCalls(), std::memory_order_relaxed);
-        matchedNotes_.store(synth_->MatchedNotes(), std::memory_order_relaxed);
+        if (v4_) {
+            const svms::core::CoreStats st = v4_->Core().Stats();
+            const uint32_t most = options_.synth.maxVoices;
+            activeVoices_.store(st.active, std::memory_order_relaxed);
+            freeVoices_.store(st.active < most ? most - st.active : 0u, std::memory_order_relaxed);
+            voiceSteals_.store(uint32_t(st.steals), std::memory_order_relaxed);
+            noteCalls_.store(st.launches, std::memory_order_relaxed);
+            matchedNotes_.store(st.launches, std::memory_order_relaxed);
+        } else {
+            activeVoices_.store(synth_->Active(), std::memory_order_relaxed);
+            freeVoices_.store(synth_->Free(), std::memory_order_relaxed);
+            voiceSteals_.store(synth_->Steals(), std::memory_order_relaxed);
+            noteCalls_.store(synth_->NoteCalls(), std::memory_order_relaxed);
+            matchedNotes_.store(synth_->MatchedNotes(), std::memory_order_relaxed);
+        }
         uint32_t bits = 0u;
         std::memcpy(&bits, &milliseconds, sizeof(bits));
         renderingTimeBits_.store(bits, std::memory_order_relaxed);
@@ -691,18 +810,14 @@ private:
         size_t pendingHead = 0u;
         uint64_t outputFrame = 0u;
         uint32_t appliedLiveSeq = 0u;
-#if defined(__SSE2__)
+#if defined(__SSE2__) || defined(__aarch64__)
         // The Windows audio thread runs with flush-to-zero (AudioOutput.h);
         // without it release tails drown the limiter and serial mix in denormals.
         _mm_setcsr(_mm_getcsr() | 0x8040u);
 #endif
         svms::RealtimeBlockRenderer blockRenderer;
         std::vector<svms::RealtimeEvent> due;
-        // Best effort: the audio thread should not queue behind other work.
-        // Fails quietly without RT privileges (rtkit/limits.conf).
-        sched_param realtime{};
-        realtime.sched_priority = 20;
-        (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &realtime);
+        RaiseThreadPriority();
         while (running_.load(std::memory_order_acquire)) {
             const uint32_t liveSeq = liveSeq_.load(std::memory_order_acquire);
             if (liveSeq != appliedLiveSeq) {
@@ -715,6 +830,21 @@ private:
                 pending.erase(pending.begin(), pending.begin() + pendingHead);
                 pendingHead = 0u;
             }
+#if defined(__ANDROID__)
+            // The output ran dry (a block took too long, the app was held, the
+            // headphones changed): without this everything after it would play
+            // that much later for good.  Waiting events move along, so their
+            // order stands.
+            const uint64_t now = TimestampToFrame(MonotonicNanoseconds(), epochNs_,
+                                                  options_.synth.sampleRate, 0u);
+            if (now > outputFrame + options_.bufferFrames) {
+                const uint64_t behind = now - outputFrame;
+                epochNs_ += behind * 1000000000ull / options_.synth.sampleRate;
+                for (size_t i = pendingHead; i < pending.size(); ++i)
+                    if (!pending[i].absoluteFrame)
+                        pending[i].targetFrame -= (std::min)(behind, pending[i].targetFrame);
+            }
+#endif
             QueuedEvent event{};
             while (pending.size() - pendingHead < options_.eventCapacity &&
                    queue_.TryPop(event)) {
@@ -751,9 +881,13 @@ private:
                 event.reset = queued.kind == EventKind::Reset;
                 due.push_back(event);
             }
-            blockRenderer.Render(*synth_, due.data(), due.size(), left.data(),
-                                 right.data(), options_.bufferFrames,
-                                 outputFrame);
+            if (v4_)
+                v4_->Render(due.data(), due.size(), left.data(), right.data(),
+                            options_.bufferFrames, outputFrame);
+            else
+                blockRenderer.Render(*synth_, due.data(), due.size(), left.data(),
+                                     right.data(), options_.bufferFrames,
+                                     outputFrame);
             dispatchedEvents_.fetch_add(due.size(), std::memory_order_relaxed);
             for (uint32_t frame = 0u; frame < options_.bufferFrames; ++frame) {
                 interleaved[size_t(frame) * 2u] = left[frame];
@@ -767,7 +901,7 @@ private:
             callbackCount_.fetch_add(1u, std::memory_order_relaxed);
             if (!pcm_->Write(interleaved.data(), options_.bufferFrames,
                              running_)) {
-                std::fprintf(stderr, "[SVMS Linux] ALSA output stopped\n");
+                LogLine("audio output stopped\n");
                 running_.store(false, std::memory_order_release);
                 break;
             }
@@ -788,7 +922,8 @@ private:
     mutable std::mutex controlMutex_;
     svms::DynamicMPSCQueue<QueuedEvent> queue_;
     RuntimeOptions options_{};
-    std::unique_ptr<svms::StandaloneSynth> synth_;
+    std::unique_ptr<svms::StandaloneSynth> synth_;   // v3, or
+    std::unique_ptr<svms::V4Host> v4_;                // v4
     std::unique_ptr<PcmOutput> pcm_;
     std::thread audioThread_;
     std::atomic<bool> running_{false};

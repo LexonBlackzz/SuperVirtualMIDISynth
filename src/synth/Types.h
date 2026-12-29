@@ -306,6 +306,7 @@ enum class RenderBackend : uint8_t {
     CUDA = 4,
     Vulkan = 5,
     GPU = 6, // D3D11 compute (offline/realtime, non-XP only)
+    NEON = 7, // 64-bit ARM (v4 core only; there it stands in for every SIMD choice)
     Auto = 255, // pick the best backend the CPU supports (default)
 };
 

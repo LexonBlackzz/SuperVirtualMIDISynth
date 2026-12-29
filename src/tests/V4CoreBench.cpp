@@ -1,5 +1,6 @@
 // Cost of the v4 core per voice-sample on synthetic voices:
 //   svms_v4_core_bench [voices] [frames] [threads] [loopFrames] [filter 0|1|2] [release 0|1] [backend 0|1|2]
+// The notes repeat, so copies share voices; SVMS_V4_EACH=1 renders every voice.
 // SVMS_V4_GPU=1 renders on the GPU stage (Vulkan device 0); SVMS_V4_PERF=1 runs
 // Performance mode.
 #include "core/Core.h"
@@ -53,6 +54,8 @@ int main(int argc, char** argv) {
     c.backend = RenderBackend(backend);
     if (const char* g = std::getenv("SVMS_V4_GPU")) c.gpu = g[0] == '1';
     if (const char* p = std::getenv("SVMS_V4_PERF")) c.performance = p[0] == '1';
+    if (const char* e = std::getenv("SVMS_V4_EACH"))
+        if (e[0] == '1') c.stackNotes = c.shareVoices = false;
     if (const char* h = std::getenv("SVMS_V4_HALF")) c.halfRateTails = h[0] == '1';
     if (const char* q = std::getenv("SVMS_V4_QUARTER")) c.quarterRateTails = q[0] == '1';
     if (const char* held = std::getenv("SVMS_V4_LOW_RATE_HELD")) c.lowRateHeld = held[0] == '1';
@@ -89,6 +92,7 @@ int main(int argc, char** argv) {
                 core.BackendName(), core.Stats().active, s * 1e9 / vs, s * 4.5e9 / vs * threads, threads,
                 s * 1e3 / blocks, 100.0 * s / blocks / (frames / 48000.0));
     const CoreStats st = core.Stats();
+    std::printf("  voices really rendered: %u\n", st.rendered);
     std::printf("  per block: plan %.2f ms, render %.2f ms, post %.2f ms\n", st.planSeconds * 1e3 / (blocks + 1 + release),
                 st.renderSeconds * 1e3 / (blocks + 1 + release), st.postSeconds * 1e3 / (blocks + 1 + release));
     return 0;

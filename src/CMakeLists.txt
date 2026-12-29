@@ -22,6 +22,11 @@ target_include_directories(svms_midi_codecs PUBLIC "${SVMS_THIRD_PARTY_DIR}")
 set_target_properties(svms_midi_codecs PROPERTIES POSITION_INDEPENDENT_CODE ON)
 link_libraries(svms_midi_codecs)
 
+if(ANDROID)
+    set(SVMS_CUDA OFF)
+    set(SVMS_VULKAN OFF)
+endif()
+
 # Ed25519 signature checks for the auto-tune player download (configurator and
 # its tests only; third_party/monocypher/VERSION.txt).
 add_library(svms_monocypher STATIC
@@ -45,7 +50,7 @@ add_compile_definitions(SVMS_MAX_POLYPHONY=${SVMS_MAX_POLYPHONY})
 # without them reports it when the stage is enabled.  --fmad=false keeps the
 # scalar path's math step by step (no fused multiply-add).  Architectures: SASS
 # for Turing through Blackwell plus PTX for newer GPUs on a new enough driver.
-if(NOT SVMS_XP_COMPAT)
+if(NOT SVMS_XP_COMPAT AND NOT ANDROID)
     add_library(svms_gpu_cuda OBJECT render/GpuBackendCUDA.cpp render/GpuBackendVulkan.cpp)
     set_target_properties(svms_gpu_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
@@ -245,6 +250,11 @@ file(MAKE_DIRECTORY "${SVMS_GENERATED_DIR}")
 configure_file(synth/BuildInfo.h.in
     "${SVMS_GENERATED_DIR}/BuildInfo.h" @ONLY)
 include_directories("${SVMS_GENERATED_DIR}")
+
+if(ANDROID)
+    include(android.cmake)
+    return()
+endif()
 
 # Geist + Geist Mono (SIL OFL 1.1, configurator/fonts/OFL.txt) embedded in
 # the configurator as byte arrays: GeistFonts.h, regenerated when a TTF changes.

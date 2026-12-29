@@ -10,7 +10,11 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+#if defined(__aarch64__)
+#include "synth/ArmCompat.h"
+#else
 #include <xmmintrin.h>
+#endif
 
 using namespace svms;
 using namespace svms::core;
@@ -416,12 +420,16 @@ static void FilteredBackendsAgree() {
 // in double, whatever the length, and the state carries over.
 static void RowsMatchTheRecurrence() {
     TestFont font;
-    for (RenderBackend b : {RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
+    for (RenderBackend b : {RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512, RenderBackend::NEON}) {
         Core core;
         CHECK(core.Init(Config(16u, b), font.fonts));
         if (core.Backend() != b) continue;   // not on this CPU
+#if defined(__aarch64__)
+        const FilterRowsFn run = NeonFilterRows();
+#else
         const FilterRowsFn run = b == RenderBackend::AVX512 ? Avx512FilterRows()
                                : b == RenderBackend::AVX2 ? Avx2FilterRows() : Sse2FilterRows();
+#endif
         constexpr uint32_t kMax = 512u;
         std::vector<float> x(kMax * kFilterRows), g(kMax * kFilterRows), zero(kMax, 0.0f);
         // The unit the kernel's samples come in, read off a filter that does nothing.

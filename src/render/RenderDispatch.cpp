@@ -2,6 +2,21 @@
 
 #include <cstdlib>
 
+#if defined(__aarch64__)
+// The v3 kernels have no NEON build: v3 is scalar there, v4 is the fast core.
+namespace svms {
+bool IsRenderBackendSupported(RenderBackend backend) { return backend == RenderBackend::Scalar; }
+const RenderKernelSet* SelectRenderKernelSet(RenderBackend backend) {
+    return backend == RenderBackend::Scalar ? &GetScalarRenderKernelSet() : nullptr;
+}
+const RenderKernelSet& SelectBestRenderKernelSet() { return GetScalarRenderKernelSet(); }
+void SetFastChunkMath(bool) {}
+bool FastChunkMathEnabled() { return false; }
+bool BuildVolatileStealKeysAVX2(
+    const uint32_t*, uint32_t, const uint64_t*, const VoiceHot*, const float*, const uint32_t*, uint64_t, float, float, uint64_t*, uint32_t*, uint32_t*, uint32_t) { return false; }
+} // namespace svms
+#else
+
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
@@ -101,3 +116,5 @@ const RenderKernelSet& SelectBestRenderKernelSet() {
 }
 
 } // namespace svms
+
+#endif

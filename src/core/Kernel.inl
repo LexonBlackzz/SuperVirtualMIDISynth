@@ -1,4 +1,4 @@
-// The v4 voice kernel body.  Included by Kernel{Scalar,SSE2,AVX2}.cpp inside
+// The v4 voice kernel body.  Included by Kernel{Scalar,SSE2,AVX2,AVX512,NEON}.cpp inside
 // a namespace of their own, after they define kW (frames per chunk), a float
 // vector F of kW lanes (Set1/Load/Store/Add/Mul/MulAdd/Min/Max/First, Lane<K>
 // = lane K in every lane; Load/Store unaligned) and Fetch<N>(), which
