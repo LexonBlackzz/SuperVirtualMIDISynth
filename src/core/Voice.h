@@ -5,26 +5,54 @@
 
 #include "synth/Types.h"
 
+#include <cmath>
 #include <cstdint>
 
 namespace svms::core {
 
-// A note's modulation envelope and LFO: how they move its pitch and level.
-// A function of the note's age alone, so it does not depend on the blocks.
+// A note's modulation envelope and LFO: how they move its pitch, level and
+// low-pass.  A function of the note's age alone, so it does not depend on the
+// blocks.
 struct Modulation {
     float envCents = 0.0f, lfoCents = 0.0f, lfoOctaves = 0.0f;   // at full swing; octaves of gain
     float lfoStep = 0.0f, decayStep = 1.0f, releaseStep = 1.0f, sustain = 0.0f;
     uint32_t lfoDelay = 0u, delay = 0u, attack = 0u, hold = 0u;
     uint32_t age = 0u, releasedAt = UINT32_MAX;
-    explicit operator bool() const { return envCents != 0.0f || lfoCents != 0.0f || lfoOctaves != 0.0f; }
+    float envFilter = 0.0f, lfoFilter = 0.0f;   // cents of cutoff at full swing
+    int32_t cutoff = 0, cutoffNow = INT32_MIN;  // the note's own cutoff, and where it was last put
+    float qInv = 1.0f;
+    uint32_t lowStill = UINT32_MAX, lowOver = UINT32_MAX;   // Voice::lowFilter while it stands still, and once it is over
+    bool Moves() const { return envCents != 0.0f || lfoCents != 0.0f || lfoOctaves != 0.0f; }   // pitch or level
+    bool Filters() const { return envFilter != 0.0f || lfoFilter != 0.0f; }
+    explicit operator bool() const { return Moves() || Filters(); }
+
+    // Whether the low-pass of `o` moves like this one over the next `frames`.
+    // Notes let go at different times share a cutoff while it stands.
+    bool SweepsLike(const Modulation& o, uint32_t frames) const {
+        if (envFilter != o.envFilter || lfoFilter != o.lfoFilter || cutoff != o.cutoff || qInv != o.qInv || sustain != o.sustain ||
+            decayStep != o.decayStep || releaseStep != o.releaseStep || delay != o.delay || attack != o.attack || hold != o.hold ||
+            lfoStep != o.lfoStep || lfoDelay != o.lfoDelay || cutoffNow != o.cutoffNow)
+            return false;
+        if (age == o.age && releasedAt == o.releasedAt) return true;
+        return lfoFilter == 0.0f && releasedAt != UINT32_MAX && o.releasedAt != UINT32_MAX &&
+               CutoffAt(age + frames) == cutoffNow && o.CutoffAt(o.age + frames) == cutoffNow;
+    }
 
     // Pitch and level step on a grid of this many frames of the note's age.
     uint32_t Grid() const { return lfoOctaves != 0.0f ? 16u : 64u; }
     float Envelope(uint32_t at) const;   // 0 to 1
     float Lfo(uint32_t at) const;        // -1 to 1
     // Nothing moves any more: the note is a plain one from here on.
-    bool Over() const { return lfoCents == 0.0f && lfoOctaves == 0.0f && sustain <= 0.0f && Envelope(age) <= 0.0f &&
-                               (releasedAt != UINT32_MAX || age >= delay + attack + hold); }
+    bool Over() const { return lfoCents == 0.0f && lfoOctaves == 0.0f && lfoFilter == 0.0f && Envelope(age) <= 0.0f &&
+                               (releasedAt != UINT32_MAX || (sustain <= 0.0f && age >= delay + attack + hold)) &&
+                               (!Filters() || cutoffNow == cutoff); }
+    // The envelope moves nothing but the low-pass and stands at its sustain
+    // level: nothing changes before the note's release.
+    bool Still() const { return !Moves() && envFilter != 0.0f && lfoFilter == 0.0f && releasedAt == UINT32_MAX &&
+                                age >= delay + attack + hold && Envelope(age) <= sustain && cutoffNow == CutoffAt(age); }
+    int32_t CutoffAt(uint32_t at) const {
+        return cutoff + int32_t(std::lround((envFilter != 0.0f ? Envelope(at) * envFilter : 0.0f) + (lfoFilter != 0.0f ? Lfo(at) * lfoFilter : 0.0f)));
+    }
 };
 
 // Everything one region contributes to a launch, already resolved for the
@@ -109,6 +137,7 @@ struct alignas(64) VoiceWarm {
     uint32_t stamp = 0u, startFrame = 0u, startOrdinal = 0u, releaseFrame = UINT32_MAX;
     bool fastRelease = false, mute = false;
     bool mod = false;                   // its Modulation runs (Core::mods)
+    bool still = false;                 // ...or waits for the release (Modulation::Still)
 };
 static_assert(sizeof(VoiceWarm) == 64, "one cache line");
 
@@ -142,6 +171,9 @@ struct Ghost {
 
 inline constexpr uint32_t kGhostFadeFrames = 64u;
 inline constexpr uint32_t kVibratoWindow = 64u;
+// A low-pass that moves takes a step every so many frames of the core's clock
+// (not of the note's age: that way voices filtered together step together).
+inline constexpr uint32_t kFilterGrid = 64u;
 // Once the voice limit is reached, a stretch takes at most a kFloodShare-th of
 // it in new notes; cuts fall on kFloodStep frames.
 inline constexpr uint32_t kFloodShare = 4u, kFloodStep = 64u;

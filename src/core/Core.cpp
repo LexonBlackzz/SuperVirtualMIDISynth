@@ -263,6 +263,7 @@ struct Core::Impl {
     // measured the first time a note uses it.
     std::unordered_map<uint64_t, float> brightness;
     float lowRateMax = 0.0f;   // cycles per output frame, 0 = no low-rate tails
+    CutoffTable cutoffs;
     // Everything the core derives from the output rate, except what the
     // channels hold.  Below 32 kHz no tail drops its rate: half of 22 kHz
     // would take highs that are still easy to hear.
@@ -270,6 +271,7 @@ struct Core::Impl {
         cfg.sampleRate = rate;
         fastReleaseFrames = MakeReleaseSamples(kMinReleaseSeconds, rate);
         fastReleaseDecay = MakeReleaseDecay(kMinReleaseSeconds, rate);
+        cutoffs.Build(rate);
         lowRateMax = (cfg.halfRateTails || cfg.quarterRateTails) && rate >= 32000u ? cfg.lowRateMaxHz / float(rate) : 0.0f;
     }
     void Brightness(VoiceInit& in) {
@@ -599,7 +601,7 @@ struct Core::Impl {
         for (uint32_t f = 0u; f < fonts.count; ++f)
             for (uint32_t r = 0u; fonts.data[f] && r < fonts.data[f]->regionCount; ++r) {
                 const SFSampleRegion& g = fonts.data[f]->regions[r];
-                if (g.modEnvToPitch || g.modLfoToPitch || g.modLfoToVolume) return true;
+                if (g.modEnvToPitch || g.modLfoToPitch || g.modLfoToVolume || g.modEnvToFilterFc || g.modLfoToFilterFc) return true;
             }
         return false;
     }
@@ -856,7 +858,7 @@ struct Core::Impl {
         g.twin = w.twin;
         g.copies = w.copies;
         const bool touched = w.stamp == block;
-        if (w.mod) {
+        if (w.mod || w.still) {
             g.mod = uint32_t(ghostMods.size());
             try { ghostMods.push_back(mods[s]); } catch (...) { g.mod = kNone; }
         }
@@ -1007,7 +1009,8 @@ struct Core::Impl {
         v.channel = channel;
         v.key = key;
         v.velocity = velocity;
-        v.flags = uint8_t((in.filter && !(performance && in.openFilter) ? kFilter : 0u) | (in.loopMode == 3u ? kReleaseKillsLoop : 0u) |
+        const bool open = performance && in.openFilter;
+        v.flags = uint8_t((in.filter && !open ? kFilter : 0u) | (in.loopMode == 3u ? kReleaseKillsLoop : 0u) |
                           (in.unrolled ? kUnrolled : 0u) | (in.sharpFilter ? kSharpFilter : 0u));
         if ((v.flags & kFilter) && cfg.lowRateFiltered && lowRateMax > 0.0f) v.lowFilter = LowFilterFor(in.fc, in.q);
         if (in.delay) { v.stage = kDelay; v.left = in.delay; } else EnterStage(v, kAttack);
@@ -1020,8 +1023,18 @@ struct Core::Impl {
         c.exclusiveClass = in.exclusiveClass;
         VoiceWarm& w = warm[s];
         w.vibCents = in.vibCents; w.vibStep = in.vibStep; w.vibPhase = 0.0f; w.vibDelay = in.vibDelay;
-        w.mod = in.mod && s < mods.size();
-        if (w.mod) mods[s] = in.mod;
+        Modulation mod = in.mod;
+        if (open) mod.envFilter = mod.lfoFilter = 0.0f;
+        w.mod = mod && s < mods.size();
+        w.still = false;
+        if (w.mod) {
+            mods[s] = mod;
+            if (v.lowFilter != UINT32_MAX && mod.Filters()) {
+                mods[s].lowOver = v.lowFilter;
+                const int32_t rest = mod.cutoff + int32_t(std::lround(mod.sustain * mod.envFilter));
+                mods[s].lowStill = LowFilterFor(int16_t((std::max)(CutoffTable::kLowest, (std::min)(CutoffTable::kHighest, rest))), in.q);
+            }
+        }
         w.stamp = 0u;   // a slot freed this block still holds its last voice's release
         c.part = kNone;
         if (!rot.empty()) {
@@ -1118,7 +1131,7 @@ struct Core::Impl {
         warm[p].releaseFrame = kNone;
         warm[p].fastRelease = false;
         if (warm[p].twin) ++pairs;
-        if (warm[p].mod) mods[p] = mods[s];
+        if (warm[p].mod || warm[p].still) mods[p] = mods[s];
         cold[p] = cold[s];
         cold[p].keyPrev = cold[p].keyNext = cold[p].part = kNone;
         rank[p] = rank[s];
@@ -1543,6 +1556,8 @@ struct Core::Impl {
             (a.fa0 != b.fa0 || a.fb1 != b.fb1 || a.fb2 != b.fb2 || a.lowFilter != b.lowFilter || !SameState(a.z1, b.z1) ||
              !SameState(a.z2, b.z2) || !SameState(warm[s].twin.z1, warm[t].twin.z1) || !SameState(warm[s].twin.z2, warm[t].twin.z2)))
             return false;
+        // Low-passes that move alike stay alike.
+        if (warm[s].mod != warm[t].mod || (warm[s].mod && !mods[s].SweepsLike(mods[t], stretchFrames))) return false;
         // An LFO runs on for all alike, but moves the pitch by each channel's
         // own mod wheel and bend.
         const VoiceWarm& ca = warm[s];
@@ -1579,7 +1594,7 @@ struct Core::Impl {
             if (s & 0x80000000u) continue;
             const Voice& v = hot[s];
             flags |= v.flags;
-            if (warm[s].stamp == block || warm[s].mod) continue;
+            if (warm[s].stamp == block || (warm[s].mod && mods[s].Moves())) continue;
             // (A release that ends this block ends at a frame of its own.)
             if (!quiet[v.channel] || !(v.target > 0.0f) || (v.stage >= kSustain && !(v.gain > 0.0f)) ||
                 (v.stage == kRelease && (v.relLeft == UINT32_MAX || v.relLeft <= stretchFrames)))
@@ -1621,6 +1636,7 @@ struct Core::Impl {
         if (v.flags & kFilter) {
             v.fa0 = o.fa0; v.fb1 = o.fb1; v.fb2 = o.fb2; v.z1 = o.z1; v.z2 = o.z2;
             v.lowFilter = o.lowFilter;
+            if (warm[s].mod) { mods[s].age += stretchFrames; mods[s].cutoffNow = mods[t].cutoffNow; }
             warm[s].twin.z1 = warm[t].twin.z1; warm[s].twin.z2 = warm[t].twin.z2;
         }
         if (warm[s].vibStep != 0.0f) { warm[s].vibPhase = warm[t].vibPhase; warm[s].vibDelay = warm[t].vibDelay; }
@@ -1641,6 +1657,15 @@ struct Core::Impl {
             (vibStep != 0.0f && vibCents > 0.0f && st.depth > 0.0f))
             return 0u;
         return quarterL && (stretchFrames & 3u) == 0u && stageLeft >= 8u && v.bright * v.step <= lowRateMax ? 2u : 1u;
+    }
+
+    // Puts a moving low-pass where the note's age has it.  False = it was there.
+    bool MoveCutoff(Voice& v, Modulation& m, uint32_t at) const {
+        const int32_t cents = m.CutoffAt(at);
+        if (cents == m.cutoffNow) return false;
+        m.cutoffNow = cents;
+        cutoffs.At(cents, m.qInv, v.fa0, v.fb1, v.fb2);
+        return true;
     }
 
     // Renders one voice or ghost over the stretch, with the gains `shared`
@@ -1766,7 +1791,17 @@ struct Core::Impl {
             uint32_t next = stop;
             if (!released && release < next) next = release;
             if (op < list.size() && list[op].frame < next) next = list[op].frame;
-            if (m) {
+            if (m && m->Filters()) {
+                const uint32_t in = uint32_t(framesDone + cursor) & (kFilterGrid - 1u);
+                MoveCutoff(v, *m, m->age > in ? m->age - in : 0u);
+                // Runs on to the step that really moves it, but no further than
+                // four: at large blocks longer runs came out slower.
+                next = (std::min)(next, cursor + (4u * kFilterGrid - in));
+                uint32_t step = cursor + (kFilterGrid - in);
+                while (step < next && m->CutoffAt(m->age + (step - cursor)) == m->cutoffNow) step += kFilterGrid;
+                next = (std::min)(next, step);
+            }
+            if (m && m->Moves()) {
                 const uint32_t grid = m->Grid(), at = m->age & ~(grid - 1u);
                 const float lfo = m->Lfo(at);
                 swoop = std::exp2((m->Envelope(at) * m->envCents + lfo * m->lfoCents) / 1200.0f);
@@ -1871,6 +1906,9 @@ struct Core::Impl {
             const uint32_t s = item;
             VoiceWarm& w = warm[s];
             const bool touched = w.stamp == block;
+            // (The release starts from the level it stood at, so the age may
+            // have stood still too.)
+            if (w.still && touched && w.releaseFrame != kNone) { w.still = false; w.mod = true; }
             VoiceRotationState* r = rot.empty() ? nullptr : &rot[s];
             const uint64_t pos0 = hot[s].pos;
             const size_t k = i - first, lead = share ? sharing.lead[k] : k;
@@ -1883,7 +1921,11 @@ struct Core::Impl {
                                           w.vibCents, w.vibStep, w.mod ? &mods[s] : nullptr, r, touched && w.mute, shared,
                                           outL, outR, busL, busR);
             if (!alive) { gone.push_back(s); continue; }
-            if (w.mod && mods[s].Over()) w.mod = false;
+            if (w.mod && (mods[s].Over() || mods[s].Still())) {
+                w.mod = false;
+                w.still = mods[s].Still();
+                if (mods[s].Filters()) hot[s].lowFilter = w.still ? mods[s].lowStill : mods[s].lowOver;
+            }
             nFollowing += lead != k;
             // Past its onset once the sample has played kHeldOnsetFrames or
             // wrapped at its loop (the position alone falls back on a wrap).
@@ -1910,7 +1952,8 @@ struct Core::Impl {
     // rows at a time (Kernel.inl), a stereo pair as two rows: each voice first
     // writes its plain samples and its gains, a window at a time, then the rows
     // are filtered together and mixed.  A voice whose pitch and level move
-    // (Modulation) writes them in the pieces of its own grid.
+    // (Modulation) writes them in the pieces of its own grid; one whose filter
+    // moves gets new coefficients on the core's grid.
     static constexpr uint32_t kRowWindow = 512u, kRowStride = kRowWindow + 16u;   // (a chunk may write past the end)
     struct RowBatch {
         enum : uint8_t { kNotTaken, kAlive, kFinished };
@@ -1938,7 +1981,11 @@ struct Core::Impl {
             }
             return got;
         };
-        if (!m) { write(len); return; }
+        if (!m || !m->Moves()) {
+            write(len);
+            if (m) m->age += len;
+            return;
+        }
         const uint32_t grid = m->Grid();
         while (len) {
             const uint32_t at = m->age & ~(grid - 1u), want = (std::min)(at + grid - m->age, len);
@@ -1959,6 +2006,8 @@ struct Core::Impl {
         for (FilterRow& r : row) r = {b.Zero(), b.Zero(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         RunArgs args[kFilterRows];
         uint64_t began[kFilterRows];
+        uint32_t age[kFilterRows];      // of a note whose filter moves, else kNone
+        bool sweeps = false;
         for (uint32_t i = 0u; i < b.items; ++i) {
             const uint32_t k = b.item[i], at = b.row[i];
             Voice& v = hot[list[k]];
@@ -1978,6 +2027,8 @@ struct Core::Impl {
                 row[at + 1u] = {b.X(at + 1u), b.G(at), v.fa0, v.fb1, v.fb2, tw->z1, tw->z2, a.twinL, a.twinR};
             }
             began[i] = v.pos;
+            age[i] = w.mod && mods[list[k]].Filters() ? mods[list[k]].age : kNone;
+            sweeps |= age[i] != kNone;
             v.flags &= uint8_t(~kFilter);   // the run writes plain samples
             if (w.vibStep != 0.0f && w.vibCents > 0.0f) AdvanceLfo(w.vibPhase, w.vibDelay, w.vibStep, stretchFrames);
         }
@@ -1988,7 +2039,30 @@ struct Core::Impl {
                 Voice& v = hot[s];
                 Feed(v, warm[s].mod ? &mods[s] : nullptr, Ratio(chanStart[v.channel], v.bendScale), args[i], len);
             }
-            filterRows(row, len, outL + from, outR + from);
+            if (!sweeps) { filterRows(row, len, outL + from, outR + from); continue; }
+            // Low-passes that move take their steps together (kFilterGrid); the
+            // rows stop only where one of them really moves.
+            uint32_t done = 0u;
+            const auto filter = [&](uint32_t to) {
+                if (to == done) return;
+                filterRows(row, to - done, outL + from + done, outR + from + done);
+                for (FilterRow& r : row) { r.x += to - done; r.g += to - done; }
+                done = to;
+            };
+            for (uint32_t at = 0u; at < len;) {
+                const uint32_t in = uint32_t(framesDone + from + at) & (kFilterGrid - 1u);
+                for (uint32_t i = 0u; i < b.items; ++i) {
+                    if (age[i] == kNone) continue;
+                    const uint32_t s = list[b.item[i]], now = age[i] + from + at;
+                    Voice& v = hot[s];
+                    if (!MoveCutoff(v, mods[s], now > in ? now - in : 0u)) continue;
+                    filter(at);
+                    for (uint32_t r = b.row[i]; r < b.row[i] + (args[i].twin ? 2u : 1u); ++r) { row[r].a0 = v.fa0; row[r].b1 = v.fb1; row[r].b2 = v.fb2; }
+                }
+                at = (std::min)(len, at + kFilterGrid - in);
+            }
+            filter(len);
+            for (FilterRow& r : row) { r.x -= len; r.g -= len; }
         }
         for (uint32_t i = 0u; i < b.items; ++i) {
             const uint32_t s = list[b.item[i]], at = b.row[i];

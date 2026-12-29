@@ -6,6 +6,9 @@
 #include "core/Voice.h"
 #include "synth/ChannelCache.h"
 
+#include <algorithm>
+#include <vector>
+
 namespace svms::core {
 
 // CC71-74 and GS NRPN edits to a channel's filter and envelope.
@@ -15,6 +18,24 @@ struct SoundCtl {
 };
 
 inline constexpr uint32_t kMaxLayers = 512u;
+
+// The low-pass of PrepareVoiceLowPass for a cutoff that moves: its tangent
+// for every whole cent of the output rate, exact at each of them.
+struct CutoffTable {
+    static constexpr int kLowest = -12000, kHighest = 13500;
+    std::vector<float> tangent;   // up to 0.49 of the rate, where a cutoff that moves on stays
+    void Build(uint32_t sampleRate);
+    void At(int cents, float qInv, float& a0, float& b1, float& b2) const {
+        const float k = tangent[size_t((std::max)(kLowest, (std::min)(kLowest + int(tangent.size()) - 1, cents)) - kLowest)];
+        const float kk = k * k;
+        const float norm = 1.0f / (1.0f + k * qInv + kk);
+        a0 = kk * norm;
+        b1 = 2.0f * (kk - 1.0f) * norm;
+        b2 = (1.0f - k * qInv + kk) * norm;
+    }
+};
+// 1 / Q for a resonance in centibels, as PrepareVoiceLowPass takes it.
+float QInverse(int centibels);
 
 bool ResolvePreset(const CoreFonts& fonts, const ChannelCache& channels,
                    uint8_t channel, uint8_t* font, uint32_t* preset);

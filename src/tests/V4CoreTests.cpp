@@ -1,6 +1,7 @@
 // Tests for the v4 core, on small SoundFonts built in memory.
 #include "core/Core.h"
 #include "core/Kernel.h"
+#include "core/Launch.h"
 #include "render/VoiceFilter.h"
 
 #include <algorithm>
@@ -9,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 #include <xmmintrin.h>
 
@@ -1667,6 +1670,396 @@ static void RowsBesideLowRates() {
     }
 }
 
+// A font whose sample is noise (every frequency for a filter to move over)
+// and whose modulation envelope and LFO move a low-pass.
+struct Sweep {
+    int fc = 4000, q = 60, env = 0, lfo = 0;
+    int decay = -3986, sustain = 1000, release = -3986, attack = -12000;   // timecents, per mille down
+    bool stereo = false;
+    uint32_t rate = 48000u;
+};
+static void MakeSweep(TestFont& f, const Sweep& w) {
+    uint32_t seed = 7u;
+    for (uint32_t i = 0u; i < f.fonts.frames; ++i) { seed = seed * 1664525u + 1013904223u; f.store[i] = int16_t(int32_t(seed) >> 18); }
+    SFSampleRegion& r = f.data->regions[0];
+    r.filterType = uint8_t(FilterType::LowPass2Pole);
+    r.initialFilterFc = int16_t(w.fc);
+    r.initialFilterQ = int16_t(w.q);
+    r.modEnvToFilterFc = int16_t(w.env);
+    r.modLfoToFilterFc = int16_t(w.lfo);
+    r.modGen[5] = int16_t(w.attack);
+    r.modGen[7] = int16_t(w.decay);
+    r.modGen[8] = int16_t(w.sustain);
+    r.modGen[9] = int16_t(w.release);
+    r.releaseVolEnv = 0;
+    if (w.stereo) {
+        const std::vector<int16_t> noise(f.store.begin(), f.store.begin() + f.fonts.frames);
+        MakeStereo(f, -300, 500);
+        for (size_t i = 0u; i < noise.size(); ++i) { f.store[i] = noise[i]; f.store[noise.size() + i] = noise[noise.size() - 1u - i]; }
+    }
+}
+static Out PlaySweep(const Sweep& w, const std::vector<RenderEvent>& ev, uint32_t total, uint32_t block,
+                     RenderBackend b = RenderBackend::Scalar, bool rows = true, CoreStats* st = nullptr, uint32_t voices = 64u) {
+    TestFont font;
+    MakeSweep(font, w);
+    CoreConfig c = Config(voices, b);
+    c.sampleRate = w.rate;
+    c.filterRows = rows;
+    Core core;
+    CHECK(core.Init(c, font.fonts));
+    const Out o = Play(core, ev, total, block);
+    if (st) *st = core.Stats();
+    return o;
+}
+
+// The cutoff table gives today's filter for every cent.
+static void CutoffTableMatchesTheFilter() {
+    for (uint32_t rate : {44100u, 48000u}) {
+        CutoffTable table;
+        table.Build(rate);
+        for (int q : {0, 100, 600})
+            for (int cents = -12000; cents <= 13500; cents += 37) {
+                const PreparedVoiceFilter f = PrepareVoiceLowPass(uint8_t(FilterType::LowPass2Pole), int16_t(cents), int16_t(q), rate);
+                float a0, b1, b2;
+                table.At(cents, QInverse(q), a0, b1, b2);
+                CHECK(a0 == f.a0 && b1 == f.b1 && b2 == f.b2);
+            }
+    }
+}
+
+// The modulation envelope and LFO move the cutoff in a straight line of cents,
+// read every 64 frames of the core's clock; worked out here frame by frame
+// from the same note without a filter.
+static void SweepsMoveTheFilter() {
+    if (g_gpu) return;   // the GPU stage plays notes unmodulated
+    for (const Sweep& w : {Sweep{4000, 60, 4800, 0}, Sweep{9000, 0, -5000, 0}, Sweep{6000, 100, 0, 2400}, Sweep{5000, 0, 3000, -1200, -3986, 400}}) {
+        for (uint32_t start : {0u, 37u}) {
+            const Out got = PlaySweep(w, {On(60, start)}, 9600u, 512u);
+            TestFont plain;
+            MakeSweep(plain, w);
+            SFSampleRegion& r = plain.data->regions[0];
+            r.filterType = uint8_t(FilterType::None);
+            r.modEnvToFilterFc = r.modLfoToFilterFc = 0;
+            Core core;
+            CHECK(core.Init(Config(), plain.fonts));
+            const Out dry = Play(core, {On(60, start)}, 9600u, 512u);
+            const uint32_t decay = uint32_t(std::pow(2.0f, float(w.decay) / 1200.0f) * 48000.0f);
+            double z1 = 0.0, z2 = 0.0, worst = 0.0, peak = 0.0;
+            PreparedVoiceFilter f;
+            for (uint32_t n = start; n < 9600u; ++n) {
+                if (n == start || n % 64u == 0u) {
+                    const double age = double(n - start);
+                    const double level = (std::max)(1.0 - w.sustain / 1000.0, 1.0 - age / decay);
+                    double turn = age * 8.176 / 48000.0;
+                    turn = 4.0 * (turn - std::floor(turn));
+                    const double lfo = turn < 1.0 ? turn : turn < 3.0 ? 2.0 - turn : turn - 4.0;
+                    f = PrepareVoiceLowPass(uint8_t(FilterType::LowPass2Pole), int16_t(std::lround(w.fc + level * w.env + lfo * w.lfo)), int16_t(w.q), 48000u);
+                }
+                const double x = dry.l[n], y = x * f.a0 + z1;
+                z1 = 2.0 * x * f.a0 + z2 - f.b1 * y;
+                z2 = x * f.a0 - f.b2 * y;
+                worst = (std::max)(worst, std::fabs(y - got.l[n]));
+                peak = (std::max)(peak, std::fabs(y));
+            }
+            if (worst > 1e-3 * peak) std::printf("  fc %d env %d lfo %d start %u: off by %g of %g\n", w.fc, w.env, w.lfo, start, worst, peak);
+            CHECK(worst <= 1e-3 * peak);   // (a cent of rounding may fall either way)
+        }
+    }
+    // Once the envelope has run out the note is the plain filtered one.
+    const Out moved = PlaySweep({4000, 60, 4800, 0}, {On(60, 0)}, 14400u, 512u), still = PlaySweep({4000, 60, 0, 0}, {On(60, 0)}, 14400u, 512u);
+    float early = 0.0f, late = 0.0f;
+    for (uint32_t n = 0u; n < 2400u; ++n) early = (std::max)(early, std::fabs(moved.l[n] - still.l[n]));
+    for (uint32_t n = 9600u; n < 14400u; ++n) late = (std::max)(late, std::fabs(moved.l[n] - still.l[n]));
+    CHECK(early > 0.01f && late < 1e-5f);
+}
+
+// Whatever the block length, also across a release and a steal.
+static void SweepAnyBlockLength() {
+    if (g_gpu) return;
+    const std::vector<RenderEvent> ev = {On(60, 5), On(64, 300), On(67, 301), Off(60, 1500), On(55, 2100), On(57, 2131), Off(64, 2500)};
+    const std::vector<RenderEvent> steal = {On(60, 5), On(64, 1500), Off(64, 2900), On(67, 3333)};   // one note at a time
+    for (const Sweep& w : {Sweep{4000, 60, 4800, 0}, Sweep{4000, 0, 4800, 1200, -3986, 500}, Sweep{4000, 0, 4800, 0, -7000, 500}})
+        for (bool stereo : {false, true}) {
+            Sweep x = w;
+            x.stereo = stereo;
+            const uint32_t one = stereo ? 2u : 1u;
+            const Out ref = PlaySweep(x, ev, 8192u, 512u);
+            const Out ref1 = PlaySweep(x, steal, 8192u, 512u, RenderBackend::Scalar, true, nullptr, one);
+            for (uint32_t block : {64u, 100u, 1000u, 4096u}) {
+                CHECK(MaxDiff(ref, PlaySweep(x, ev, 8192u, block)) <= 1e-5f);
+                CHECK(MaxDiff(ref1, PlaySweep(x, steal, 8192u, block, RenderBackend::Scalar, true, nullptr, one)) <= 1e-5f);
+            }
+        }
+}
+
+static void ExtremeSweepsStayBounded() {
+    if (g_gpu) return;
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512})
+        for (int env : {-12000, 12000})
+            for (int fc : {1500, 13500})
+                for (uint32_t rate : {22050u, 48000u}) {
+                    Sweep w{fc, 960, env, 0, -7000};
+                    w.rate = rate;
+                    const Out o = PlaySweep(w, {On(60, 0), On(72, 100), Off(60, 3000)}, 8192u, 512u, b);
+                    float peak = 0.0f;
+                    bool finite = true;
+                    for (float x : o.l) { finite = finite && std::isfinite(x); peak = (std::max)(peak, std::fabs(x)); }
+                    if (!finite || peak > 64.0f) std::printf("  backend %d env %d fc %d rate %u: peak %g\n", int(b), env, fc, rate, peak);
+                    CHECK(finite && peak < 64.0f && peak > 0.0f);
+                }
+}
+
+// Fonts and rates change under moving notes: they fade, and the next note is
+// the one a new core plays.
+static void SweepSurvivesFontAndRateChange() {
+    if (g_gpu) return;
+    TestFont a, b;
+    MakeSweep(a, {4000, 60, 4800, 0});
+    MakeSweep(b, {7000, 0, -3000, 600});
+    CoreConfig c = Config();
+    Core core;
+    CHECK(core.Init(c, a.fonts));
+    Play(core, {On(60, 0), On(64, 10)}, 1024u, 512u);
+    core.SetFonts(b.fonts);
+    Play(core, {}, 512u, 512u);
+    CHECK(core.Stats().active == 0u);
+    Play(core, {On(60, 0)}, 1024u, 512u);
+    core.SetSampleRate(22050u);
+    Play(core, {}, 512u, 512u);
+    CHECK(core.Stats().active == 0u);
+    const Out got = Play(core, {On(62, 0)}, 4096u, 512u);
+    c.sampleRate = 22050u;
+    Core ref;
+    CHECK(ref.Init(c, b.fonts));
+    CHECK(MaxDiff(got, Play(ref, {On(62, 0)}, 4096u, 512u)) == 0.0f);
+}
+
+// Performance mode drops a filter that is open, unless it moves shut.
+static void OpenFilterThatMovesStays() {
+    if (g_gpu) return;
+    const auto play = [](int env, bool filter) {
+        TestFont f;
+        MakeSweep(f, {13500, 0, env, 0, -3986, 500});
+        if (!filter) f.data->regions[0].filterType = uint8_t(FilterType::None), f.data->regions[0].modEnvToFilterFc = 0;
+        CoreConfig c = Config();
+        c.performance = true;
+        Core core;
+        CHECK(core.Init(c, f.fonts));
+        return Play(core, {On(60, 0)}, 4096u, 512u);
+    };
+    const Out plain = play(0, false);
+    CHECK(MaxDiff(play(2000, true), plain) == 0.0f);
+    CHECK(MaxDiff(play(-6000, true), plain) > 0.01f);
+}
+
+// Moving low-passes ride the rows too, and sound like the scalar build's.
+static void SweepsRideTheRows() {
+    if (g_gpu) return;
+    for (const Sweep& w : {Sweep{4000, 60, 4800, 0, -2700, 500}, Sweep{6000, 0, -3000, 900}})
+        for (bool stereo : {false, true}) {
+            Sweep x = w;
+            x.stereo = stereo;
+            const Out ref = PlaySweep(x, Chords(), 8192u, 512u);
+            for (RenderBackend b : kSimd)
+                for (uint32_t block : {100u, 512u, 1000u}) {
+                    CoreStats st;
+                    const Out o = PlaySweep(x, Chords(), 8192u, block, b, true, &st);
+                    CHECK(Apart(o, ref) <= 2e-4f);
+                    CHECK(st.rowBlocks > 100u);
+                }
+        }
+}
+
+// Once the envelope stands still the note is one like any other: it shares,
+// and its release moves the filter again.
+static void RestingSweepsShare() {
+    if (g_gpu) return;
+    Sweep w{4000, 60, 4800, 0, -5000, 500};
+    w.release = -2400;
+    std::vector<RenderEvent> ev;
+    for (uint8_t c = 0u; c < 8u; ++c) ev.push_back(On(60, 0, c));
+    const std::vector<RenderEvent> hold = ev;
+    ev.push_back(Off(60, 6000, 3));
+    ev.push_back(Off(60, 6100, 5));
+    for (bool stereo : {false, true}) {
+        w.stereo = stereo;
+        for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
+            CoreStats st;
+            PlaySweep(w, hold, 8192u, 512u, b, true, &st);
+            CHECK(st.rendered == 1u && st.active == (stereo ? 16u : 8u));
+            // One by one the notes never share: the same sound.
+            TestFont font;
+            MakeSweep(font, w);
+            CoreConfig c = Config(64u, b);
+            c.shareVoices = c.stackNotes = false;
+            Core apart;
+            CHECK(apart.Init(c, font.fonts));
+            CHECK(Apart(PlaySweep(w, ev, 12288u, 512u, b), Play(apart, ev, 12288u, 512u)) <= 2e-4f);
+        }
+        // The release starts from the same place whatever the block length.
+        const Out ref = PlaySweep(w, ev, 12288u, 512u);
+        for (uint32_t block : {64u, 100u, 1000u, 4096u}) CHECK(Apart(PlaySweep(w, ev, 12288u, block), ref) <= 1e-5f);
+    }
+}
+
+// Notes whose filters move alike share a voice while they move, through a
+// release too; one let go at another time has a filter of its own.
+static void MovingSweepsShare() {
+    if (g_gpu) return;
+    Sweep w{4000, 60, 4800, 0, 1200, 500};
+    w.release = 7973;   // (FluidR3's piano: 100 s, so its released notes never stand still)
+    std::vector<RenderEvent> held;
+    for (uint8_t c = 0u; c < 8u; ++c) held.push_back(On(60, 0, c));
+    std::vector<RenderEvent> together = held, apart = held, close = held, later = held;
+    for (uint8_t c = 0u; c < 8u; ++c) together.push_back(Off(60, 3000, c));
+    apart.push_back(Off(60, 3000, 3));
+    // Let go 50 frames apart, a filter closing over 100 s has not moved yet.
+    for (uint8_t c = 0u; c < 8u; ++c) close.push_back(Off(60, 3000u + 50u * c, c));
+    // Half of them two blocks later, and a filter that closes in a second.
+    for (uint8_t c = 0u; c < 8u; ++c) later.push_back(Off(60, c < 4u ? 3000u : 4100u, c));
+    for (bool stereo : {false, true}) {
+        for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
+            Sweep top = w;   // (stands at its peak until the release)
+            top.sustain = 0;
+            top.env = 400;
+            const auto check = [&](const std::vector<RenderEvent>& ev, uint32_t want, Sweep x) {
+                CoreStats st;
+                x.stereo = stereo;
+                const Out o = PlaySweep(x, ev, 8192u, 512u, b, true, &st);
+                CHECK(st.rendered == want && st.active == (stereo ? 16u : 8u));
+                TestFont font;
+                MakeSweep(font, x);
+                CoreConfig c = Config(64u, b);
+                c.shareVoices = c.stackNotes = false;
+                Core alone;
+                CHECK(alone.Init(c, font.fonts));
+                CHECK(Apart(o, Play(alone, ev, 8192u, 512u)) <= 2e-4f);
+            };
+            check(held, 1u, w);
+            check(together, 1u, w);
+            check(apart, 2u, w);
+            check(close, 1u, top);
+            top.release = 0;
+            top.env = 4800;
+            check(later, 2u, top);
+        }
+    }
+}
+
+// Performance mode: held notes at rest and tails whose envelope has run out
+// take low rates with the filter of where they came to rest.
+static void RestingSweepsGoLowRate() {
+    if (g_gpu) return;
+    for (bool stereo : {false, true}) {
+        Sweep w{7000, 0, 1500, 0, -5000, 500};   // (a lower filter rings too long for a low rate)
+        w.release = -5000;
+        w.stereo = stereo;
+        TestFont font(16384, true, 0, 40000u);
+        SFSampleRegion& r = font.data->regions[0];
+        r.filterType = uint8_t(FilterType::LowPass2Pole);
+        r.initialFilterFc = int16_t(w.fc);
+        r.modEnvToFilterFc = int16_t(w.env);
+        r.modGen[7] = r.modGen[9] = -5000;
+        r.modGen[8] = 500;
+        r.releaseVolEnv = 0;
+        if (stereo) MakeStereo(font, -300, 500);
+        const auto play = [&](bool low, bool held, CoreStats& st) {
+            CoreConfig c = Config(16u);
+            c.performance = true;
+            c.halfRateTails = c.quarterRateTails = low;
+            c.lowRateHeld = held;
+            c.lowRateMaxHz = 8000.0f;
+            Core core;
+            CHECK(core.Init(c, font.fonts));
+            const Out o = Play(core, {On(60, 0), Off(60, 8192)}, 24576u, 1024u);
+            st = core.Stats();
+            return o;
+        };
+        CoreStats full, tail, both;
+        const Out ref = play(false, false, full), t = play(true, false, tail), h = play(true, true, both);
+        CHECK(full.halfRateBlocks + full.quarterRateBlocks == 0u);
+        CHECK(tail.halfRateBlocks + tail.quarterRateBlocks > 0u);
+        CHECK(both.halfRateBlocks + both.quarterRateBlocks > tail.halfRateBlocks + tail.quarterRateBlocks);
+        CHECK(Apart(t, ref) <= 2e-2f && Apart(h, ref) <= 2e-2f);
+    }
+}
+
+// Two copies of a note share a voice; letting one go moves only its filter.
+static void OneOfTwoSweepsReleases() {
+    if (g_gpu) return;
+    Sweep w{4000, 60, 4800, 0, -5000, 500};
+    w.release = -2400;
+    const std::vector<RenderEvent> ev = {On(60, 0), On(60, 0), Off(60, 6000)};
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512}) {
+        TestFont font;
+        MakeSweep(font, w);
+        CoreConfig c = Config(16u, b);
+        Core stacked, single;
+        CHECK(stacked.Init(c, font.fonts));
+        c.stackNotes = c.shareVoices = false;
+        CHECK(single.Init(c, font.fonts));
+        CHECK(Apart(Play(stacked, ev, 12288u, 512u), Play(single, ev, 12288u, 512u)) <= 2e-4f);
+    }
+}
+
+// A font adds a preset's filter movement to its instrument's; the sum stays
+// within the 12000 cents the format allows (FluidR3 has one of 34000, which
+// would come out negative in 16 bits).
+static void FilterSumsStayInRange() {
+    std::vector<uint8_t> file;
+    const auto put = [](std::vector<uint8_t>& b, uint32_t v, int bytes) { for (int i = 0; i < bytes; ++i) b.push_back(i < 4 ? uint8_t(v >> (8 * i)) : uint8_t(0u)); };
+    const auto name = [](std::vector<uint8_t>& b, const char* s) { for (size_t i = 0u, n = std::strlen(s); i < 20u; ++i) b.push_back(i < n ? uint8_t(s[i]) : 0u); };
+    const auto chunk = [&](std::vector<uint8_t>& to, const char* id, const std::vector<uint8_t>& data) {
+        to.insert(to.end(), id, id + 4);
+        put(to, uint32_t(data.size()), 4);
+        to.insert(to.end(), data.begin(), data.end());
+    };
+    const auto list = [&](std::vector<uint8_t>& to, const char* type, const std::vector<uint8_t>& chunks) {
+        std::vector<uint8_t> data(type, type + 4);
+        data.insert(data.end(), chunks.begin(), chunks.end());
+        chunk(to, "LIST", data);
+    };
+    const auto gens = [&](std::initializer_list<std::pair<int, int>> g) {
+        std::vector<uint8_t> b;
+        for (const auto& x : g) { put(b, uint32_t(x.first), 2); put(b, uint32_t(uint16_t(x.second)), 2); }
+        put(b, 0u, 4);
+        return b;
+    };
+    std::vector<uint8_t> info, sdta, pdta, b;
+    put(b, 2u, 2); put(b, 1u, 2); chunk(info, "ifil", b);
+    chunk(info, "INAM", {'t', 0u});
+    chunk(sdta, "smpl", std::vector<uint8_t>(2u * (1000u + 46u), uint8_t(1u)));
+    b.clear(); name(b, "p"); put(b, 0u, 18); name(b, "EOP"); put(b, 0u, 4); put(b, 1u, 2); put(b, 0u, 12); chunk(pdta, "phdr", b);
+    b.clear(); put(b, 0u, 4); put(b, 3u, 2); put(b, 0u, 2); chunk(pdta, "pbag", b);
+    chunk(pdta, "pmod", std::vector<uint8_t>(10u, uint8_t(0u)));
+    chunk(pdta, "pgen", gens({{10, -9000}, {11, 24000}, {41, 0}}));
+    b.clear(); name(b, "i"); put(b, 0u, 2); name(b, "EOI"); put(b, 1u, 2); chunk(pdta, "inst", b);
+    b.clear(); put(b, 0u, 4); put(b, 3u, 2); put(b, 0u, 2); chunk(pdta, "ibag", b);
+    chunk(pdta, "imod", std::vector<uint8_t>(10u, uint8_t(0u)));
+    chunk(pdta, "igen", gens({{10, -9000}, {11, 10000}, {53, 0}}));
+    b.clear(); name(b, "s"); put(b, 0u, 4); put(b, 1000u, 4); put(b, 100u, 4); put(b, 900u, 4); put(b, 48000u, 4); put(b, 60u, 2); put(b, 0u, 2); put(b, 1u, 2);
+    name(b, "EOS"); put(b, 0u, 26); chunk(pdta, "shdr", b);
+    std::vector<uint8_t> body{'s', 'f', 'b', 'k'};
+    list(body, "INFO", info); list(body, "sdta", sdta); list(body, "pdta", pdta);
+    chunk(file, "RIFF", body);
+    const char* dir = std::getenv("TEMP");
+    const std::string path = std::string(dir ? dir : ".") + "/svms_v4_filter_sums.sf2";
+    FILE* f = std::fopen(path.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (!f) return;
+    std::fwrite(file.data(), 1u, file.size(), f);
+    std::fclose(f);
+    std::unique_ptr<SF2Data> data(new SF2Data());
+    const bool loaded = sf2_load(path.c_str(), data.get());
+    std::remove(path.c_str());
+    CHECK(loaded);
+    if (!loaded) return;
+    sf2_build_regions(data.get());
+    CHECK(data->regionCount == 1u);
+    CHECK(data->regions[0].modEnvToFilterFc == 12000);
+    CHECK(data->regions[0].modLfoToFilterFc == -12000);
+}
+
 // A low-rate block ends on two samples looked up ahead of it.  They must be
 // the ones the next block renders, shrunk copies included: a tail then sounds
 // the same just before a block edge as it does in one long block.
@@ -2308,6 +2701,18 @@ int main(int argc, char** argv) {
         {"StormKeepsItsVoices", StormKeepsItsVoices},
         {"CountedNotesMatchOneByOne", CountedNotesMatchOneByOne},
         {"RowsMatchTheRecurrence", RowsMatchTheRecurrence},
+        {"MovingSweepsShare", MovingSweepsShare},
+        {"FilterSumsStayInRange", FilterSumsStayInRange},
+        {"SweepsRideTheRows", SweepsRideTheRows},
+        {"RestingSweepsShare", RestingSweepsShare},
+        {"RestingSweepsGoLowRate", RestingSweepsGoLowRate},
+        {"OneOfTwoSweepsReleases", OneOfTwoSweepsReleases},
+        {"CutoffTableMatchesTheFilter", CutoffTableMatchesTheFilter},
+        {"SweepsMoveTheFilter", SweepsMoveTheFilter},
+        {"SweepAnyBlockLength", SweepAnyBlockLength},
+        {"ExtremeSweepsStayBounded", ExtremeSweepsStayBounded},
+        {"SweepSurvivesFontAndRateChange", SweepSurvivesFontAndRateChange},
+        {"OpenFilterThatMovesStays", OpenFilterThatMovesStays},
         {"RowsMatchOneByOne", RowsMatchOneByOne},
         {"RowsSurviveControllers", RowsSurviveControllers},
         {"RowsAnyBlockLength", RowsAnyBlockLength},
