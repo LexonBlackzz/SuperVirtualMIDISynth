@@ -61,6 +61,19 @@ float Modulation::Lfo(uint32_t at) const {
     return t < 1.0f ? t : (t < 3.0f ? 2.0f - t : t - 4.0f);
 }
 
+void CutoffTable::Build(uint32_t sampleRate) {
+    tangent.clear();
+    for (int cents = kLowest; cents <= kHighest; ++cents) {
+        const float hz = 8.176f * std::pow(2.0f, float(cents) / 1200.0f), part = hz / float(sampleRate);
+        if (part >= 0.49f) break;
+        tangent.push_back(std::tan(3.14159265358979323846f * part));
+    }
+}
+
+float QInverse(int centibels) {
+    return 1.0f / std::pow(10.0f, float((std::max)(0, (std::min)(960, centibels))) * 0.1f / 20.0f);
+}
+
 uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
                          const ChannelCache& channels, const SoundCtl& ctl,
                          uint32_t sampleRate, float velocityGain, uint8_t key,
@@ -103,8 +116,10 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
                      std::pow(2.0f, semitones / 12.0f);
         if (!std::isfinite(v.baseStep) || v.baseStep <= 0.0f) v.baseStep = 1.0f;
 
+        // Fonts are tuned by ear on the EMU chips, which apply 40 % of the
+        // initial attenuation; BASSMIDI does the same.  SFZ is in real dB.
         const float attenuation = (r.initialAttenuation > 0 || (data->isSfz && r.initialAttenuation != 0))
-            ? InitialAttenuationToGain(float(r.initialAttenuation)) : 1.0f;
+            ? InitialAttenuationToGain(float(r.initialAttenuation) * (data->isSfz ? 1.0f : 0.4f)) : 1.0f;
         v.initialGain = velocityGain * attenuation;
         v.sustain = (std::min)(1.0f, SustainAttenuationToGain((std::max)(0.0f, float(r.sustainVolEnv))));
         v.delay = Frames(TimecentsToSeconds(r.delayVolEnv), rate);
@@ -135,6 +150,8 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
         m.envCents = float(r.modEnvToPitch);
         m.lfoCents = float(r.modLfoToPitch);
         m.lfoOctaves = float(r.modLfoToVolume) / 200.0f * std::log2(10.0f);   // centibels
+        m.envFilter = float(r.modEnvToFilterFc);
+        m.lfoFilter = float(r.modLfoToFilterFc);
         if (m) {
             const int16_t* g = r.modGen;
             m.lfoDelay = Frames(TimecentsToSeconds(g[0]), rate);
@@ -145,7 +162,7 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
             m.decayStep = 1.0f / float((std::max)(1u, Frames(EnvelopeSeconds(g[7], float(g[11]) * below60), rate)));
             m.sustain = 1.0f - float((std::max)(0, (std::min)(1000, int(g[8])))) / 1000.0f;
             m.releaseStep = 1.0f / float((std::max)(1u, Frames(TimecentsToSeconds(g[9]), rate)));
-            if (m.envCents == 0.0f) m.sustain = 0.0f;
+            if (m.envCents == 0.0f && m.envFilter == 0.0f) m.sustain = 0.0f;
         }
 
         const bool lowPass = r.filterType == uint8_t(FilterType::LowPass2Pole);
@@ -155,12 +172,19 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
         const int fc = (std::max)(-32768, (std::min)(32767, edited
             ? (lowPass ? r.initialFilterFc : 13500) + ctl.cutoff + fcMod : int(r.initialFilterFc)));
         const int q = edited ? (lowPass ? r.initialFilterQ : 0) + ctl.resonance : r.initialFilterQ;
-        const PreparedVoiceFilter f = PrepareVoiceLowPass(
+        PreparedVoiceFilter f = PrepareVoiceLowPass(
             edited ? uint8_t(FilterType::LowPass2Pole) : r.filterType, int16_t(fc), int16_t(q), sampleRate);
+        if (m.Filters()) {
+            if (!f.enabled) f = {1.0f, 2.0f, 1.0f, 1u};   // lets everything through until it moves
+            m.cutoff = (std::max)(CutoffTable::kLowest, (std::min)(CutoffTable::kHighest, fc));
+            m.qInv = QInverse(int16_t(q));
+        }
+        // How far down the cutoff may go.
+        const float lowest = float(int16_t(fc)) + (std::min)(0.0f, m.envFilter) - std::fabs(m.lfoFilter);
         v.fa0 = f.a0; v.fb1 = f.b1; v.fb2 = f.b2; v.filter = f.enabled != 0u;
         v.fc = int16_t(fc); v.q = int16_t(q);
-        v.openFilter = int16_t(fc) >= kOpenFilterCents && int16_t(q) <= kOpenFilterQ;
-        const float cutoffHz = 8.176f * std::pow(2.0f, float((std::max)(-12000, (std::min)(13500, int(int16_t(fc))))) / 1200.0f);
+        v.openFilter = lowest >= float(kOpenFilterCents) && int16_t(q) <= kOpenFilterQ;
+        const float cutoffHz = 8.176f * std::pow(2.0f, (std::max)(-12000.0f, (std::min)(13500.0f, lowest)) / 1200.0f);
         v.sharpFilter = cutoffHz < kChunkFilterMinCutoff * float(sampleRate) || int16_t(q) > kChunkFilterMaxQ;
     }
     return count;

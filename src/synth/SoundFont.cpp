@@ -664,6 +664,11 @@ static void applyGenSet(ZoneGenState& st, const SF2Generator& gen) {
     }
 }
 
+// Filter movement adds up within the 12000 cents the format allows.
+static int16_t AddFilterCents(int a, int b) {
+    return static_cast<int16_t>((std::max)(-12000, (std::min)(12000, a + b)));
+}
+
 static void mergeZoneInto(ZoneGenState& dst, const ZoneGenState& src) {
     // SF2 ranges intersect; additive generators accumulate; overriding
     // generators use the later (more local) zone's value.
@@ -743,8 +748,8 @@ static void mergeZoneInto(ZoneGenState& dst, const ZoneGenState& src) {
     if (src.hasDelayVibLfo) { dst.delayVibLfo = dst.hasDelayVibLfo ? dst.delayVibLfo + src.delayVibLfo : src.delayVibLfo; dst.hasDelayVibLfo = true; }
     if (src.hasFreqVibLfo) { dst.freqVibLfo = dst.hasFreqVibLfo ? dst.freqVibLfo + src.freqVibLfo : src.freqVibLfo; dst.hasFreqVibLfo = true; }
     if (src.hasModEnvToPitch) { dst.modEnvToPitch = static_cast<int16_t>(dst.modEnvToPitch + src.modEnvToPitch); dst.hasModEnvToPitch = true; }
-    if (src.hasModLfoToFilterFc) { dst.modLfoToFilterFc = static_cast<int16_t>(dst.modLfoToFilterFc + src.modLfoToFilterFc); dst.hasModLfoToFilterFc = true; }
-    if (src.hasModEnvToFilterFc) { dst.modEnvToFilterFc = static_cast<int16_t>(dst.modEnvToFilterFc + src.modEnvToFilterFc); dst.hasModEnvToFilterFc = true; }
+    if (src.hasModLfoToFilterFc) { dst.modLfoToFilterFc = AddFilterCents(dst.modLfoToFilterFc, src.modLfoToFilterFc); dst.hasModLfoToFilterFc = true; }
+    if (src.hasModEnvToFilterFc) { dst.modEnvToFilterFc = AddFilterCents(dst.modEnvToFilterFc, src.modEnvToFilterFc); dst.hasModEnvToFilterFc = true; }
     if (src.hasModLfoToVolume) { dst.modLfoToVolume = static_cast<int16_t>(dst.modLfoToVolume + src.modLfoToVolume); dst.hasModLfoToVolume = true; }
     if (src.hasExclusiveClass) { dst.exclusiveClass = src.exclusiveClass; dst.hasExclusiveClass = true; }
     dst.startOffset += src.startOffset;
@@ -847,8 +852,8 @@ static void addPresetLevel(ZoneGenState& dst, const ZoneGenState& p) {
     SVMS_ADD(delayVibLfo, hasDelayVibLfo)
     SVMS_ADD(freqVibLfo, hasFreqVibLfo)
     SVMS_ADD(modEnvToPitch, hasModEnvToPitch)
-    SVMS_ADD(modLfoToFilterFc, hasModLfoToFilterFc)
-    SVMS_ADD(modEnvToFilterFc, hasModEnvToFilterFc)
+    if (p.hasModLfoToFilterFc) { dst.modLfoToFilterFc = AddFilterCents(dst.modLfoToFilterFc, p.modLfoToFilterFc); dst.hasModLfoToFilterFc = true; }
+    if (p.hasModEnvToFilterFc) { dst.modEnvToFilterFc = AddFilterCents(dst.modEnvToFilterFc, p.modEnvToFilterFc); dst.hasModEnvToFilterFc = true; }
     SVMS_ADD(modLfoToVolume, hasModLfoToVolume)
 #undef SVMS_ADD
 }
