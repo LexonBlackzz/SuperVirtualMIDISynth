@@ -660,7 +660,7 @@ static void NoLowRateTailsAt22k() {
 // and a velocity curve change exactly like a fresh core.
 static void LaunchCacheFollowsChanges() {
     TestFont first, second;
-    second.data->regions[0].initialAttenuation = 120;   // 12 dB quieter
+    second.data->regions[0].initialAttenuation = 120;   // (quieter)
     Core core;
     CHECK(core.Init(Config(), first.fonts));
     Play(core, {On(60, 0, 0, 64)}, 512, 512);
@@ -2060,6 +2060,26 @@ static void FilterSumsStayInRange() {
     CHECK(data->regions[0].modLfoToFilterFc == -12000);
 }
 
+// SoundFonts are tuned for hardware that applied 40 % of their initial
+// attenuation; an SFZ's volume is in real decibels.
+static void SoundFontAttenuationIsFortyPercent() {
+    const auto peak = [](int centibels, bool sfz) {
+        TestFont font;
+        font.data->regions[0].initialAttenuation = int16_t(centibels);
+        font.data->isSfz = sfz;
+        Core core;
+        CHECK(core.Init(Config(8u), font.fonts));
+        const Out o = Play(core, {On(60, 0)}, 2048u, 512u);
+        float p = 0.0f;
+        for (float x : o.l) p = (std::max)(p, std::fabs(x));
+        return p;
+    };
+    const auto db = [&](int centibels, bool sfz) { return 20.0f * std::log10(peak(centibels, sfz) / peak(0, sfz)); };
+    CHECK(std::fabs(db(100, false) + 4.0f) < 0.02f);
+    CHECK(std::fabs(db(385, false) + 15.4f) < 0.02f);
+    CHECK(std::fabs(db(100, true) + 10.0f) < 0.02f);
+}
+
 // A low-rate block ends on two samples looked up ahead of it.  They must be
 // the ones the next block renders, shrunk copies included: a tail then sounds
 // the same just before a block edge as it does in one long block.
@@ -2701,6 +2721,7 @@ int main(int argc, char** argv) {
         {"StormKeepsItsVoices", StormKeepsItsVoices},
         {"CountedNotesMatchOneByOne", CountedNotesMatchOneByOne},
         {"RowsMatchTheRecurrence", RowsMatchTheRecurrence},
+        {"SoundFontAttenuationIsFortyPercent", SoundFontAttenuationIsFortyPercent},
         {"MovingSweepsShare", MovingSweepsShare},
         {"FilterSumsStayInRange", FilterSumsStayInRange},
         {"SweepsRideTheRows", SweepsRideTheRows},

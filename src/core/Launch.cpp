@@ -116,8 +116,10 @@ uint32_t BuildNoteLaunch(const CoreFonts& fonts, uint8_t font, uint32_t preset,
                      std::pow(2.0f, semitones / 12.0f);
         if (!std::isfinite(v.baseStep) || v.baseStep <= 0.0f) v.baseStep = 1.0f;
 
+        // Fonts are tuned by ear on the EMU chips, which apply 40 % of the
+        // initial attenuation; BASSMIDI does the same.  SFZ is in real dB.
         const float attenuation = (r.initialAttenuation > 0 || (data->isSfz && r.initialAttenuation != 0))
-            ? InitialAttenuationToGain(float(r.initialAttenuation)) : 1.0f;
+            ? InitialAttenuationToGain(float(r.initialAttenuation) * (data->isSfz ? 1.0f : 0.4f)) : 1.0f;
         v.initialGain = velocityGain * attenuation;
         v.sustain = (std::min)(1.0f, SustainAttenuationToGain((std::max)(0.0f, float(r.sustainVolEnv))));
         v.delay = Frames(TimecentsToSeconds(r.delayVolEnv), rate);
