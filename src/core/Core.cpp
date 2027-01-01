@@ -1488,8 +1488,9 @@ struct Core::Impl {
         return scale == 1.0f ? s.ratio : std::pow(2.0f, s.semis * scale / 12.0f);
     }
 
+    // A fast release also takes a voice that is fading slowly already.
     static void StartRelease(Voice& v, bool fast, uint32_t fastFrames, float fastDecay) {
-        if (v.stage == kRelease) return;
+        if (v.stage == kRelease && (!fast || v.relLeft <= fastFrames)) return;
         v.stage = kRelease;
         if (fast) { v.relLeft = fastFrames; v.releaseDecay = fastDecay; }
         if (v.flags & kReleaseKillsLoop) v.loop = 0u;

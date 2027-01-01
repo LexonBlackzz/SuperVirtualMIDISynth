@@ -47,9 +47,11 @@ struct Modulation {
                                (releasedAt != UINT32_MAX || (sustain <= 0.0f && age >= delay + attack + hold)) &&
                                (!Filters() || cutoffNow == cutoff); }
     // The envelope moves nothing but the low-pass and stands at its sustain
-    // level: nothing changes before the note's release.
+    // level: nothing changes before the note's release, which reads the cutoff
+    // at the last step of the filter's grid, up to 63 frames back.
     bool Still() const { return !Moves() && envFilter != 0.0f && lfoFilter == 0.0f && releasedAt == UINT32_MAX &&
-                                age >= delay + attack + hold && Envelope(age) <= sustain && cutoffNow == CutoffAt(age); }
+                                age >= delay + attack + hold && Envelope(age) <= sustain && cutoffNow == CutoffAt(age) &&
+                                cutoffNow == CutoffAt(age > 63u ? age - 63u : 0u); }
     int32_t CutoffAt(uint32_t at) const {
         return cutoff + int32_t(std::lround((envFilter != 0.0f ? Envelope(at) * envFilter : 0.0f) + (lfoFilter != 0.0f ? Lfo(at) * lfoFilter : 0.0f)));
     }

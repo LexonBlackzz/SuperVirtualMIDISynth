@@ -202,9 +202,10 @@ void Level() {
 // The top of RenderItem's segment loop at `cursor`.
 void Boundary() {
     if (!released && cursor >= releaseF) {
-        if (v.stage != GS_RELEASE) {
+        const bool fast = (itemFlags & GI_FAST) != 0u;
+        if (v.stage != GS_RELEASE || (fast && v.relLeft > fastFrames)) {
             v.stage = GS_RELEASE;
-            if ((itemFlags & GI_FAST) != 0u) { v.relLeft = fastFrames; v.releaseDecay = fastDecay; }
+            if (fast) { v.relLeft = fastFrames; v.releaseDecay = fastDecay; }
             if ((v.flags & GF_RELEASE_KILLS_LOOP) != 0u) v.loop = 0u;
         }
         released = true;
