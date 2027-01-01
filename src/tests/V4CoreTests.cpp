@@ -1481,6 +1481,23 @@ static void VoiceLimitChangesLive() {
     CHECK(core.Stats().active <= 50u);           // new notes steal, never add
 }
 
+// Notes that are fading already make room as fast as held ones when the limit
+// comes down, instead of ringing on.
+static void VoiceLimitShedsReleasedNotes() {
+    TestFont font;
+    font.data->regions[0].releaseVolEnv = 2400;   // 4 s
+    std::vector<RenderEvent> ev;
+    for (uint32_t i = 0u; i < 300u; ++i) ev.push_back(On(uint8_t(i % 128u), 0u, uint8_t(i / 128u)));
+    for (uint32_t i = 0u; i < 300u; ++i) ev.push_back(Off(uint8_t(i % 128u), 100u, uint8_t(i / 128u)));
+    Core core;
+    CHECK(core.Init(Config(300u), font.fonts));
+    Play(core, ev, 1024u, 256u);
+    CHECK(core.Stats().active == 300u && core.Stats().releasing == 300u);
+    core.SetVoiceLimit(50u);
+    Play(core, {}, 4096u, 256u);
+    CHECK(core.Stats().active == 50u);
+}
+
 // 31-EDO: key 155 is middle C (the same voice as key 60 in 12-EDO), key 158
 // sounds 3 x 12/31 semitones above it, and the drum channel stays 12-EDO.
 static void Edo31Tunes() {
@@ -1812,18 +1829,31 @@ static Out PlaySweep(const Sweep& w, const std::vector<RenderEvent>& ev, uint32_
     return o;
 }
 
-// The cutoff table gives today's filter for every cent.
+// The cutoff table gives the plain filter for every cent, except where rounding
+// makes that one swell by itself: there the table's does not, and its level
+// (a0) is the same.
 static void CutoffTableMatchesTheFilter() {
-    for (uint32_t rate : {44100u, 48000u}) {
+    const auto stable = [](double b1, double b2) { return b2 < 1.0 && 1.0 + b1 + b2 > 0.0 && 1.0 - b1 + b2 > 0.0; };
+    for (uint32_t rate : {22050u, 44100u, 48000u, 192000u}) {
         CutoffTable table;
         table.Build(rate);
-        for (int q : {0, 100, 600})
-            for (int cents = -12000; cents <= 13500; cents += 37) {
+        uint32_t nudged = 0u;
+        bool same = true, steady = true;
+        for (int q : {0, 100, 600, 960})
+            for (int cents = -12000; cents <= 13500; ++cents) {
                 const PreparedVoiceFilter f = PrepareVoiceLowPass(uint8_t(FilterType::LowPass2Pole), int16_t(cents), int16_t(q), rate);
+                if (!f.enabled || size_t(cents + 12000) >= table.tangent.size()) continue;
                 float a0, b1, b2;
                 table.At(cents, QInverse(q), a0, b1, b2);
-                CHECK(a0 == f.a0 && b1 == f.b1 && b2 == f.b2);
+                const bool plain = stable(f.b1, f.b2);
+                nudged += !plain;
+                steady = steady && stable(b1, b2);
+                same = same && a0 == f.a0 && (!plain || (b1 == f.b1 && b2 == f.b2)) &&
+                       std::fabs(b1 - f.b1) < 1e-6f && std::fabs(b2 - f.b2) < 1e-6f;
             }
+        CHECK(same);
+        CHECK(steady);
+        CHECK(nudged > 0u);
     }
 }
 
@@ -1907,6 +1937,36 @@ static void ExtremeSweepsStayBounded() {
                     if (!finite || peak > 64.0f) std::printf("  backend %d env %d fc %d rate %u: peak %g\n", int(b), env, fc, rate, peak);
                     CHECK(finite && peak < 64.0f && peak > 0.0f);
                 }
+}
+
+// A long note whose envelope asks for a cutoff far below hearing: the filter
+// must not swell by itself, however long the note is held.
+static void HeldLowSweepsStayQuiet() {
+    if (g_gpu) return;
+    for (RenderBackend b : {RenderBackend::Scalar, RenderBackend::SSE2, RenderBackend::AVX2, RenderBackend::AVX512})
+        for (int env : {-5000, -12000})
+            for (uint32_t rate : {22050u, 48000u, 192000u}) {
+                Sweep w{1500, 0, env, 0, -3986, 0};
+                w.rate = rate;
+                const Out o = PlaySweep(w, {On(60, 0), On(72, 100)}, 3u * rate, 2048u, b);
+                float peak = 0.0f;
+                for (float x : o.l) peak = std::isfinite(x) ? (std::max)(peak, std::fabs(x)) : 1e9f;
+                if (peak > 1.0f) std::printf("  backend %d env %d rate %u: peak %g\n", int(b), env, rate, peak);
+                CHECK(peak < 1.0f && peak > 0.0f);
+            }
+}
+
+// The release finds the filter where it stood, also when the envelope came to
+// rest only just before the end of a block.
+static void RestingSweepsReleaseAlike() {
+    if (g_gpu) return;
+    for (int decay = -7000; decay <= -6000; decay += 20)
+        for (uint32_t off : {4008u, 4016u, 4024u}) {
+            const Sweep w{4000, 0, 4800, 0, decay, 500};
+            const Out ref = PlaySweep(w, {On(60, 5), Off(60, off)}, 6144u, 64u);
+            for (uint32_t block : {100u, 480u, 1000u})
+                CHECK(MaxDiff(ref, PlaySweep(w, {On(60, 5), Off(60, off)}, 6144u, block)) <= 1e-5f);
+        }
 }
 
 // Fonts and rates change under moving notes: they fade, and the next note is
@@ -2794,6 +2854,7 @@ int main(int argc, char** argv) {
         {"PoolGrowsOnDemand", PoolGrowsOnDemand},
         {"Edo31Tunes", Edo31Tunes},
         {"VoiceLimitChangesLive", VoiceLimitChangesLive},
+        {"VoiceLimitShedsReleasedNotes", VoiceLimitShedsReleasedNotes},
         {"UnrolledLoopsAreExact", UnrolledLoopsAreExact},
         {"ResetControllersKeepsTuning", ResetControllersKeepsTuning},
         {"BankWaitsForProgram", BankWaitsForProgram},
@@ -2834,7 +2895,9 @@ int main(int argc, char** argv) {
         {"CutoffTableMatchesTheFilter", CutoffTableMatchesTheFilter},
         {"SweepsMoveTheFilter", SweepsMoveTheFilter},
         {"SweepAnyBlockLength", SweepAnyBlockLength},
+        {"RestingSweepsReleaseAlike", RestingSweepsReleaseAlike},
         {"ExtremeSweepsStayBounded", ExtremeSweepsStayBounded},
+        {"HeldLowSweepsStayQuiet", HeldLowSweepsStayQuiet},
         {"SweepSurvivesFontAndRateChange", SweepSurvivesFontAndRateChange},
         {"OpenFilterThatMovesStays", OpenFilterThatMovesStays},
         {"RowsMatchOneByOne", RowsMatchOneByOne},

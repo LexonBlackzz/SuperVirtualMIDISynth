@@ -20,7 +20,9 @@ struct SoundCtl {
 inline constexpr uint32_t kMaxLayers = 512u;
 
 // The low-pass of PrepareVoiceLowPass for a cutoff that moves: its tangent
-// for every whole cent of the output rate, exact at each of them.
+// for every whole cent of the output rate, exact at each of them.  Below
+// about 3 Hz the coefficients can round to a filter that swells by itself;
+// there they go to the nearest ones that do not.
 struct CutoffTable {
     static constexpr int kLowest = -12000, kHighest = 13500;
     std::vector<float> tangent;   // up to 0.49 of the rate, where a cutoff that moves on stays
@@ -32,6 +34,10 @@ struct CutoffTable {
         a0 = kk * norm;
         b1 = 2.0f * (kk - 1.0f) * norm;
         b2 = (1.0f - k * qInv + kk) * norm;
+        // Both poles stay inside the unit circle: b2 < 1 and 1 + b1 + b2 > 0
+        // (these sums are exact).
+        b2 = (std::min)(b2, 1.0f - 0x1p-24f);
+        while ((1.0f + b1) + b2 <= 0.0f) b1 += 0x1p-23f;
     }
 };
 // 1 / Q for a resonance in centibels, as PrepareVoiceLowPass takes it.
